@@ -1,6 +1,6 @@
 # Astride Weather Exchange Format & Developer Guide (`.awx` / `.awxm` v1)
 
-**Astride Weather Exchange** is an open, compact, self-describing binary container format created by **Astride-Terranova** to export full planetary climate & live weather behavior for game engines (**Unity, Unreal Engine, Godot, Bevy**), **Project Astride (`astride_assistant`)**, worldbuilding tools, and external scripts.
+**Astride Weather Exchange** is an open, compact, self-describing binary container format created by **Astride-Terranova** to export full planetary climate & live weather behavior for game engines (**Unity, Unreal Engine, Godot, Bevy**), **Project Astride**, worldbuilding tools, and external scripts.
 
 Two companion extensions share the exact same container layout, channel order, and JSON manifest:
 - **`.awx` (`AWX1`):** Universal 2:1 **Equirectangular** regular grid (`width × height`: `128×64`, `256×128`, `512×256`, or `1024×512`). Easiest to ingest into GPU shaders, Python, C#, C++, JavaScript, and standard 2D/3D engines.

@@ -1,0 +1,19 @@
+[package]
+name = "terranova-climate"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+bytemuck.workspace = true
+flate2.workspace = true
+glam.workspace = true
+pollster = { version = "1.0.3", optional = true }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+terranova-core.workspace = true
+wgpu = { version = "30.0.2", optional = true }

@@ -1,0 +1,15 @@
+[package]
+name = "terranova-format"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flate2.workspace = true
+glam.workspace = true
+image.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+terranova-climate.workspace = true
+terranova-core.workspace = true
+terranova-tectonics.workspace = true

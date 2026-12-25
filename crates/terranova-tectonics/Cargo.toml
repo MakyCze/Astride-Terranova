@@ -1,0 +1,11 @@
+[package]
+name = "terranova-tectonics"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fastnoise-lite.workspace = true
+glam.workspace = true
+rayon.workspace = true
+serde.workspace = true
+terranova-core.workspace = true

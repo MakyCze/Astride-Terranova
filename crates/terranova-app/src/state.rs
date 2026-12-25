@@ -1,0 +1,3170 @@
+//! Application state, Start/Wizard/Workbench screen flow, async background world/mesh
+//! builder (for smooth L5–L10 support), adaptive undo history, and viewport configuration.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+
+use crate::pixel_canvas::PixelMapCanvas;
+
+use glam::DVec3;
+use terranova_climate::{
+    AnnualClimate, BiomeMap, BiomePalette, ClimateForcingConfig, ClimateProgressTracker,
+    ClimateResolutionStrategy, ClimateSimConfig, CryosphereConfig, CryosphereState,
+    ForcedJetStream, HydrologyConfig, HydrologyState, InverseClimateReport, OceanForcingCoupling,
+    StationClimograph, TempSourceLayer, VerticalForcingDir, WindForcingLayer, WindForcingMode,
+    carve_river_valleys, classify_biomes_with_smoothing, simplify_spherical_polyline,
+    simulate_climate_with_progress, solve_backward_biome_climate, solve_cryosphere,
+    solve_hydrology,
+};
+use terranova_core::{
+    AnnualSolarProfile, GeodesicMesh, OrbitalSystem, PlanetParams, PlanetPreset, PlanetTerrain,
+    PlanetaryRing, RingBandProfile, RingPreset, SavedSecondaryWorld, SimulationMode, StarSystem,
+    StarSystemPreset, TerranovaProject, WeatherStation, compute_annual_solar_profile,
+    mesh::EquirectLut, unit_from_lat_lon,
+};
+use terranova_format::{
+    AwxExportOptions, AwxStormSnapshot, AwxWeatherRuntime, EARTH_HEIGHTMAP_BYTES, ExportResolution,
+    GifExportOptions, HeightmapExportOptions, ImageInspectInfo, ImportPreviewSource,
+    MapImportOptions, PreviewRenderMode, StormSimCache, SunsetGifConfig, VectorExportOptions,
+    WeatherGifConfig, earth_heightmap_import_options, import_earth_preset_terrain,
+    import_map_to_terrain, inspect_image_bytes,
+};
+use terranova_tectonics::{
+    BrushKind, BrushSettings, ClimateErosionConfig, CoastlineOptions, ErosionConfig,
+    PlateGenConfig, ReliefSynthConfig, ScratchGenConfig, TectonicState,
+    apply_climate_coupled_erosion, apply_coastline_processing, generate_from_scratch,
+    infer_tectonics_from_relief_masks, segment_landmasses,
+    synthesize_nontectonic_terrain_from_masks,
+};
+
+pub const PREVIEW_TEX_W: usize = 1024;
+pub const PREVIEW_TEX_H: usize = 512;
+pub const CLOUD_TEX_W: usize = 512;
+pub const CLOUD_TEX_H: usize = 256;
+pub const IMPORT_PREVIEW_W: usize = 480;
+pub const IMPORT_PREVIEW_H: usize = 240;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppScreen {
+    /// Clean welcome screen — no terrain or heavy mesh allocated on launch.
+    Start,
+    /// Full planetary + map setup screen before clicking "Create World".
+    CreateProject,
+    /// Full-screen live 2D Map / Two-Tone / Heightmap / Coast-Mask / Relief-Mask Editor inside Creator.
+    CreatorMapEditor,
+    /// Full-screen Interactive Star System & Co-Orbital Studio inside Creator.
+    StellarCreator,
+    /// Main 2D/3D studio workbench.
+    Workbench,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreationSource {
+    GenerateFromScratch,
+    OfficialEarth,
+    CreateTwoTone,
+    CreateHeightmap,
+    ImportMap,
+}
+
+impl CreationSource {
+    pub const ALL: [Self; 5] = [
+        Self::GenerateFromScratch,
+        Self::OfficialEarth,
+        Self::CreateTwoTone,
+        Self::CreateHeightmap,
+        Self::ImportMap,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GenerateFromScratch => "Generate From Scratch",
+            Self::OfficialEarth => "🌍 Official Earth (Real Terrain)",
+            Self::CreateTwoTone => "Create / Edit Two-Tone",
+            Self::CreateHeightmap => "Create / Edit Heightmap",
+            Self::ImportMap => "Import Existing Map",
+        }
+    }
+}
+
+/// Resolution choice when creating a Two-Tone or Heightmap canvas from scratch in the Creator.
+/// Lets the user choose either a Geodesic Mesh Level (L5–L8 live, L5–L10 bake) OR a 2D Pixel Grid preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatorCanvasResolution {
+    GeodesicLevel(u8),
+    PixelGrid(u32, u32),
+}
+
+impl Default for CreatorCanvasResolution {
+    fn default() -> Self {
+        Self::GeodesicLevel(6)
+    }
+}
+
+impl CreatorCanvasResolution {
+    pub const GEODESIC_OPTIONS: [u8; 6] = [5, 6, 7, 8, 9, 10];
+    pub const PIXEL_PRESETS: [(u32, u32); 6] = [
+        (512, 256),
+        (1024, 512),
+        (2048, 1024),
+        (4096, 2048),
+        (8192, 4096),
+        (16384, 8192),
+    ];
+
+    pub fn label(self) -> String {
+        match self {
+            Self::GeodesicLevel(lvl) => format!(
+                "Geodesic L{lvl} ({} cells)",
+                format_cell_count(GeodesicMesh::expected_cell_count(lvl))
+            ),
+            Self::PixelGrid(w, h) => {
+                let ram_mb = (w as f64 * h as f64 * 6.0) / (1024.0 * 1024.0);
+                format!(
+                    "2D Pixel Map {w}×{h} (~L{}, {:.0} MB)",
+                    self.suggested_world_level(),
+                    ram_mb
+                )
+            }
+        }
+    }
+
+    /// Geodesic level used while live-painting in Geodesic Mesh mode (capped at L7 for silky brush FPS; final bake uses target level).
+    pub fn live_edit_level(self) -> u8 {
+        match self {
+            Self::GeodesicLevel(l) => l.clamp(5, 7),
+            Self::PixelGrid(w, _) => match w {
+                0..=512 => 5,
+                513..=1024 => 6,
+                _ => 7,
+            },
+        }
+    }
+
+    /// Suggested world mesh level (`L5..=L10`) matching this canvas resolution.
+    pub fn suggested_world_level(self) -> u8 {
+        match self {
+            Self::GeodesicLevel(l) => l.clamp(5, 10),
+            Self::PixelGrid(w, _) => match w {
+                0..=512 => 5,
+                513..=1024 => 6,
+                1025..=2048 => 7,
+                2049..=4096 => 8,
+                4097..=8192 => 9,
+                _ => 10,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatorTectonicMode {
+    None,
+    /// Generates plates and runs a tectonic genesis spin-up (Ma) from scratch.
+    SimulateFromScratch,
+    /// Pre-slices / pre-fits plates onto the generated or imported terrain / heightmap.
+    PreFitToTerrain,
+    /// Infers tectonic plates & convergent/divergent Euler poles backwards from painted relief masks.
+    BackwardFromReliefMasks,
+}
+
+impl CreatorTectonicMode {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::SimulateFromScratch,
+        Self::PreFitToTerrain,
+        Self::BackwardFromReliefMasks,
+    ];
+
+    pub fn label(self, is_import: bool) -> &'static str {
+        match self {
+            Self::None => "None (Configure Later in Workbench)",
+            Self::SimulateFromScratch => "Simulate From Scratch (Tectonic Genesis)",
+            Self::PreFitToTerrain if is_import => "Pre-Slice Imported Map into Tectonic Plates",
+            Self::PreFitToTerrain => "Pre-Fit Tectonic Plates to Terrain",
+            Self::BackwardFromReliefMasks => "Infer Backward Tectonics from Relief Masks",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatorTectonicResolution {
+    /// Runs tectonic pre-generation / pre-slicing at fast L6 and cleanly upsamples to L7–L10.
+    FastProxyThenUpsample,
+    /// Runs tectonic pre-generation / pre-slicing natively at the exact chosen mesh level.
+    NativeTargetLevel,
+}
+
+impl CreatorTectonicResolution {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FastProxyThenUpsample => "Fast L6 Proxy → Upsample (Fastest for L7–L10)",
+            Self::NativeTargetLevel => "Native Target Mesh Level (Exact L5–L10)",
+        }
+    }
+}
+
+/// Configuration staged in the "Create New Project" screen before clicking "Create World".
+#[derive(Clone)]
+pub struct NewProjectDraft {
+    pub use_star_system: bool,
+    pub star_system: StarSystem,
+    pub planet: PlanetParams,
+    pub orbit: OrbitalSystem,
+    pub source: CreationSource,
+    pub mesh_level: u8,
+    pub creator_res: CreatorCanvasResolution,
+    pub scratch_cfg: ScratchGenConfig,
+    pub relief_synth_cfg: ReliefSynthConfig,
+    pub synthesize_nontectonic_on_create: bool,
+    pub import_path: Option<PathBuf>,
+    pub import_info: Option<ImageInspectInfo>,
+    pub grayscale_confirmed: bool,
+    pub import_opts: MapImportOptions,
+    pub import_preview_src: Option<Arc<ImportPreviewSource>>,
+    pub import_preview_path_loaded: Option<PathBuf>,
+    pub import_preview_mode: PreviewRenderMode,
+    pub import_preview_rgba: Vec<u8>,
+    pub import_preview_land_pct: f32,
+    pub import_preview_dirty: bool,
+    pub import_preview_rev: u64,
+    pub apply_coastline_pass_on_create: bool,
+    pub coastline_opts: CoastlineOptions,
+    pub tectonic_mode: CreatorTectonicMode,
+    pub tectonic_res: CreatorTectonicResolution,
+    pub plate_gen_cfg: PlateGenConfig,
+    pub tectonic_spinup_ma: f32,
+    pub prefit_relief_ma: f32,
+    pub prefit_coastline_lock: f32,
+    pub ring_preset: RingPreset,
+    pub ring_seed: u64,
+}
+
+impl Default for NewProjectDraft {
+    fn default() -> Self {
+        let mut orbit = OrbitalSystem::default();
+        if let Some(ring) = orbit.primary_ring_mut() {
+            ring.enabled = false;
+        }
+        Self {
+            use_star_system: false,
+            star_system: StarSystem::default(),
+            planet: PlanetParams::default(),
+            orbit,
+            source: CreationSource::GenerateFromScratch,
+            mesh_level: 6,
+            creator_res: CreatorCanvasResolution::GeodesicLevel(6),
+            scratch_cfg: ScratchGenConfig::default(),
+            relief_synth_cfg: ReliefSynthConfig::default(),
+            synthesize_nontectonic_on_create: true,
+            import_path: None,
+            import_info: None,
+            grayscale_confirmed: true,
+            import_opts: MapImportOptions::default(),
+            import_preview_src: None,
+            import_preview_path_loaded: None,
+            import_preview_mode: PreviewRenderMode::Hypsometric,
+            import_preview_rgba: Vec::new(),
+            import_preview_land_pct: 0.0,
+            import_preview_dirty: false,
+            import_preview_rev: 0,
+            apply_coastline_pass_on_create: false,
+            coastline_opts: CoastlineOptions::default(),
+            tectonic_mode: CreatorTectonicMode::None,
+            tectonic_res: CreatorTectonicResolution::FastProxyThenUpsample,
+            plate_gen_cfg: PlateGenConfig::default(),
+            tectonic_spinup_ma: 60.0,
+            prefit_relief_ma: 0.0,
+            prefit_coastline_lock: 1.0,
+            ring_preset: RingPreset::CassiniMultiBand,
+            ring_seed: 42,
+        }
+    }
+}
+
+impl NewProjectDraft {
+    /// Pre-configured Official Earth preset using the bundled NASA/ETOPO real Earth heightmap,
+    /// exact NASA Earth physical/orbital constants, Sun (1.000 L☉, 1,361 W/m², 5,772 K @ 1.000 AU),
+    /// Moon (384,400 km, 27.32166 d sidereal period, 5.145° inclination, 1,737.4 km radius),
+    /// and the full Solar System.
+    pub fn official_earth() -> Self {
+        let star_system = StarSystem::from_preset(StarSystemPreset::SolarSystem);
+        let planet = PlanetParams::earth_official();
+        let orbit = OrbitalSystem::earth_sun_moon();
+        let import_opts = earth_heightmap_import_options();
+        let import_info = inspect_image_bytes(EARTH_HEIGHTMAP_BYTES).ok();
+        let preview_src = ImportPreviewSource::from_bytes(EARTH_HEIGHTMAP_BYTES)
+            .ok()
+            .map(Arc::new);
+        let mut draft = Self {
+            use_star_system: true,
+            star_system,
+            planet,
+            orbit,
+            source: CreationSource::OfficialEarth,
+            mesh_level: 6,
+            creator_res: CreatorCanvasResolution::GeodesicLevel(6),
+            import_path: None,
+            import_info,
+            grayscale_confirmed: true,
+            import_opts,
+            import_preview_src: preview_src,
+            import_preview_path_loaded: None,
+            import_preview_mode: PreviewRenderMode::Hypsometric,
+            import_preview_dirty: true,
+            apply_coastline_pass_on_create: false,
+            tectonic_mode: CreatorTectonicMode::None,
+            ..Default::default()
+        };
+        draft.refresh_import_preview();
+        draft
+    }
+
+    pub fn sync_from_active_system_body(&mut self) {
+        if !self.use_star_system {
+            return;
+        }
+        let aid = self.star_system.active_body_id;
+        if let Some(b) = self.star_system.body_mut(aid) {
+            b.sync_planet_params_from_body();
+            self.planet = b.planet_params.clone();
+        }
+        self.orbit = self.star_system.build_orbital_system_for_body(aid);
+    }
+
+    /// Ensures the cached downsampled import preview image is loaded and re-rendered when dirty.
+    pub fn refresh_import_preview(&mut self) {
+        if self.source == CreationSource::OfficialEarth {
+            if self.import_preview_src.is_none() || self.import_preview_path_loaded.is_some() {
+                self.import_preview_path_loaded = None;
+                self.import_preview_src = ImportPreviewSource::from_bytes(EARTH_HEIGHTMAP_BYTES)
+                    .ok()
+                    .map(Arc::new);
+                self.import_preview_dirty = true;
+            }
+        } else if self.import_path != self.import_preview_path_loaded {
+            self.import_preview_path_loaded = self.import_path.clone();
+            self.import_preview_src = self
+                .import_path
+                .as_ref()
+                .and_then(|p| ImportPreviewSource::load(p).ok().map(Arc::new));
+            self.import_preview_dirty = true;
+        }
+        if self.import_preview_dirty {
+            if let Some(ref src) = self.import_preview_src {
+                let (rgba, land_frac) = src.render_preview_rgba(
+                    &self.planet,
+                    &self.import_opts,
+                    self.import_preview_mode,
+                    IMPORT_PREVIEW_W,
+                    IMPORT_PREVIEW_H,
+                );
+                self.import_preview_rgba = rgba;
+                self.import_preview_land_pct = land_frac * 100.0;
+                self.import_preview_rev = self.import_preview_rev.wrapping_add(1);
+            } else {
+                self.import_preview_rgba.clear();
+                self.import_preview_land_pct = 0.0;
+            }
+            self.import_preview_dirty = false;
+        }
+    }
+    pub fn apply_preset(&mut self, preset: PlanetPreset) {
+        self.planet = PlanetParams::from_preset(preset);
+        if let Some(ring) = self.orbit.primary_ring_mut() {
+            match preset {
+                PlanetPreset::SuperWorldRinged => {
+                    ring.enabled = true;
+                    ring.inner_altitude_km = 2_500.0;
+                    ring.outer_altitude_km = 47_500.0;
+                    ring.inclination_deg = 0.0;
+                    ring.profile = RingBandProfile::generate(RingPreset::ThreeBandResia, 128, 7);
+                    self.ring_preset = RingPreset::ThreeBandResia;
+                }
+                _ => {
+                    ring.enabled = false;
+                }
+            }
+        }
+    }
+
+    pub fn ensure_primary_ring(&mut self) -> &mut PlanetaryRing {
+        if self.orbit.primary_ring().is_none() {
+            self.orbit
+                .occluders
+                .push(terranova_core::Occluder::Ring(PlanetaryRing::default()));
+        }
+        self.orbit.primary_ring_mut().expect("ring ensured")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Map2D,
+    Globe3D,
+    /// Side-by-side: 2D Map on left, 3D Globe on right.
+    SplitHorizontal,
+    /// Stacked vertically: 2D Map on top, 3D Globe on bottom.
+    SplitVertical,
+}
+
+impl ViewMode {
+    pub fn has_2d(self) -> bool {
+        !matches!(self, Self::Globe3D)
+    }
+
+    pub fn has_3d(self) -> bool {
+        !matches!(self, Self::Map2D)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Projection2D {
+    Equirectangular,
+    Mollweide,
+}
+
+impl Projection2D {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Equirectangular => "Equirectangular (2:1)",
+            Self::Mollweide => "Mollweide (Equal-Area)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapOverlay {
+    Elevation,
+    HeightmapGray,
+    TwoToneMask,
+    Landmasses,
+    TectonicPlates,
+    CrustalAge,
+    BoundaryStress,
+    SunsetTerminator,
+    DaylightHours,
+    DailyInsolation,
+    RingShadowDaily,
+    WeatherComposite,
+    LiveWeatherAwx,
+    CloudCover,
+    AirTemperature,
+    SeaTemperatureAndCurrents,
+    Precipitation,
+    SurfacePressureAndWinds,
+    UpperJetStreams,
+    VerticalAirMotion,
+    SnowAndSeaIce,
+    Biomes,
+    RainfallBasins,
+    RiversAndLakes,
+    GlaciersAndSeaIce,
+    BiomeAnomaly,
+    ShorelineModifiers,
+    ReliefMasks,
+    BathymetryHints,
+}
+
+impl MapOverlay {
+    pub const ALL: [Self; 29] = [
+        Self::Elevation,
+        Self::HeightmapGray,
+        Self::TwoToneMask,
+        Self::ReliefMasks,
+        Self::Landmasses,
+        Self::TectonicPlates,
+        Self::CrustalAge,
+        Self::BoundaryStress,
+        Self::SunsetTerminator,
+        Self::DaylightHours,
+        Self::DailyInsolation,
+        Self::RingShadowDaily,
+        Self::WeatherComposite,
+        Self::LiveWeatherAwx,
+        Self::CloudCover,
+        Self::AirTemperature,
+        Self::SeaTemperatureAndCurrents,
+        Self::Precipitation,
+        Self::SurfacePressureAndWinds,
+        Self::UpperJetStreams,
+        Self::VerticalAirMotion,
+        Self::SnowAndSeaIce,
+        Self::Biomes,
+        Self::RainfallBasins,
+        Self::RiversAndLakes,
+        Self::GlaciersAndSeaIce,
+        Self::BiomeAnomaly,
+        Self::ShorelineModifiers,
+        Self::BathymetryHints,
+    ];
+
+    pub fn is_weather_overlay(self) -> bool {
+        matches!(
+            self,
+            Self::WeatherComposite
+                | Self::LiveWeatherAwx
+                | Self::CloudCover
+                | Self::AirTemperature
+                | Self::SeaTemperatureAndCurrents
+                | Self::Precipitation
+                | Self::SurfacePressureAndWinds
+                | Self::UpperJetStreams
+                | Self::VerticalAirMotion
+                | Self::SnowAndSeaIce
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Elevation => "Height Map (Hypsometric)",
+            Self::HeightmapGray => "Heightmap (Grayscale)",
+            Self::TwoToneMask => "Two-Tone Landmask",
+            Self::Landmasses => "Landmasses (IDs)",
+            Self::TectonicPlates => "Tectonic Plates & Boundaries",
+            Self::CrustalAge => "Crustal Age (Ma)",
+            Self::BoundaryStress => "Boundary Stress / Orogeny",
+            Self::SunsetTerminator => "Sunset / Sundown Terminator",
+            Self::DaylightHours => "Daily Daylight Hours",
+            Self::DailyInsolation => "Daily Insolation (W/m²)",
+            Self::RingShadowDaily => "Ring Shadow Attenuation (%)",
+            Self::WeatherComposite => "Weather Composite (Clouds+Rain)",
+            Self::LiveWeatherAwx => "Live Weather (AWX Radar / Fronts)",
+            Self::CloudCover => "Cloud Cover (3-Layer + Storms)",
+            Self::AirTemperature => "Air Temperature (°C)",
+            Self::SeaTemperatureAndCurrents => "Sea Temp & Ocean Currents",
+            Self::Precipitation => "Precipitation (Rain / Snow)",
+            Self::SurfacePressureAndWinds => "Surface Pressure & Winds",
+            Self::UpperJetStreams => "Upper Jet Streams (250 hPa)",
+            Self::VerticalAirMotion => "Vertical Air (Updraft/Downdraft)",
+            Self::SnowAndSeaIce => "Snowpack & Sea Ice (Cryosphere)",
+            Self::Biomes => "Biomes (18 Physical + Custom)",
+            Self::RainfallBasins => "Rainfall Basins / Watersheds",
+            Self::RiversAndLakes => "Rivers & Lakes (Fresh / Saline)",
+            Self::GlaciersAndSeaIce => "Glaciers, Ice Sheets & Sea Ice (SIA)",
+            Self::BiomeAnomaly => "Biome Naturalness / Anomaly Map",
+            Self::ShorelineModifiers => "Shoreline Modifiers",
+            Self::ReliefMasks => "Height-Biome Relief Masks",
+            Self::BathymetryHints => "Ocean Depth Hints",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrbitPlayMode {
+    /// Sweeps day-of-year at fixed clock hour (smooth seasonal tilt & ring shadow migration).
+    AnnualFixedClock,
+    /// Sweeps 1 full local day on the chosen day-of-year (live sunrise/sunset terminator).
+    DiurnalDay,
+    /// Advances both day-of-year and local clock simultaneously.
+    CombinedOrbit,
+}
+
+impl OrbitPlayMode {
+    pub const ALL: [Self; 3] = [
+        Self::AnnualFixedClock,
+        Self::DiurnalDay,
+        Self::CombinedOrbit,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AnnualFixedClock => "Annual Tilt (Fixed Clock)",
+            Self::DiurnalDay => "1-Day Diurnal Sweep",
+            Self::CombinedOrbit => "Combined Spin + Orbit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTab {
+    PointInfo,
+    PlanetAndRings,
+    TerrainAndCoast,
+    Tectonics,
+    Insolation,
+    Climate,
+    HydrologyAndBiomes,
+    Landmasses,
+    ImportExport,
+}
+
+impl InspectorTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PointInfo => "Point Info",
+            Self::PlanetAndRings => "Planet & Rings",
+            Self::TerrainAndCoast => "Terrain & Coast",
+            Self::Tectonics => "Tectonics",
+            Self::Insolation => "Insolation & Sun",
+            Self::Climate => "Climate & Weather",
+            Self::HydrologyAndBiomes => "Hydrology & Biomes",
+            Self::Landmasses => "Landmasses",
+            Self::ImportExport => "Import / Export",
+        }
+    }
+}
+
+pub struct ClimateBuildOutput {
+    pub climate: AnnualClimate,
+    pub equirect_lut: EquirectLut,
+    pub hydrology: Option<HydrologyState>,
+    pub cryosphere: Option<CryosphereState>,
+    pub biome_map: Option<BiomeMap>,
+    pub inverse_report: Option<InverseClimateReport>,
+    pub status: String,
+    pub cancelled: bool,
+}
+
+pub struct PendingClimateJob {
+    pub label: String,
+    pub rx: Receiver<ClimateBuildOutput>,
+    pub progress: Arc<ClimateProgressTracker>,
+    pub started_at: std::time::Instant,
+}
+
+/// Result returned asynchronously when building a new world or switching mesh level (L5–L10).
+pub struct WorldBuildOutput {
+    pub mesh: GeodesicMesh,
+    pub equirect_lut: EquirectLut,
+    pub terrain: PlanetTerrain,
+    pub planet: PlanetParams,
+    pub orbit: OrbitalSystem,
+    pub star_system: Option<StarSystem>,
+    pub secondary_worlds: Vec<SavedSecondaryWorld>,
+    pub loaded_climate: Option<(AnnualClimate, EquirectLut)>,
+    pub loaded_climate_cfg: Option<ClimateForcingConfig>,
+    pub loaded_stations: Option<Vec<WeatherStation>>,
+    pub simulation_mode: SimulationMode,
+    pub scratch_cfg: ScratchGenConfig,
+    pub coastline_opts: CoastlineOptions,
+    pub plate_gen_cfg: PlateGenConfig,
+    pub tectonics: Option<TectonicState>,
+    pub status: String,
+}
+
+pub struct PendingJob {
+    pub label: String,
+    pub rx: Receiver<Result<WorldBuildOutput, String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveWeatherView {
+    /// Complete full planetary year dataset (drives Hydrology, Glaciers, Biomes & Annual Climographs).
+    FullYear,
+    /// In-progress partial-span weather window (isolated from full-year climate until 1 year is completed).
+    PartialWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LiveAwxMapMode {
+    /// Live synthesized clouds + weather radar (green/yellow/red rain & thunderstorm cores, cyan snow/blizzards).
+    #[default]
+    CompositeRadar,
+    /// Live surface air temperature showing the east-to-west diurnal sun wave + synoptic warm/cold fronts.
+    LiveTempDiurnal,
+    /// Live precipitation radar (mm/hr rain, thunderstorm hot cells & snow/blizzard bands).
+    LivePrecipStorms,
+    /// Live synoptic surface wind & gust heatmap (gale/storm cores).
+    LiveWindGusts,
+}
+
+impl LiveAwxMapMode {
+    pub const ALL: [Self; 4] = [
+        Self::CompositeRadar,
+        Self::LiveTempDiurnal,
+        Self::LivePrecipStorms,
+        Self::LiveWindGusts,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CompositeRadar => "Radar Composite",
+            Self::LiveTempDiurnal => "Live Temp (Diurnal)",
+            Self::LivePrecipStorms => "Rain / Snow Radar",
+            Self::LiveWindGusts => "Wind & Gusts",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JetDrawMode {
+    /// Click individual waypoints on the map; click Finish / right-click / Enter to commit.
+    ClickWaypoints,
+    /// Click-and-drag a curved ribbon across the map; auto-simplifies into waypoints on release.
+    #[default]
+    FreehandRibbon,
+}
+
+/// Active loaded world data (present only once the user creates or opens a project).
+pub struct WorldState {
+    pub simulation_mode: SimulationMode,
+    pub mesh: GeodesicMesh,
+    pub equirect_lut: EquirectLut,
+
+    pub planet: PlanetParams,
+    pub orbit: OrbitalSystem,
+    pub star_system: Option<StarSystem>,
+    pub secondary_worlds: HashMap<u32, SavedSecondaryWorld>,
+    pub terrain: PlanetTerrain,
+    pub relief_synth_cfg: ReliefSynthConfig,
+    pub climate_cfg: ClimateForcingConfig,
+    pub climate_sim_cfg: ClimateSimConfig,
+    /// Currently displayed & scrubbed weather dataset on the 2D/3D viewport (`FullYear` or `PartialWindow`).
+    pub climate: Option<AnnualClimate>,
+    pub climate_lut: Option<EquirectLut>,
+    /// Canonical full-year weather dataset (the ONLY climate source used by Hydrology, Glaciers, Biomes & Climographs).
+    pub annual_climate: Option<AnnualClimate>,
+    pub annual_climate_lut: Option<EquirectLut>,
+    /// Isolated partial-span weather simulation (`< 1` full planetary year) or Year 2+ overflow.
+    pub partial_climate: Option<AnnualClimate>,
+    pub partial_climate_lut: Option<EquirectLut>,
+    pub active_weather_view: ActiveWeatherView,
+    // Milestone 5: Hydrology, Lakes, Rainfall Basins, SIA Cryosphere, Biomes & Backward Solver
+    pub hydrology: Option<HydrologyState>,
+    pub hydrology_cfg: HydrologyConfig,
+    pub cryosphere: Option<CryosphereState>,
+    pub cryosphere_cfg: CryosphereConfig,
+    pub climate_erosion_cfg: ClimateErosionConfig,
+    pub biome_map: Option<BiomeMap>,
+    pub biome_palette: BiomePalette,
+    /// Number of elevation-aware majority-filter smoothing passes applied during biome classification (`0..=3`).
+    pub biome_smooth_passes: u8,
+    pub inverse_report: Option<InverseClimateReport>,
+    pub show_rivers_and_lakes: bool,
+    pub show_hydro_labels: bool,
+    pub show_painted_biome_targets: bool,
+    pub show_wind_streamlines: bool,
+    pub show_upper_jets: bool,
+    pub show_ocean_currents: bool,
+    pub show_forcing_markers: bool,
+    pub show_animated_clouds: bool,
+    pub show_snow_and_ice: bool,
+    pub streamline_phase: f32,
+    pub cloud_drift_phase: f32,
+    pub weather_playing: bool,
+    pub weather_speed_yr_per_min: f64,
+    pub weather_gif_cfg: WeatherGifConfig,
+    pub place_vertical_dir: VerticalForcingDir,
+    pub place_temp_layer: TempSourceLayer,
+    pub place_wind_layer: WindForcingLayer,
+    pub place_wind_mode: WindForcingMode,
+    pub place_ocean_coupling: OceanForcingCoupling,
+    pub jet_draw_mode: JetDrawMode,
+    pub jet_draft_points: Vec<DVec3>,
+    pub jet_draft_closed: bool,
+    pub inspected_unit: Option<DVec3>,
+    pub cached_climograph: Option<(u32, StationClimograph)>,
+    pub climograph_dirty: bool,
+    /// Compact `512x256` RGBA8 cloud/rain/wind-drift texture uploaded to the 3D globe shader.
+    pub shared_weather_cloud_rgba: Arc<Vec<u8>>,
+    pub weather_cloud_rev: u64,
+
+    // Editing, generation & tectonic simulation state
+    pub scratch_cfg: ScratchGenConfig,
+    pub brush: BrushSettings,
+    pub coastline_opts: CoastlineOptions,
+    pub plate_gen_cfg: PlateGenConfig,
+    pub tectonics: Option<TectonicState>,
+    pub selected_plate_id: Option<u16>,
+    pub show_plate_vectors: bool,
+    pub tectonic_playing: bool,
+    pub tectonic_speed_ma_per_s: f32,
+    pub tectonic_step_accum_s: f64,
+    pub standalone_erosion_cfg: ErosionConfig,
+    pub gif_opts: GifExportOptions,
+    pub sunset_gif_cfg: SunsetGifConfig,
+    pub stations: Vec<WeatherStation>,
+    pub selected_station_id: Option<u32>,
+    pub show_stations: bool,
+    pub cached_station_profile: Option<(u32, AnnualSolarProfile)>,
+    pub solar_profile_dirty: bool,
+    pub import_opts: MapImportOptions,
+    pub export_opts: HeightmapExportOptions,
+    pub aux_export_res: ExportResolution,
+    pub normal_exaggeration: f32,
+    pub awx_export_opts: AwxExportOptions,
+    pub vector_export_opts: VectorExportOptions,
+    pub live_weather_seed: u64,
+    /// Optional `.awx` / `.awxm` archive loaded into the Live Weather Sandbox for inspection & map playback.
+    pub live_awx_runtime: Option<Arc<AwxWeatherRuntime>>,
+    pub live_awx_path: Option<PathBuf>,
+    pub live_awx_playing: bool,
+    pub live_awx_speed_hrs_per_sec: f64,
+    pub live_awx_sim_day: f64,
+    pub live_awx_mode: LiveAwxMapMode,
+    /// Cached 60 FPS Lagrangian synoptic storm & Fujiwhara merger simulator state + latest snapshot.
+    pub live_storm_cache: StormSimCache,
+    pub live_storm_snapshot: AwxStormSnapshot,
+    pub show_live_storm_markers: bool,
+
+    pub selected_landmass_id: Option<u32>,
+    pub active_tab: InspectorTab,
+
+    // Viewports & visual toggles (2D only by default; 3D toggleable + side-by-side/stacked!)
+    pub view_mode: ViewMode,
+    /// Fraction of viewport allocated to the 2D map when split (`0.15..=0.85`).
+    pub split_ratio: f32,
+    pub projection_2d: Projection2D,
+    pub overlay: MapOverlay,
+    pub show_legend: bool,
+    pub show_hillshade: bool,
+    pub show_contours: bool,
+    pub show_graticule: bool,
+    pub show_day_night: bool,
+    pub show_ring_shadow: bool,
+
+    // Orbital time preview controls
+    pub orbit_playing: bool,
+    pub orbit_play_mode: OrbitPlayMode,
+    pub preview_year_frac: f64,
+    pub preview_day_frac: f64,
+    pub orbit_speed_days_per_sec: f64,
+
+    // 2D camera state
+    pub map2d_pan: [f32; 2],
+    pub map2d_zoom: f32,
+
+    // 3D globe camera state
+    pub globe_yaw: f32,
+    pub globe_pitch: f32,
+    pub globe_distance: f32,
+
+    // Live hover telemetry (cleared before each viewport pass to prevent stale jumps)
+    pub hover_unit: Option<DVec3>,
+    pub hover_cell: Option<usize>,
+
+    // Rasterized texture buffers
+    pub equirect_rgba: Vec<u8>,
+    pub shared_equirect_rgba: Arc<Vec<u8>>,
+    pub mollweide_rgba: Vec<u8>,
+    pub texture_dirty: bool,
+    pub texture_revision: u64,
+    pub ring_dirty: bool,
+
+    // Zoom-adaptive crisp detail tile for L7–L10 when zoomed in on 2D Equirectangular
+    pub detail_tile_rgba: Vec<u8>,
+    pub detail_tile_uv: [f64; 4], // [u0, v0, u1, v1]
+    pub detail_tile_rev: u64,
+    pub detail_tile_active: bool,
+
+    // Import & ring UI state
+    pub import_path: Option<PathBuf>,
+    pub import_info: Option<ImageInspectInfo>,
+    pub grayscale_confirmed: bool,
+    pub ring_preset: RingPreset,
+    pub ring_seed: u64,
+
+    // Undo / redo history (depth adapts automatically for L8–L10 RAM safety)
+    undo_stack: Vec<PlanetTerrain>,
+    redo_stack: Vec<PlanetTerrain>,
+    pub stroke_in_progress: bool,
+}
+
+impl WorldState {
+    pub fn from_build(out: WorldBuildOutput) -> Self {
+        let is_earth = out.planet.name == "Earth";
+        let mesh_level = out.mesh.level;
+        let brush = BrushSettings {
+            radius_km: (out.planet.diameter_km * 0.045).clamp(25.0, 4_000.0),
+            ..Default::default()
+        };
+        let empty_rgba = vec![0u8; PREVIEW_TEX_W * PREVIEW_TEX_H * 4];
+        let mut world = Self {
+            simulation_mode: out.simulation_mode,
+            mesh: out.mesh,
+            equirect_lut: out.equirect_lut,
+            planet: out.planet,
+            orbit: out.orbit,
+            star_system: out.star_system,
+            secondary_worlds: out
+                .secondary_worlds
+                .into_iter()
+                .map(|w| (w.body_id, w))
+                .collect(),
+            terrain: out.terrain,
+            relief_synth_cfg: ReliefSynthConfig::default(),
+            climate_cfg: out.loaded_climate_cfg.unwrap_or_default(),
+            climate_sim_cfg: out
+                .loaded_climate
+                .as_ref()
+                .map(|(c, _)| c.config.clone())
+                .unwrap_or_else(|| {
+                    if is_earth {
+                        ClimateSimConfig::official_earth_benchmark(mesh_level)
+                    } else {
+                        ClimateSimConfig::default()
+                    }
+                }),
+            climate: None,
+            climate_lut: None,
+            annual_climate: None,
+            annual_climate_lut: None,
+            partial_climate: None,
+            partial_climate_lut: None,
+            active_weather_view: ActiveWeatherView::FullYear,
+            hydrology: None,
+            hydrology_cfg: HydrologyConfig::default(),
+            cryosphere: None,
+            cryosphere_cfg: CryosphereConfig::default(),
+            climate_erosion_cfg: ClimateErosionConfig::default(),
+            biome_map: None,
+            biome_palette: BiomePalette::Natural,
+            biome_smooth_passes: 1,
+            inverse_report: None,
+            show_rivers_and_lakes: true,
+            show_hydro_labels: true,
+            show_painted_biome_targets: true,
+            show_wind_streamlines: true,
+            show_upper_jets: false,
+            show_ocean_currents: true,
+            show_forcing_markers: true,
+            show_animated_clouds: true,
+            show_snow_and_ice: true,
+            streamline_phase: 0.0,
+            cloud_drift_phase: 0.0,
+            weather_playing: false,
+            weather_speed_yr_per_min: 4.5,
+            weather_gif_cfg: WeatherGifConfig::default(),
+            place_vertical_dir: VerticalForcingDir::Updraft,
+            place_temp_layer: TempSourceLayer::Sea,
+            place_wind_layer: WindForcingLayer::UpperJet,
+            place_wind_mode: WindForcingMode::HardOverride,
+            place_ocean_coupling: OceanForcingCoupling::Coupled,
+            jet_draw_mode: JetDrawMode::FreehandRibbon,
+            jet_draft_points: Vec::new(),
+            jet_draft_closed: false,
+            inspected_unit: None,
+            cached_climograph: None,
+            climograph_dirty: true,
+            shared_weather_cloud_rgba: Arc::new(vec![0u8; CLOUD_TEX_W * CLOUD_TEX_H * 4]),
+            weather_cloud_rev: 0,
+            scratch_cfg: out.scratch_cfg,
+            brush,
+            coastline_opts: out.coastline_opts,
+            plate_gen_cfg: out.plate_gen_cfg,
+            tectonics: out.tectonics,
+            selected_plate_id: None,
+            show_plate_vectors: true,
+            tectonic_playing: false,
+            tectonic_speed_ma_per_s: 3.0,
+            tectonic_step_accum_s: 0.0,
+            standalone_erosion_cfg: ErosionConfig::default(),
+            gif_opts: GifExportOptions::default(),
+            sunset_gif_cfg: SunsetGifConfig::default(),
+            stations: if let Some(saved_st) = out.loaded_stations.filter(|v| !v.is_empty()) {
+                saved_st
+            } else if is_earth {
+                WeatherStation::earth_reference_stations()
+            } else {
+                vec![
+                    WeatherStation {
+                        id: 1,
+                        name: "Northern Mid-Lat".to_owned(),
+                        pos_unit: unit_from_lat_lon(38.0_f64.to_radians(), 12.0_f64.to_radians()),
+                        color_rgb: [255, 210, 82],
+                    },
+                    WeatherStation {
+                        id: 2,
+                        name: "Subtropical Ring-Zone".to_owned(),
+                        pos_unit: unit_from_lat_lon(22.0_f64.to_radians(), -45.0_f64.to_radians()),
+                        color_rgb: [98, 224, 245],
+                    },
+                ]
+            },
+            selected_station_id: Some(1),
+            show_stations: true,
+            cached_station_profile: None,
+            solar_profile_dirty: true,
+            import_opts: if is_earth {
+                earth_heightmap_import_options()
+            } else {
+                MapImportOptions::default()
+            },
+            export_opts: HeightmapExportOptions::default(),
+            aux_export_res: ExportResolution::Res2048,
+            normal_exaggeration: 6.0,
+            awx_export_opts: AwxExportOptions::default(),
+            vector_export_opts: VectorExportOptions::default(),
+            live_weather_seed: 2026,
+            live_awx_runtime: None,
+            live_awx_path: None,
+            live_awx_playing: false,
+            live_awx_speed_hrs_per_sec: 6.0,
+            live_awx_sim_day: 112.0,
+            live_awx_mode: LiveAwxMapMode::CompositeRadar,
+            live_storm_cache: StormSimCache::default(),
+            live_storm_snapshot: AwxStormSnapshot::default(),
+            show_live_storm_markers: true,
+            selected_landmass_id: None,
+            active_tab: if is_earth {
+                InspectorTab::Climate
+            } else {
+                InspectorTab::TerrainAndCoast
+            },
+            view_mode: ViewMode::Map2D, // Default: 2D viewport only (3D toggleable)
+            split_ratio: 0.55,
+            projection_2d: Projection2D::Equirectangular,
+            overlay: MapOverlay::Elevation,
+            show_legend: true,
+            show_hillshade: true,
+            show_contours: false,
+            show_graticule: true,
+            show_day_night: false,
+            show_ring_shadow: !is_earth,
+            orbit_playing: false,
+            orbit_play_mode: OrbitPlayMode::AnnualFixedClock,
+            preview_year_frac: if is_earth { 0.31 } else { 0.25 },
+            preview_day_frac: 0.50,
+            orbit_speed_days_per_sec: 12.0,
+            map2d_pan: [0.0, 0.0],
+            map2d_zoom: 1.0,
+            globe_yaw: -0.45,
+            globe_pitch: 0.32,
+            globe_distance: 2.9,
+            hover_unit: None,
+            hover_cell: None,
+            equirect_rgba: empty_rgba.clone(),
+            shared_equirect_rgba: Arc::new(empty_rgba),
+            mollweide_rgba: vec![0u8; PREVIEW_TEX_W * PREVIEW_TEX_H * 4],
+            texture_dirty: true,
+            texture_revision: 0,
+            ring_dirty: true,
+            detail_tile_rgba: Vec::new(),
+            detail_tile_uv: [0.0, 0.0, 1.0, 1.0],
+            detail_tile_rev: u64::MAX,
+            detail_tile_active: false,
+            import_path: None,
+            import_info: None,
+            grayscale_confirmed: true,
+            ring_preset: RingPreset::CassiniMultiBand,
+            ring_seed: 42,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            stroke_in_progress: false,
+        };
+        if let Some((clim, lut)) = out.loaded_climate {
+            world.install_climate_dataset(clim, lut);
+        }
+        world
+    }
+
+    /// Returns the true physical `(solar_year_frac, solar_day_frac)` matching the current timeline position.
+    /// Locks 2D terminator, 3D sun/rings, hover telemetry & weather frames to the exact same physical instant
+    /// across custom planet years, partial windows, sub-daily runs, and extended multi-year simulations!
+    pub fn effective_solar_year_day_frac(&self) -> (f64, f64) {
+        if let Some(ref clim) = self.climate {
+            if !clim.is_periodic_full_year {
+                let yr = self.planet.year_length_earth_days.max(1.0);
+                let day_len = (self.planet.day_length_hours / 24.0).max(1.0 / 24.0);
+                let sim_day = clim.day_at_phase(self.preview_year_frac);
+                let yf = (sim_day / yr).rem_euclid(1.0);
+                let df = if clim.config.interval.is_subdaily() {
+                    (sim_day / day_len).rem_euclid(1.0)
+                } else {
+                    self.preview_day_frac
+                };
+                return (yf, df);
+            }
+        }
+        (self.preview_year_frac, self.preview_day_frac)
+    }
+
+    /// Switches which simulated weather dataset is displayed & scrubbed on the 2D/3D map
+    /// (`FullYear` vs. isolated `PartialWindow`), without overwriting either dataset.
+    pub fn switch_weather_view(&mut self, view: ActiveWeatherView) {
+        self.active_weather_view = view;
+        self.weather_playing = false;
+        match view {
+            ActiveWeatherView::FullYear => {
+                self.climate = self.annual_climate.clone();
+                self.climate_lut = self.annual_climate_lut.clone();
+            }
+            ActiveWeatherView::PartialWindow => {
+                self.climate = self.partial_climate.clone();
+                self.climate_lut = self.partial_climate_lut.clone();
+                self.preview_year_frac = 0.0;
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// Routes a newly simulated or loaded weather dataset cleanly:
+    /// - Full periodic year → stored in `annual_climate` (unlocks Hydrology/Glaciers/Biomes/Climographs).
+    /// - Partial/continued sim reaching `>= 1.0` planetary year → splits exact 1-year slice into
+    ///   `annual_climate` AND carries any extra overflow days into `partial_climate` for Year 2+.
+    /// - Strictly partial sim (`< 1.0` year) → stored ONLY in `partial_climate` so full-year
+    ///   weather, hydrology, glaciers, biomes, and climographs remain completely untouched!
+    ///
+    /// Returns `(updated_full_year, optional_promotion_message)`.
+    pub fn install_climate_dataset(
+        &mut self,
+        clim: AnnualClimate,
+        lut: EquirectLut,
+    ) -> (bool, Option<String>) {
+        let yr_days = self.planet.year_length_earth_days.max(1.0);
+        if clim.is_periodic_full_year {
+            self.annual_climate = Some(clim);
+            self.annual_climate_lut = Some(lut);
+            self.switch_weather_view(ActiveWeatherView::FullYear);
+            self.climograph_dirty = true;
+            return (true, None);
+        }
+
+        if let Some((completed_year, overflow_next)) = clim.split_completed_year(yr_days, &self.planet) {
+            let note = if let Some(ov) = overflow_next {
+                let s0 = ov.sim_start_day;
+                let s1 = ov.sim_end_day;
+                self.partial_climate = Some(ov);
+                self.partial_climate_lut = Some(lut.clone());
+                format!(
+                    "1 full year completed & promoted to Full-Year Climate! Extra Days {s0:.1}–{s1:.1} carried into Year 2 Partial Sim."
+                )
+            } else {
+                self.partial_climate = None;
+                self.partial_climate_lut = None;
+                "1 full year completed & promoted to Full-Year Climate (Biomes/Hydrology/Glaciers unlocked!).".to_owned()
+            };
+            self.annual_climate = Some(completed_year);
+            self.annual_climate_lut = Some(lut);
+            self.switch_weather_view(ActiveWeatherView::FullYear);
+            self.climograph_dirty = true;
+            return (true, Some(note));
+        }
+
+        // Strictly partial (< 1 full year): keep completely isolated from full-year climate!
+        self.partial_climate = Some(clim);
+        self.partial_climate_lut = Some(lut);
+        self.switch_weather_view(ActiveWeatherView::PartialWindow);
+        (false, None)
+    }
+
+    fn max_undo_steps(&self) -> usize {
+        match self.mesh.level {
+            0..=6 => 24,
+            7 => 8,
+            8 => 3,
+            _ => 1, // L9–L10 memory-safe undo budget
+        }
+    }
+
+    pub fn push_undo_snapshot(&mut self) {
+        let cap = self.max_undo_steps();
+        while self.undo_stack.len() >= cap {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.terrain.clone());
+        self.redo_stack.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            if prev.mesh_level == self.mesh.level {
+                let current = std::mem::replace(&mut self.terrain, prev);
+                self.redo_stack.push(current);
+                self.resegment_and_mark_dirty();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            if next.mesh_level == self.mesh.level {
+                let current = std::mem::replace(&mut self.terrain, next);
+                self.undo_stack.push(current);
+                self.resegment_and_mark_dirty();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.texture_dirty = true;
+        self.detail_tile_rev = u64::MAX;
+    }
+
+    pub fn mark_solar_dirty(&mut self) {
+        self.solar_profile_dirty = true;
+        self.climograph_dirty = true;
+        self.mark_dirty();
+    }
+
+    /// Refreshes the cached Climograph + Wind Rose + Köppen classification for the selected station
+    /// strictly from the canonical full-year climate (`annual_climate`), never from partial sims!
+    pub fn ensure_selected_station_climograph(&mut self) -> Option<&StationClimograph> {
+        let sel_id = self.selected_station_id?;
+        let climate = self.annual_climate.as_ref()?;
+        let needs = self.climograph_dirty
+            || self
+                .cached_climograph
+                .as_ref()
+                .map(|(id, _)| *id != sel_id)
+                .unwrap_or(true);
+        if needs {
+            let st = self.stations.iter().find(|s| s.id == sel_id)?;
+            let cg = StationClimograph::extract(st.pos_unit, &self.planet, climate);
+            self.cached_climograph = Some((sel_id, cg));
+            self.climograph_dirty = false;
+        }
+        self.cached_climograph.as_ref().map(|(_, c)| c)
+    }
+
+    /// Refreshes the cached annual Sunrise/Sunset/Ring-Eclipse profile for the selected station.
+    pub fn ensure_selected_station_profile(&mut self) -> Option<&AnnualSolarProfile> {
+        let sel_id = self.selected_station_id?;
+        let needs = self.solar_profile_dirty
+            || self
+                .cached_station_profile
+                .as_ref()
+                .map(|(id, _)| *id != sel_id)
+                .unwrap_or(true);
+        if needs {
+            let st = self.stations.iter().find(|s| s.id == sel_id)?;
+            let prof = compute_annual_solar_profile(st.pos_unit, &self.planet, &self.orbit, 60, 48);
+            self.cached_station_profile = Some((sel_id, prof));
+            self.solar_profile_dirty = false;
+        }
+        self.cached_station_profile.as_ref().map(|(_, p)| p)
+    }
+
+    pub fn add_station_at(&mut self, pos_unit: DVec3) -> u32 {
+        let next_id = self.stations.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        const PALETTE: [[u8; 3]; 6] = [
+            [255, 210, 82],
+            [98, 224, 245],
+            [245, 118, 148],
+            [132, 238, 148],
+            [202, 152, 255],
+            [255, 158, 92],
+        ];
+        let color_rgb = PALETTE[(next_id as usize - 1) % PALETTE.len()];
+        let (lat, lon) = terranova_core::lat_lon_from_unit(pos_unit);
+        self.stations.push(WeatherStation {
+            id: next_id,
+            name: format!(
+                "Station {} ({:+.0}°, {:+.0}°)",
+                next_id,
+                lat.to_degrees(),
+                lon.to_degrees()
+            ),
+            pos_unit: pos_unit.normalize(),
+            color_rgb,
+        });
+        self.selected_station_id = Some(next_id);
+        self.solar_profile_dirty = true;
+        self.climograph_dirty = true;
+        next_id
+    }
+
+    pub fn resegment_and_mark_dirty(&mut self) {
+        if self.brush.kind == BrushKind::PlaceJetStream
+            && self.jet_draw_mode == JetDrawMode::FreehandRibbon
+            && self.jet_draft_points.len() >= 2
+        {
+            self.commit_jet_stream_draft();
+            return;
+        }
+        segment_landmasses(&self.mesh, &self.planet, &mut self.terrain);
+        if let Some(sel) = self.selected_landmass_id {
+            if !self.terrain.landmasses.iter().any(|l| l.id == sel) {
+                self.selected_landmass_id = None;
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// Commits `jet_draft_points` as a new `ForcedJetStream` with simplified smooth waypoints.
+    pub fn commit_jet_stream_draft(&mut self) -> Option<String> {
+        if self.jet_draft_points.len() < 2 {
+            self.jet_draft_points.clear();
+            return None;
+        }
+        let raw = std::mem::take(&mut self.jet_draft_points);
+        let waypoints = if self.jet_draw_mode == JetDrawMode::FreehandRibbon {
+            simplify_spherical_polyline(&raw, 0.055, 24)
+        } else {
+            raw.into_iter().map(|p| p.normalize()).collect()
+        };
+        if waypoints.len() < 2 {
+            return None;
+        }
+        let idx = self.climate_cfg.jet_streams.len() + 1;
+        let layer = self.place_wind_layer;
+        let speed_ms = match layer {
+            WindForcingLayer::OceanCurrent => 1.2,
+            WindForcingLayer::SurfaceLower => 20.0,
+            WindForcingLayer::UpperJet => 48.0,
+            WindForcingLayer::FullColumn => 32.0,
+        };
+        let width_km = (self.planet.diameter_km * 0.075).clamp(220.0, 2200.0);
+        let name = format!("{} Stream {idx}", layer.short_tag());
+        self.climate_cfg.jet_streams.push(ForcedJetStream {
+            name: name.clone(),
+            enabled: true,
+            waypoints,
+            closed_loop: self.jet_draft_closed,
+            width_km,
+            speed_ms,
+            layer,
+            mode: self.place_wind_mode,
+            ocean_coupling: self.place_ocean_coupling,
+        });
+        self.show_forcing_markers = true;
+        self.active_tab = InspectorTab::Climate;
+        Some(name)
+    }
+
+    /// Updates the cached 60 FPS Lagrangian merging-cyclone & storm snapshot to the current live clock.
+    pub fn refresh_live_storm_snapshot(&mut self) {
+        let sim_day = if self.live_awx_playing || self.live_awx_runtime.is_some() {
+            self.live_awx_sim_day
+        } else if let Some(ref c) = self.climate {
+            c.day_at_phase(self.preview_year_frac)
+        } else {
+            self.live_awx_sim_day
+        };
+        let seed = self.live_weather_seed;
+        if let Some(ref rt) = self.live_awx_runtime {
+            self.live_storm_snapshot =
+                rt.storm_snapshot_cached(&mut self.live_storm_cache, sim_day, seed);
+        } else if let Some(ref clim) = self.climate {
+            self.live_storm_snapshot = AwxWeatherRuntime::storm_snapshot_from_annual(
+                &mut self.live_storm_cache,
+                &self.planet,
+                clim,
+                &self.awx_export_opts.markov_params,
+                sim_day,
+                seed,
+            );
+        } else {
+            self.live_storm_snapshot.storms.clear();
+        }
+    }
+
+    pub fn apply_planet_preset(&mut self, preset: PlanetPreset) {
+        self.planet = PlanetParams::from_preset(preset);
+        if let Some(ring) = self.orbit.primary_ring_mut() {
+            match preset {
+                PlanetPreset::SuperWorldRinged => {
+                    ring.enabled = true;
+                    ring.inner_altitude_km = 2_500.0;
+                    ring.outer_altitude_km = 47_500.0;
+                    ring.inclination_deg = 0.0;
+                    ring.profile = RingBandProfile::generate(RingPreset::ThreeBandResia, 128, 7);
+                    self.ring_preset = RingPreset::ThreeBandResia;
+                }
+                _ => {
+                    ring.enabled = false;
+                }
+            }
+        }
+        self.ring_dirty = true;
+        self.solar_profile_dirty = true;
+        self.brush.radius_km = (self.planet.diameter_km * 0.045).clamp(25.0, 4_000.0);
+        self.resegment_and_mark_dirty();
+    }
+
+    /// Clears derived Milestone 5 hydrology, cryosphere, biome, and inverse reports after full terrain replacement.
+    pub fn clear_derived_m5_layers(&mut self) {
+        self.hydrology = None;
+        self.cryosphere = None;
+        self.biome_map = None;
+        self.inverse_report = None;
+    }
+
+    pub fn new_empty_canvas(&mut self, two_tone_mode: bool) {
+        self.push_undo_snapshot();
+        self.terrain =
+            PlanetTerrain::new_ocean(&self.mesh, (self.planet.sea_level_m - 2800.0) as f32);
+        self.terrain.two_tone_mode = two_tone_mode;
+        self.selected_landmass_id = None;
+        self.clear_derived_m5_layers();
+        self.resegment_and_mark_dirty();
+    }
+
+    pub fn regenerate_from_scratch(&mut self) {
+        self.push_undo_snapshot();
+        self.terrain = generate_from_scratch(&self.mesh, &self.planet, &self.scratch_cfg);
+        self.selected_landmass_id = None;
+        self.clear_derived_m5_layers();
+        self.mark_dirty();
+    }
+
+    pub fn to_project(&self) -> TerranovaProject {
+        let save_clim = self.annual_climate.as_ref().or(self.partial_climate.as_ref());
+        let (weather_checkpoint_bytes, linked_weather_stream_path) =
+            if let Some(clim) = save_clim {
+                if clim.is_disk_streamed() {
+                    // Save lightweight file link so huge multi-GB .tnwxs streams never inflate .terranova!
+                    (
+                        None,
+                        clim.stream_file_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned()),
+                    )
+                } else {
+                    (clim.to_archive_bytes().ok(), None)
+                }
+            } else {
+                (None, None)
+            };
+        let mut sys_clone = self.star_system.clone();
+        if let Some(ref mut sys) = sys_clone {
+            if let Some(b) = sys.body_mut(sys.active_body_id) {
+                b.planet_params = self.planet.clone();
+                b.sync_body_from_planet_params();
+            }
+        }
+        TerranovaProject {
+            format_version: TerranovaProject::CURRENT_VERSION,
+            simulation_mode: self.simulation_mode,
+            planet: self.planet.clone(),
+            orbit: self.orbit.clone(),
+            terrain: self.terrain.clone(),
+            star_system: sys_clone,
+            weather_checkpoint_bytes,
+            linked_weather_stream_path,
+            secondary_worlds: self.secondary_worlds.values().cloned().collect(),
+            climate_forcing_json: self.climate_cfg.to_json_string().ok(),
+            stations: self.stations.clone(),
+        }
+    }
+
+    /// Synchronizes the shared Star System orbital clock from the active world's `preview_year_frac`.
+    pub fn sync_clock_to_system(&mut self, delta_earth_days: f64) {
+        if let Some(ref mut sys) = self.star_system {
+            sys.system_time_earth_days = (sys.system_time_earth_days + delta_earth_days).max(0.0);
+        }
+    }
+
+    /// Switches cleanly to another body marked `simulable` in the active Star System, preserving
+    /// the current world (including its weather state!) and initializing the target body on demand.
+    pub fn switch_active_system_body(&mut self, target_id: u32) -> Result<String, String> {
+        let Some(mut sys) = self.star_system.take() else {
+            return Err("No Star System attached to this project".to_owned());
+        };
+        if sys.active_body_id == target_id {
+            self.star_system = Some(sys);
+            return Ok("Already viewing that world".to_owned());
+        }
+        let Some(target_body) = sys.body(target_id).cloned() else {
+            self.star_system = Some(sys);
+            return Err("Target planet not found in Star System".to_owned());
+        };
+        if !target_body.simulable {
+            self.star_system = Some(sys);
+            return Err(format!("'{}' is not marked as Simulable", target_body.name));
+        }
+
+        // 1. Stash the outgoing active world into `secondary_worlds`
+        let old_id = sys.active_body_id;
+        if let Some(ob) = sys.body_mut(old_id) {
+            ob.planet_params = self.planet.clone();
+            ob.sync_body_from_planet_params();
+        }
+        let save_clim = self.annual_climate.as_ref().or(self.partial_climate.as_ref());
+        let (old_weather, old_stream_link) = if let Some(clim) = save_clim {
+            if clim.is_disk_streamed() {
+                (
+                    None,
+                    clim.stream_file_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned()),
+                )
+            } else {
+                (clim.to_archive_bytes().ok(), None)
+            }
+        } else {
+            (None, None)
+        };
+        self.secondary_worlds.insert(
+            old_id,
+            SavedSecondaryWorld {
+                body_id: old_id,
+                simulation_mode: self.simulation_mode,
+                planet: self.planet.clone(),
+                orbit: self.orbit.clone(),
+                terrain: self.terrain.clone(),
+                weather_checkpoint_bytes: old_weather,
+                linked_weather_stream_path: old_stream_link,
+            },
+        );
+
+        // 2. Load stashed target world OR initialize it on-demand on first visit!
+        let (new_planet, new_orbit, mut new_terrain, saved_wx, saved_stream_link) =
+            if let Some(saved) = self.secondary_worlds.remove(&target_id) {
+                (
+                    saved.planet,
+                    sys.build_orbital_system_for_body(target_id),
+                    saved.terrain,
+                    saved.weather_checkpoint_bytes,
+                    saved.linked_weather_stream_path,
+                )
+            } else {
+                let mut pp = target_body.planet_params.clone();
+                pp.name = target_body.name.clone();
+                pp.diameter_km = target_body.effective_diameter_km();
+                if target_body.orbit_period_days > 1.0
+                    && matches!(
+                        target_body.kind,
+                        terranova_core::SystemBodyKind::TerrestrialPlanet
+                    )
+                {
+                    pp.year_length_earth_days = target_body.orbit_period_days;
+                }
+                pp.clamp_valid();
+                let orb = sys.build_orbital_system_for_body(target_id);
+                let mut sc = ScratchGenConfig::default();
+                sc.seed = ((target_id as u64).wrapping_mul(2654435761) & 0x7FFF_FFFF) as i32;
+                let mut terr = generate_from_scratch(&self.mesh, &pp, &sc);
+                if !pp.has_surface_liquid() {
+                    terr.apply_dry_surface_mode();
+                }
+                (pp, orb, terr, None, None)
+            };
+
+        if new_terrain.cell_count() != self.mesh.cell_count() {
+            let old_m = GeodesicMesh::build(new_terrain.mesh_level.clamp(4, 10));
+            new_terrain =
+                new_terrain.resample_to_mesh(&old_m, &self.mesh, new_planet.sea_level_m as f32);
+        }
+        new_terrain.ensure_relief_mask_len();
+        segment_landmasses(&self.mesh, &new_planet, &mut new_terrain);
+
+        // 3. Synchronize active world clock with shared Star System clock!
+        let yr_days = new_planet.year_length_earth_days.max(1.0);
+        self.preview_year_frac = (sys.system_time_earth_days / yr_days).rem_euclid(1.0);
+        sys.active_body_id = target_id;
+
+        self.planet = new_planet;
+        self.orbit = new_orbit;
+        self.terrain = new_terrain;
+        self.tectonics = None;
+        self.hydrology = None;
+        self.cryosphere = None;
+        self.biome_map = None;
+        self.inverse_report = None;
+        self.selected_plate_id = None;
+        self.selected_landmass_id = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.ring_dirty = true;
+        self.solar_profile_dirty = true;
+        self.climograph_dirty = true;
+        self.weather_playing = false;
+        self.orbit_playing = false;
+
+        // Restore linked .tnwxs weather stream OR embedded weather archive for this planet
+        let restored_clim = saved_stream_link
+            .as_deref()
+            .filter(|p| Path::new(p).exists())
+            .and_then(|p| {
+                AnnualClimate::load_weather_file_auto(
+                    Path::new(p),
+                    &self.mesh,
+                    &self.terrain,
+                    &self.planet,
+                )
+                .ok()
+            })
+            .or_else(|| {
+                saved_wx.as_deref().and_then(|bytes| {
+                    AnnualClimate::from_archive_bytes(
+                        bytes,
+                        &self.mesh,
+                        &self.terrain,
+                        &self.planet,
+                    )
+                    .ok()
+                })
+            });
+        self.climate = None;
+        self.climate_lut = None;
+        self.annual_climate = None;
+        self.annual_climate_lut = None;
+        self.partial_climate = None;
+        self.partial_climate_lut = None;
+        if let Some(clim) = restored_clim {
+            let lut = clim
+                .sim_mesh
+                .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+            self.climate_sim_cfg = clim.config.clone();
+            self.install_climate_dataset(clim, lut);
+        }
+
+        self.star_system = Some(sys);
+        self.mark_dirty();
+        Ok(format!(
+            "Switched active world to '{}' (synced @ Day {:.1})",
+            self.planet.name,
+            self.star_system
+                .as_ref()
+                .map(|s| s.system_time_earth_days)
+                .unwrap_or(0.0)
+        ))
+    }
+
+    pub fn ensure_primary_ring(&mut self) -> &mut PlanetaryRing {
+        if self.orbit.primary_ring().is_none() {
+            self.orbit
+                .occluders
+                .push(terranova_core::Occluder::Ring(PlanetaryRing::default()));
+        }
+        self.orbit.primary_ring_mut().expect("ring just ensured")
+    }
+
+    /// Runs Milestone 5 Priority-Flood depression hierarchy, Exorheic/Endorheic lakes,
+    /// global rainfall basins, Strahler stream orders, and seasonal river discharge.
+    pub fn run_hydrology(&mut self) -> Result<String, String> {
+        let Some(ref clim) = self.annual_climate else {
+            return Err(
+                "Simulate a Full-Year Climate first (partial weather sims do not drive Hydrology & Lakes — use 'Finish Year Simulation' or run a Full Year)."
+                    .to_owned(),
+            );
+        };
+        let t0 = std::time::Instant::now();
+        let hydro = solve_hydrology(
+            &self.mesh,
+            &self.planet,
+            &self.terrain,
+            clim,
+            &self.hydrology_cfg,
+        );
+        let msg = format!(
+            "Hydrology solved in {:.2}s — {} ocean basins, {} endorheic basins | {} freshwater & {} saline lakes | Peak {:.0} m³/s (Strahler {})",
+            t0.elapsed().as_secs_f32(),
+            hydro.ocean_basin_count,
+            hydro.endorheic_basin_count,
+            hydro.freshwater_lake_count,
+            hydro.saline_lake_count,
+            hydro.max_discharge_m3s,
+            hydro.max_strahler,
+        );
+        self.hydrology = Some(hydro);
+        self.biome_map = Some(classify_biomes_with_smoothing(
+            &self.mesh,
+            &self.planet,
+            &self.terrain,
+            clim,
+            self.hydrology.as_ref(),
+            self.cryosphere.as_ref(),
+            &self.climate_cfg.custom_biomes,
+            self.biome_smooth_passes,
+        ));
+        self.show_rivers_and_lakes = true;
+        self.mark_dirty();
+        Ok(msg)
+    }
+
+    /// Carves high-order river valleys into terrain elevation and refreshes Hydrology.
+    pub fn run_carve_river_valleys(&mut self) -> Result<String, String> {
+        if self.annual_climate.is_none() {
+            return Err("Simulate a Full-Year Climate first".to_owned());
+        }
+        if self.hydrology.is_none() {
+            return Err("Run 'Simulate Hydrology & Lakes' before carving river valleys".to_owned());
+        }
+        self.push_undo_snapshot();
+        let clim = self.annual_climate.as_ref().expect("checked");
+        let hydro = self.hydrology.as_ref().expect("checked");
+        let refreshed = carve_river_valleys(
+            &self.mesh,
+            &self.planet,
+            &mut self.terrain,
+            clim,
+            hydro,
+            &self.hydrology_cfg,
+        );
+        let msg = format!(
+            "Carved river valleys (up to {:.0} m) & refreshed {} lakes",
+            self.hydrology_cfg.valley_carve_depth_m,
+            refreshed.lakes.len()
+        );
+        self.hydrology = Some(refreshed);
+        self.resegment_and_mark_dirty();
+        Ok(msg)
+    }
+
+    /// Runs Milestone 5 Full Cryosphere: SMB (PDD + ring shadows) + nonlinear Glen (n=3) SIA
+    /// continental ice sheets, alpine glaciers, iceberg calving / ice shelves, and sea ice.
+    pub fn run_cryosphere(&mut self) -> Result<String, String> {
+        let Some(ref clim) = self.annual_climate else {
+            return Err(
+                "Simulate a Full-Year Climate first (partial weather sims do not drive SIA Glaciers — use 'Finish Year Simulation' or run a Full Year)."
+                    .to_owned(),
+            );
+        };
+        let t0 = std::time::Instant::now();
+        let cryo = solve_cryosphere(
+            &self.mesh,
+            &self.planet,
+            &self.terrain,
+            clim,
+            &self.cryosphere_cfg,
+        );
+        let msg = format!(
+            "SIA Cryosphere solved in {:.2}s — Land Ice {:.2e} km³ (peak {:.0} m, {:.1}% land) | Eustatic sea Δ {:+.1} m | Perennial sea ice {:.1}%",
+            t0.elapsed().as_secs_f32(),
+            cryo.total_land_ice_volume_km3,
+            cryo.max_ice_thickness_m,
+            cryo.glaciated_land_fraction * 100.0,
+            cryo.sea_level_drawdown_m,
+            cryo.perennial_sea_ice_fraction * 100.0,
+        );
+        self.cryosphere = Some(cryo);
+        self.biome_map = Some(classify_biomes_with_smoothing(
+            &self.mesh,
+            &self.planet,
+            &self.terrain,
+            clim,
+            self.hydrology.as_ref(),
+            self.cryosphere.as_ref(),
+            &self.climate_cfg.custom_biomes,
+            self.biome_smooth_passes,
+        ));
+        self.mark_dirty();
+        Ok(msg)
+    }
+
+    /// Applies the computed SIA glacial eustatic sea-level drawdown to `planet.sea_level_m`
+    /// and re-classifies exposed continental shelves & landmasses!
+    pub fn apply_glacial_sea_level_drawdown(&mut self) -> Result<String, String> {
+        let Some(drawdown_m) = self.cryosphere.as_ref().map(|c| c.sea_level_drawdown_m) else {
+            return Err("Simulate SIA Cryosphere first to compute glacial sea-level drawdown".to_owned());
+        };
+        if drawdown_m.abs() < 0.1 {
+            return Ok("Negligible glacial ice volume — sea level unchanged".to_owned());
+        }
+        self.push_undo_snapshot();
+        let delta = drawdown_m as f64;
+        self.planet.sea_level_m = (self.planet.sea_level_m + delta).clamp(-2000.0, 2000.0);
+        self.planet.clamp_valid();
+        if self.planet.has_surface_liquid() {
+            self.terrain.classify_ocean_and_dry_depressions(
+                &self.mesh,
+                self.planet.sea_level_m as f32,
+                self.planet.min_dry_land_m as f32,
+            );
+        }
+        self.resegment_and_mark_dirty();
+        Ok(format!(
+            "Applied glacial sea-level drawdown ({delta:+.1} m) — new sea level {:.1} m",
+            self.planet.sea_level_m
+        ))
+    }
+
+    /// Runs Milestone 5 Climate-Coupled Fluvial & Glacial Erosion Pass driven by simulated
+    /// precipitation, river discharge, and SIA glacier ice flux!
+    pub fn run_climate_coupled_erosion(&mut self) -> Result<String, String> {
+        if self.annual_climate.is_none() {
+            return Err(
+                "Simulate a Full-Year Climate first before running Climate-Coupled Erosion".to_owned(),
+            );
+        }
+        self.push_undo_snapshot();
+        let n = self.mesh.cell_count();
+        let annual_precip_world: Vec<f32> = {
+            let clim = self.annual_climate.as_ref().expect("checked");
+            if clim.mesh_level == self.mesh.level && clim.annual_precip_mm.len() == n {
+                clim.annual_precip_mm.clone()
+            } else {
+                (0..n)
+                    .map(|i| {
+                        let sc = clim.sim_mesh.locate_cell(self.mesh.pos_dvec3(i));
+                        clim.annual_precip_mm[sc]
+                    })
+                    .collect()
+            }
+        };
+        let empty_vec = vec![0.0_f32; n];
+        let q_slice: &[f32] = self
+            .hydrology
+            .as_ref()
+            .filter(|h| h.discharge_m3s.len() == n)
+            .map(|h| h.discharge_m3s.as_slice())
+            .unwrap_or(&empty_vec);
+        let ice_slice: &[f32] = self
+            .cryosphere
+            .as_ref()
+            .filter(|c| c.ice_flux_m2_yr.len() == n)
+            .map(|c| c.ice_flux_m2_yr.as_slice())
+            .unwrap_or(&empty_vec);
+
+        apply_climate_coupled_erosion(
+            &self.mesh,
+            &self.planet,
+            &mut self.terrain,
+            &annual_precip_world,
+            q_slice,
+            ice_slice,
+            &self.climate_erosion_cfg,
+        );
+
+        // Refresh hydrology automatically if it was already solved so rivers match carved valleys!
+        if self.hydrology.is_some() {
+            let clim = self.annual_climate.as_ref().expect("checked");
+            let refreshed = solve_hydrology(
+                &self.mesh,
+                &self.planet,
+                &self.terrain,
+                clim,
+                &self.hydrology_cfg,
+            );
+            self.hydrology = Some(refreshed);
+        }
+        self.resegment_and_mark_dirty();
+        Ok(format!(
+            "Applied climate-coupled erosion ({} passes: fluvial {:.0}%, glacial {:.0}%, talus {:.0}%)",
+            self.climate_erosion_cfg.iterations,
+            self.climate_erosion_cfg.fluvial_strength * 100.0,
+            self.climate_erosion_cfg.glacial_strength * 100.0,
+            self.climate_erosion_cfg.thermal_strength * 100.0,
+        ))
+    }
+
+    /// Classifies every world cell into ~18 Physical Biomes + Custom User Biomes.
+    pub fn run_classify_biomes(&mut self) -> Result<String, String> {
+        let Some(ref clim) = self.annual_climate else {
+            return Err(
+                "Simulate a Full-Year Climate first (partial weather sims do not drive Biomes — use 'Finish Year Simulation' or run a Full Year)."
+                    .to_owned(),
+            );
+        };
+        let bmap = classify_biomes_with_smoothing(
+            &self.mesh,
+            &self.planet,
+            &self.terrain,
+            clim,
+            self.hydrology.as_ref(),
+            self.cryosphere.as_ref(),
+            &self.climate_cfg.custom_biomes,
+            self.biome_smooth_passes,
+        );
+        let top = bmap
+            .coverage_summary
+            .first()
+            .map(|(_, name, _, pct)| format!("top: {name} ({pct:.1}%)"))
+            .unwrap_or_default();
+        self.biome_map = Some(bmap);
+        self.mark_dirty();
+        Ok(format!("Classified planetary biomes ({top})"))
+    }
+}
+
+/// Top-level application state managing Start Screen, New Project Wizard, active World, and async jobs.
+pub struct AppModel {
+    pub screen: AppScreen,
+    pub draft: NewProjectDraft,
+    pub world: Option<WorldState>,
+    /// Live full-screen Creator Map Editor (Geodesic Mesh mode).
+    pub creator_editor_world: Option<WorldState>,
+    /// Live full-screen Creator Non-Mesh 2D Pixel Map Editor (supports up to 16384×8192 / L10!).
+    pub creator_pixel_canvas: Option<PixelMapCanvas>,
+    pub creator_editor_source: Option<CreationSource>,
+    pub creator_editor_import_path: Option<PathBuf>,
+    pub creator_editor_is_twotone: bool,
+    /// Full-Screen Stellar System Creator UI state.
+    pub stellar_selected_body_id: u32,
+    pub stellar_orrery_zoom: f32,
+    pub stellar_orrery_pan: [f32; 2],
+    pub stellar_playing: bool,
+    pub stellar_speed_days_per_s: f64,
+    pub pending_job: Option<PendingJob>,
+    pub pending_climate_job: Option<PendingClimateJob>,
+    pub status_message: String,
+    pub status_is_error: bool,
+    /// Keeps a steady VSync cadence to prevent Windows DWM MPO / VRR black-frame flashes.
+    pub steady_refresh: bool,
+    pub gpu_adapter_info: String,
+}
+
+impl AppModel {
+    pub fn new(gpu_adapter_info: String) -> Self {
+        let draft = NewProjectDraft::default();
+        let init_body = draft.star_system.active_body_id;
+        Self {
+            screen: AppScreen::Start,
+            draft,
+            world: None,
+            creator_editor_world: None,
+            creator_pixel_canvas: None,
+            creator_editor_source: None,
+            creator_editor_import_path: None,
+            creator_editor_is_twotone: false,
+            stellar_selected_body_id: init_body,
+            stellar_orrery_zoom: 1.0,
+            stellar_orrery_pan: [0.0, 0.0],
+            stellar_playing: false,
+            stellar_speed_days_per_s: 14.0,
+            pending_job: None,
+            pending_climate_job: None,
+            status_message: "Welcome to Astride-Terranova — Create or open a world project."
+                .to_owned(),
+            status_is_error: false,
+            steady_refresh: true,
+            gpu_adapter_info,
+        }
+    }
+
+    /// Discards the staged Creator Map Editor canvas (e.g. when starting a fresh project or changing resolution).
+    pub fn clear_creator_editor(&mut self) {
+        self.creator_editor_world = None;
+        self.creator_pixel_canvas = None;
+        self.creator_editor_source = None;
+        self.creator_editor_import_path = None;
+    }
+
+    /// Returns true if the staged Creator Map Editor holds live edits matching the currently chosen Creator source.
+    pub fn has_matching_creator_edits(&self) -> bool {
+        if self.creator_editor_world.is_none() && self.creator_pixel_canvas.is_none() {
+            return false;
+        }
+        if self.creator_editor_source != Some(self.draft.source) {
+            return false;
+        }
+        if self.draft.source == CreationSource::ImportMap
+            && self.creator_editor_import_path != self.draft.import_path
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Opens the Full-Screen Live 2D Creator Map Editor for Two-Tone, Heightmap, or Imported Maps!
+    /// Uses true non-mesh `PixelMapCanvas` (up to 16384×8192 / L10) for Pixel Grid & Imported Maps,
+    /// and Geodesic `WorldState` when Geodesic Mesh mode is selected.
+    pub fn open_creator_map_editor(&mut self, force_reinit: bool) {
+        let src = self.draft.source;
+        let use_pixel_mode = src == CreationSource::ImportMap
+            || matches!(
+                self.draft.creator_res,
+                CreatorCanvasResolution::PixelGrid(_, _)
+            );
+
+        let mut planet = self.draft.planet.clone();
+        planet.clamp_valid();
+
+        if use_pixel_mode {
+            let want_dims = match (src, self.draft.creator_res) {
+                (CreationSource::ImportMap, CreatorCanvasResolution::PixelGrid(pw, ph)) => {
+                    Some((pw, ph))
+                }
+                (CreationSource::ImportMap, _) => None, // Preserve native image sharpness up to 16384x8192 (L10)!
+                (_, CreatorCanvasResolution::PixelGrid(pw, ph)) => Some((pw, ph)),
+                _ => Some((2048, 1024)),
+            };
+
+            let reuse = !force_reinit
+                && self.has_matching_creator_edits()
+                && self.creator_pixel_canvas.as_ref().is_some_and(|c| {
+                    want_dims.map(|(w, h)| c.width == w && c.height == h).unwrap_or(true)
+                });
+
+            if reuse {
+                if let Some(ref mut c) = self.creator_pixel_canvas {
+                    c.mark_dirty();
+                }
+                self.screen = AppScreen::CreatorMapEditor;
+                return;
+            }
+
+            let canvas = match src {
+                CreationSource::CreateTwoTone => {
+                    let (w, h) = want_dims.unwrap_or((1024, 512));
+                    PixelMapCanvas::new_blank(w, h, true, &planet)
+                }
+                CreationSource::CreateHeightmap => {
+                    let (w, h) = want_dims.unwrap_or((1024, 512));
+                    PixelMapCanvas::new_blank(w, h, false, &planet)
+                }
+                CreationSource::ImportMap => {
+                    let Some(ref path) = self.draft.import_path else {
+                        self.set_status(
+                            "Select an image file to import before opening the editor",
+                            true,
+                        );
+                        return;
+                    };
+                    match PixelMapCanvas::from_imported_file(
+                        path,
+                        &self.draft.import_opts,
+                        &planet,
+                        want_dims,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.set_status(e, true);
+                            return;
+                        }
+                    }
+                }
+                CreationSource::GenerateFromScratch | CreationSource::OfficialEarth => {
+                    let (w, h) = want_dims.unwrap_or((1024, 512));
+                    let mut c = PixelMapCanvas::new_blank(w, h, false, &planet);
+                    c.auto_sketch_continents(
+                        self.draft.scratch_cfg.seed,
+                        self.draft.scratch_cfg.land_fraction,
+                        self.draft.scratch_cfg.continent_freq,
+                        self.draft.scratch_cfg.mountain_ruggedness,
+                        self.draft.scratch_cfg.two_tone_only,
+                        &planet,
+                    );
+                    c
+                }
+            };
+
+            let is_tt = canvas.two_tone_mode;
+            self.creator_editor_world = None;
+            self.creator_pixel_canvas = Some(canvas);
+            self.creator_editor_source = Some(src);
+            self.creator_editor_import_path = self.draft.import_path.clone();
+            self.creator_editor_is_twotone = is_tt;
+            self.screen = AppScreen::CreatorMapEditor;
+            return;
+        }
+
+        // Geodesic Mesh live editor mode
+        let want_lvl = match src {
+            CreationSource::CreateTwoTone | CreationSource::CreateHeightmap => {
+                self.draft.creator_res.live_edit_level()
+            }
+            CreationSource::ImportMap | CreationSource::OfficialEarth => {
+                self.draft.mesh_level.clamp(5, 7)
+            }
+            CreationSource::GenerateFromScratch => 6,
+        };
+
+        let reuse = !force_reinit
+            && self.has_matching_creator_edits()
+            && self
+                .creator_editor_world
+                .as_ref()
+                .is_some_and(|w| w.mesh.level == want_lvl);
+
+        if reuse {
+            if let Some(ref mut w) = self.creator_editor_world {
+                w.planet = self.draft.planet.clone();
+                w.orbit = self.draft.orbit.clone();
+                w.relief_synth_cfg = self.draft.relief_synth_cfg.clone();
+                w.coastline_opts = self.draft.coastline_opts.clone();
+                w.mark_dirty();
+            }
+            self.screen = AppScreen::CreatorMapEditor;
+            return;
+        }
+
+        let sea_lvl = planet.sea_level_m as f32;
+        let mesh = GeodesicMesh::build(want_lvl);
+
+        let (mut terrain, is_tt) = match src {
+            CreationSource::CreateTwoTone => {
+                let mut t = PlanetTerrain::new_ocean(&mesh, sea_lvl - 2800.0);
+                t.two_tone_mode = true;
+                (t, true)
+            }
+            CreationSource::CreateHeightmap => {
+                let t = PlanetTerrain::new_ocean(&mesh, sea_lvl - 2800.0);
+                (t, false)
+            }
+            CreationSource::ImportMap => {
+                let Some(ref path) = self.draft.import_path else {
+                    self.set_status("Select an image file to import before opening the editor", true);
+                    return;
+                };
+                match import_map_to_terrain(path, &mesh, &planet, &self.draft.import_opts) {
+                    Ok((t, _)) => {
+                        let tt = t.two_tone_mode;
+                        (t, tt)
+                    }
+                    Err(e) => {
+                        self.set_status(e, true);
+                        return;
+                    }
+                }
+            }
+            CreationSource::OfficialEarth => {
+                match import_earth_preset_terrain(&mesh, &planet, Some(&self.draft.import_opts)) {
+                    Ok((t, _)) => (t, false),
+                    Err(e) => {
+                        self.set_status(e, true);
+                        return;
+                    }
+                }
+            }
+            CreationSource::GenerateFromScratch => {
+                let t = generate_from_scratch(&mesh, &planet, &self.draft.scratch_cfg);
+                let tt = t.two_tone_mode;
+                (t, tt)
+            }
+        };
+        if !planet.has_surface_liquid() {
+            terrain.apply_dry_surface_mode();
+        }
+        terrain.ensure_relief_mask_len();
+        segment_landmasses(&mesh, &planet, &mut terrain);
+
+        let lut = mesh.build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+        let out = WorldBuildOutput {
+            mesh,
+            equirect_lut: lut,
+            terrain,
+            planet: planet.clone(),
+            orbit: self.draft.orbit.clone(),
+            star_system: None,
+            secondary_worlds: Vec::new(),
+            loaded_climate: None,
+            loaded_climate_cfg: None,
+            loaded_stations: None,
+            simulation_mode: SimulationMode::FastInteractive,
+            scratch_cfg: self.draft.scratch_cfg.clone(),
+            coastline_opts: self.draft.coastline_opts.clone(),
+            plate_gen_cfg: self.draft.plate_gen_cfg.clone(),
+            tectonics: None,
+            status: String::new(),
+        };
+        let mut ed_world = WorldState::from_build(out);
+        ed_world.relief_synth_cfg = self.draft.relief_synth_cfg.clone();
+        ed_world.brush.kind = if is_tt {
+            BrushKind::PaintLand
+        } else {
+            BrushKind::RaiseTerrain
+        };
+        ed_world.overlay = if is_tt {
+            MapOverlay::ReliefMasks
+        } else {
+            MapOverlay::Elevation
+        };
+        ed_world.mark_dirty();
+
+        self.creator_pixel_canvas = None;
+        self.creator_editor_world = Some(ed_world);
+        self.creator_editor_source = Some(src);
+        self.creator_editor_import_path = self.draft.import_path.clone();
+        self.creator_editor_is_twotone = is_tt;
+        self.screen = AppScreen::CreatorMapEditor;
+    }
+
+    /// Opens the Full-Screen Stellar System Creator (enabling Star System mode automatically).
+    pub fn open_stellar_creator(&mut self) {
+        self.draft.use_star_system = true;
+        // Ensure active body carries any edits made in Card 1
+        let aid = self.draft.star_system.active_body_id;
+        if let Some(b) = self.draft.star_system.body_mut(aid) {
+            b.planet_params = self.draft.planet.clone();
+            b.sync_body_from_planet_params();
+        }
+        self.stellar_selected_body_id = aid;
+        self.screen = AppScreen::StellarCreator;
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.pending_job.is_some() || self.pending_climate_job.is_some()
+    }
+
+    pub fn active_job_label(&self) -> Option<&str> {
+        self.pending_job
+            .as_ref()
+            .map(|j| j.label.as_str())
+            .or_else(|| self.pending_climate_job.as_ref().map(|j| j.label.as_str()))
+    }
+
+    /// Launches async coupled 5-layer atmosphere + ocean climate simulation on background threads.
+    /// If `continue_from_existing` is true and a prior weather checkpoint exists, resumes seamlessly.
+    /// If `run_full_pipeline` is true, automatically chains Hydrology, SIA Cryosphere & Biomes on the
+    /// background worker right after climate completes!
+    pub fn start_simulate_climate(&mut self, continue_from_existing: bool, run_full_pipeline: bool) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(ref world) = self.world else {
+            return;
+        };
+        let mesh = world.mesh.clone();
+        let terrain = world.terrain.clone();
+        let planet = world.planet.clone();
+        let orbit = world.orbit.clone();
+        let forcing_cfg = world.climate_cfg.clone();
+        let mut sim_cfg = world.climate_sim_cfg.clone();
+        let hydro_cfg = world.hydrology_cfg.clone();
+        let cryo_cfg = world.cryosphere_cfg.clone();
+        let biome_smooth = world.biome_smooth_passes;
+        // Full World pipeline always requires a complete planetary year!
+        if run_full_pipeline && !sim_cfg.interval.is_full_year() {
+            sim_cfg.interval = terranova_climate::WeatherTimeInterval::Seasonal;
+        }
+        let resume_prev = if continue_from_existing {
+            world.climate.clone()
+        } else {
+            None
+        };
+        if let Some(ref prev) = resume_prev {
+            if let Some(ref cp) = prev.checkpoint {
+                // Auto-advance start/end window while preserving exact chosen span (including sub-daily +6h!)
+                if let Some(step_d) = sim_cfg.interval.step_days() {
+                    if sim_cfg.start_day < cp.sim_time_days - 1e-5 {
+                        let span = (sim_cfg.end_day - sim_cfg.start_day).max(step_d);
+                        sim_cfg.start_day = cp.sim_time_days;
+                        sim_cfg.end_day = cp.sim_time_days + span;
+                    }
+                }
+            }
+        }
+
+        let target_lvl = sim_cfg.sim_level.clamp(4, 10).min(mesh.level);
+        let mode_desc = match sim_cfg.strategy {
+            ClimateResolutionStrategy::OrographicDownscale { base_gcm_level }
+                if target_lvl > base_gcm_level =>
+            {
+                format!("L{base_gcm_level} GCM → L{target_lvl} Orographic")
+            }
+            _ => format!("Native L{target_lvl} GCM"),
+        };
+        let action_tag = if run_full_pipeline {
+            "Full World Pipeline (Weather→Hydro→Ice→Biomes)"
+        } else if resume_prev.is_some() {
+            "Continuing Weather"
+        } else {
+            "Simulating Weather"
+        };
+        let disk_tag = if sim_cfg.stream_to_disk_path.is_some() {
+            " → Disk .tnwxs"
+        } else {
+            ""
+        };
+        let planned_n = sim_cfg.planned_frame_count_for_year(planet.year_length_earth_days);
+        let label = format!(
+            "{action_tag} [{mode_desc}{disk_tag}] — {} ({} frames)...",
+            sim_cfg.interval.label(),
+            planned_n
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let progress = ClimateProgressTracker::new();
+        let worker_progress = progress.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let climate = simulate_climate_with_progress(
+                &mesh,
+                &terrain,
+                &planet,
+                &orbit,
+                &forcing_cfg,
+                &sim_cfg,
+                resume_prev.as_ref(),
+                Some(worker_progress.clone()),
+            );
+            let cancelled = worker_progress.is_cancelled();
+            let lut = climate
+                .sim_mesh
+                .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+
+            let (hydrology, cryosphere, biome_map) = if run_full_pipeline
+                && !cancelled
+                && climate.covers_full_year(planet.year_length_earth_days)
+            {
+                let hy = solve_hydrology(&mesh, &planet, &terrain, &climate, &hydro_cfg);
+                let cr = solve_cryosphere(&mesh, &planet, &terrain, &climate, &cryo_cfg);
+                let bm = classify_biomes_with_smoothing(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    &climate,
+                    Some(&hy),
+                    Some(&cr),
+                    &forcing_cfg.custom_biomes,
+                    biome_smooth,
+                );
+                (Some(hy), Some(cr), Some(bm))
+            } else {
+                (None, None, None)
+            };
+
+            let elapsed = t0.elapsed().as_secs_f32();
+            let res_tag = if climate.mesh_level != climate.base_gcm_level {
+                format!(
+                    "L{} (L{} 5L-GCM + Orographic)",
+                    climate.mesh_level, climate.base_gcm_level
+                )
+            } else {
+                format!("Native L{} 5L-GCM", climate.mesh_level)
+            };
+            let stream_tag = if climate.is_disk_streamed() {
+                " • Streamed .tnwxs"
+            } else {
+                ""
+            };
+            let status = if cancelled {
+                format!("Weather simulation cancelled after {elapsed:.1}s.")
+            } else if let (Some(hy), Some(cr)) = (&hydrology, &cryosphere) {
+                format!(
+                    "Full World simulated [{res_tag}] in {elapsed:.1}s — Air {:+.1}°C | Precip {:.0}mm | {} lakes ({} fresh/{} saline) | Ice {:.1}M km³",
+                    climate.global_mean_temp_c,
+                    climate.global_mean_precip_mm_yr,
+                    hy.lakes.len(),
+                    hy.freshwater_lake_count,
+                    hy.saline_lake_count,
+                    cr.total_land_ice_volume_km3 / 1e6,
+                )
+            } else {
+                format!(
+                    "Weather simulated [{res_tag}, {} frames, Days {:.1}–{:.1}{stream_tag}] in {:.2}s — Air {:+.1}°C | SST {:+.1}°C",
+                    climate.frame_count(),
+                    climate.sim_start_day,
+                    climate.sim_end_day,
+                    elapsed,
+                    climate.global_mean_temp_c,
+                    climate.global_mean_sst_c,
+                )
+            };
+            let _ = tx.send(ClimateBuildOutput {
+                climate,
+                equirect_lut: lut,
+                hydrology,
+                cryosphere,
+                biome_map,
+                inverse_report: None,
+                status,
+                cancelled,
+            });
+        });
+        self.pending_climate_job = Some(PendingClimateJob {
+            label,
+            rx,
+            progress,
+            started_at: std::time::Instant::now(),
+        });
+    }
+
+    /// Automatically resumes an active partial-span simulation from its end checkpoint and simulates
+    /// the exact remaining days needed to complete one full planetary year (then promotes it to Full-Year!).
+    pub fn start_finish_year_simulation(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(ref mut world) = self.world else {
+            return;
+        };
+        let Some(partial) = world.partial_climate.clone() else {
+            self.set_status("No partial weather simulation to finish", true);
+            return;
+        };
+        let yr_days = world.planet.year_length_earth_days.max(1.0);
+        let rem_days = partial.remaining_days_to_full_year(yr_days);
+        if rem_days <= 1e-3 {
+            let lut = world.partial_climate_lut.clone().unwrap_or_else(|| {
+                partial
+                    .sim_mesh
+                    .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H)
+            });
+            let (_, note) = world.install_climate_dataset(partial, lut);
+            if let Some(msg) = note {
+                self.set_status(msg, false);
+            }
+            return;
+        }
+        let iv = if partial.config.interval.step_days().is_some() {
+            partial.config.interval
+        } else {
+            terranova_climate::WeatherTimeInterval::Days1
+        };
+        world.climate_sim_cfg.interval = iv;
+        world.climate_sim_cfg.start_day = partial.sim_end_day;
+        world.climate_sim_cfg.end_day = partial.sim_start_day + yr_days;
+        world.climate_sim_cfg.append_when_continuing = true;
+        world.climate_sim_cfg.sim_level = partial.mesh_level;
+        world.switch_weather_view(ActiveWeatherView::PartialWindow);
+        self.start_simulate_climate(true, false);
+    }
+
+    /// Launches the Milestone 5 **Backward Biome-Constrained Climate Solver** asynchronously,
+    /// reusing the live Progress / Cancel modal while converging the 5-layer GCM onto painted biomes!
+    pub fn start_solve_backward_biomes(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(ref world) = self.world else {
+            return;
+        };
+        let painted_count = world
+            .terrain
+            .biome_override
+            .iter()
+            .filter(|&&c| c != 0)
+            .count();
+        if painted_count == 0 {
+            self.set_status(
+                "Paint one or more target biome regions with the 'Paint Target Biome' brush first!",
+                true,
+            );
+            return;
+        }
+
+        let mesh = world.mesh.clone();
+        let terrain = world.terrain.clone();
+        let planet = world.planet.clone();
+        let orbit = world.orbit.clone();
+        let forcing_cfg = world.climate_cfg.clone();
+        let sim_cfg = world.climate_sim_cfg.clone();
+        let existing_climate = world.annual_climate.clone();
+        let mode_lbl = forcing_cfg.backward_mode.label();
+        let label = format!(
+            "Solving Weather Backwards from {painted_count} Painted Biome Cells [{mode_lbl}]..."
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let progress = ClimateProgressTracker::new();
+        let worker_progress = progress.clone();
+
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let (climate, report) = solve_backward_biome_climate(
+                &mesh,
+                &terrain,
+                &planet,
+                &orbit,
+                &forcing_cfg,
+                &sim_cfg,
+                existing_climate.as_ref(),
+                Some(worker_progress.clone()),
+            );
+            let cancelled = worker_progress.is_cancelled();
+            let lut = climate
+                .sim_mesh
+                .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+            let elapsed = t0.elapsed().as_secs_f32();
+            let status = if cancelled {
+                format!("Backward biome climate solve cancelled after {elapsed:.1}s.")
+            } else {
+                format!(
+                    "Backward Biome Climate solved [{mode_lbl}] in {elapsed:.2}s — {:.0}% target satisfaction across {} patches ({} conflicts)",
+                    report.satisfaction_fraction * 100.0,
+                    report.painted_patch_count,
+                    report.conflicts.len(),
+                )
+            };
+            let _ = tx.send(ClimateBuildOutput {
+                climate,
+                equirect_lut: lut,
+                hydrology: None,
+                cryosphere: None,
+                biome_map: None,
+                inverse_report: Some(report),
+                status,
+                cancelled,
+            });
+        });
+        self.pending_climate_job = Some(PendingClimateJob {
+            label,
+            rx,
+            progress,
+            started_at: std::time::Instant::now(),
+        });
+    }
+
+    pub fn poll_pending_climate_job(&mut self) -> bool {
+        let Some(ref job) = self.pending_climate_job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(out) => {
+                let mut final_status = out.status;
+                if !out.cancelled && out.climate.frame_count() > 0 {
+                    if let Some(ref mut world) = self.world {
+                        let was_inverse = out.inverse_report.is_some();
+                        let was_full = out.hydrology.is_some() && out.cryosphere.is_some();
+                        let (updated_full_year, promo_note) =
+                            world.install_climate_dataset(out.climate, out.equirect_lut);
+                        if let Some(note) = promo_note {
+                            final_status = format!("{final_status} • {note}");
+                        }
+                        if updated_full_year {
+                            if let Some(hy) = out.hydrology {
+                                world.hydrology = Some(hy);
+                                world.show_rivers_and_lakes = true;
+                            }
+                            if let Some(cr) = out.cryosphere {
+                                world.cryosphere = Some(cr);
+                            }
+                            if let Some(rep) = out.inverse_report {
+                                world.inverse_report = Some(rep);
+                            }
+                            if let Some(bm) = out.biome_map {
+                                world.biome_map = Some(bm);
+                            } else if let Some(ref clim) = world.annual_climate {
+                                world.biome_map = Some(classify_biomes_with_smoothing(
+                                    &world.mesh,
+                                    &world.planet,
+                                    &world.terrain,
+                                    clim,
+                                    world.hydrology.as_ref(),
+                                    world.cryosphere.as_ref(),
+                                    &world.climate_cfg.custom_biomes,
+                                    world.biome_smooth_passes,
+                                ));
+                            }
+                            world.climograph_dirty = true;
+                        }
+                        if was_inverse || was_full {
+                            if !matches!(world.overlay, MapOverlay::Biomes | MapOverlay::BiomeAnomaly)
+                            {
+                                world.overlay = MapOverlay::Biomes;
+                            }
+                        } else if !world.overlay.is_weather_overlay() {
+                            world.overlay = MapOverlay::WeatherComposite;
+                        }
+                        world.mark_dirty();
+                    }
+                }
+                self.pending_climate_job = None;
+                self.set_status(final_status, out.cancelled);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_climate_job = None;
+                self.set_status("Climate simulation worker terminated unexpectedly", true);
+                true
+            }
+        }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = msg.into();
+        self.status_is_error = is_error;
+    }
+
+    /// Launches async world creation from the New Project Wizard draft (keeps UI smooth even at L8–L10).
+    pub fn start_create_world_from_draft(&mut self) {
+        if self.pending_job.is_some() {
+            return;
+        }
+        let mut draft = self.draft.clone();
+        draft.planet.clamp_valid();
+        let staged_edited = if self.has_matching_creator_edits() {
+            if let Some(pixel_canvas) = self.creator_pixel_canvas.take() {
+                self.creator_editor_source = None;
+                Some(StagedCreatorEdit::Pixel(Box::new(pixel_canvas)))
+            } else {
+                self.creator_editor_world
+                    .as_ref()
+                    .map(|w| StagedCreatorEdit::Geodesic(w.mesh.clone(), w.terrain.clone()))
+            }
+        } else {
+            None
+        };
+        let lvl = draft.mesh_level.clamp(5, 10);
+        let label = format!(
+            "Building '{}' at Geodesic L{} ({} cells)...",
+            draft.planet.name,
+            lvl,
+            format_cell_count(GeodesicMesh::expected_cell_count(lvl))
+        );
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = build_world_from_draft(draft, staged_edited);
+            let _ = tx.send(res);
+        });
+        self.pending_job = Some(PendingJob { label, rx });
+    }
+
+    /// Launches async `.terranova` project load.
+    pub fn start_load_project_file(&mut self, path: PathBuf) {
+        if self.pending_job.is_some() {
+            return;
+        }
+        let label = format!(
+            "Loading project '{}'...",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("project")
+        );
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<WorldBuildOutput, String> {
+                let proj = TerranovaProject::load_from_file(&path)?;
+                let lvl = proj.terrain.mesh_level.clamp(4, 10);
+                let mesh = GeodesicMesh::build(lvl);
+                let lut = mesh.build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+                let mut terrain = proj.terrain;
+                if terrain.cell_count() != mesh.cell_count() {
+                    return Err("Saved terrain cell count does not match mesh level".to_owned());
+                }
+                terrain.ensure_relief_mask_len();
+                if !proj.planet.has_surface_liquid() {
+                    terrain.apply_dry_surface_mode();
+                }
+                segment_landmasses(&mesh, &proj.planet, &mut terrain);
+                let mut linked_missing_note = String::new();
+                let loaded_climate = if let Some(ref stream_path) = proj.linked_weather_stream_path
+                {
+                    let sp = Path::new(stream_path);
+                    if sp.exists() {
+                        AnnualClimate::load_weather_file_auto(sp, &mesh, &terrain, &proj.planet)
+                            .ok()
+                            .map(|clim| {
+                                let clut = clim
+                                    .sim_mesh
+                                    .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+                                (clim, clut)
+                            })
+                    } else {
+                        linked_missing_note = format!(" (linked stream '{}' not found)", stream_path);
+                        None
+                    }
+                } else {
+                    proj.weather_checkpoint_bytes.as_deref().and_then(|bytes| {
+                        AnnualClimate::from_archive_bytes(bytes, &mesh, &terrain, &proj.planet)
+                            .ok()
+                            .map(|clim| {
+                                let clut = clim
+                                    .sim_mesh
+                                    .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+                                (clim, clut)
+                            })
+                    })
+                };
+                let wx_tag = if let Some((ref c, _)) = loaded_climate {
+                    if c.is_disk_streamed() {
+                        " + linked .tnwxs weather stream"
+                    } else {
+                        " + restored weather state"
+                    }
+                } else {
+                    ""
+                };
+                let loaded_climate_cfg = proj
+                    .climate_forcing_json
+                    .as_deref()
+                    .and_then(|s| ClimateForcingConfig::from_json_string(s).ok());
+                let loaded_stations = if proj.stations.is_empty() {
+                    None
+                } else {
+                    Some(proj.stations)
+                };
+                Ok(WorldBuildOutput {
+                    mesh,
+                    equirect_lut: lut,
+                    terrain,
+                    planet: proj.planet,
+                    orbit: proj.orbit,
+                    star_system: proj.star_system,
+                    secondary_worlds: proj.secondary_worlds,
+                    loaded_climate,
+                    loaded_climate_cfg,
+                    loaded_stations,
+                    simulation_mode: proj.simulation_mode,
+                    scratch_cfg: ScratchGenConfig::default(),
+                    coastline_opts: CoastlineOptions::default(),
+                    plate_gen_cfg: PlateGenConfig::default(),
+                    tectonics: None,
+                    status: format!(
+                        "Loaded project '{}' {}{}",
+                        path.display(),
+                        wx_tag,
+                        linked_missing_note
+                    ),
+                })
+            })();
+            let _ = tx.send(res);
+        });
+        self.pending_job = Some(PendingJob { label, rx });
+    }
+
+    /// Launches async geodesic level switch (`L5`..`L10`), resampling current terrain in background.
+    pub fn start_switch_mesh_level(&mut self, new_level: u8) {
+        if self.pending_job.is_some() {
+            return;
+        }
+        let new_level = new_level.clamp(5, 10);
+        let Some(ref world) = self.world else {
+            return;
+        };
+        if world.mesh.level == new_level {
+            return;
+        }
+
+        let old_mesh = world.mesh.clone();
+        let old_terrain = world.terrain.clone();
+        let old_tectonics = world.tectonics.clone();
+        let plate_gen_cfg = world.plate_gen_cfg.clone();
+        let planet = world.planet.clone();
+        let orbit = world.orbit.clone();
+        let star_system = world.star_system.clone();
+        let secondary_worlds: Vec<SavedSecondaryWorld> =
+            world.secondary_worlds.values().cloned().collect();
+        let scratch_cfg = world.scratch_cfg.clone();
+        let coastline_opts = world.coastline_opts.clone();
+
+        let label = format!(
+            "Resampling world to Geodesic L{} ({} cells)...",
+            new_level,
+            format_cell_count(GeodesicMesh::expected_cell_count(new_level))
+        );
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let new_mesh = GeodesicMesh::build(new_level);
+            let mut new_terrain =
+                old_terrain.resample_to_mesh(&old_mesh, &new_mesh, planet.sea_level_m as f32);
+            let new_tectonics = old_tectonics
+                .map(|tec| tec.resample_to_mesh(&old_mesh, &new_mesh, &planet, &mut new_terrain));
+            segment_landmasses(&new_mesh, &planet, &mut new_terrain);
+            let lut = new_mesh.build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+            let sim_mode = if new_level >= 7 {
+                SimulationMode::HighResBake
+            } else {
+                SimulationMode::FastInteractive
+            };
+            let spacing = new_mesh.mean_spacing_km(planet.radius_km());
+            let status = format!(
+                "Switched to Geodesic L{} ({} cells, ~{:.1} km spacing)",
+                new_level,
+                format_cell_count(new_mesh.cell_count()),
+                spacing
+            );
+            let _ = tx.send(Ok(WorldBuildOutput {
+                mesh: new_mesh,
+                equirect_lut: lut,
+                terrain: new_terrain,
+                planet,
+                orbit,
+                star_system,
+                secondary_worlds,
+                loaded_climate: None,
+                loaded_climate_cfg: None,
+                loaded_stations: None,
+                simulation_mode: sim_mode,
+                scratch_cfg,
+                coastline_opts,
+                plate_gen_cfg,
+                tectonics: new_tectonics,
+                status,
+            }));
+        });
+        self.pending_job = Some(PendingJob { label, rx });
+    }
+
+    /// Polls any running background job and installs the resulting world cleanly.
+    pub fn poll_pending_job(&mut self) -> bool {
+        let Some(ref job) = self.pending_job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(Ok(out)) => {
+                let status = out.status.clone();
+                // Preserve existing viewport preferences if upgrading an already-open world
+                let prev_view = self.world.as_ref().map(|w| {
+                    (
+                        w.view_mode,
+                        w.split_ratio,
+                        w.projection_2d,
+                        w.overlay,
+                        w.show_legend,
+                        w.show_hillshade,
+                        w.show_contours,
+                        w.show_graticule,
+                        w.show_day_night,
+                        w.show_ring_shadow,
+                        w.map2d_pan,
+                        w.map2d_zoom,
+                        w.globe_yaw,
+                        w.globe_pitch,
+                        w.globe_distance,
+                        w.active_tab,
+                    )
+                });
+                let mut new_world = WorldState::from_build(out);
+                if self.screen == AppScreen::Workbench {
+                    if let Some((
+                        vm,
+                        sr,
+                        p2d,
+                        ov,
+                        leg,
+                        hs,
+                        ct,
+                        gr,
+                        dn,
+                        rs,
+                        pan,
+                        z,
+                        yaw,
+                        pit,
+                        dist,
+                        tab,
+                    )) = prev_view
+                    {
+                        new_world.view_mode = vm;
+                        new_world.split_ratio = sr;
+                        new_world.projection_2d = p2d;
+                        new_world.overlay = ov;
+                        new_world.show_legend = leg;
+                        new_world.show_hillshade = hs;
+                        new_world.show_contours = ct;
+                        new_world.show_graticule = gr;
+                        new_world.show_day_night = dn;
+                        new_world.show_ring_shadow = rs;
+                        new_world.map2d_pan = pan;
+                        new_world.map2d_zoom = z;
+                        new_world.globe_yaw = yaw;
+                        new_world.globe_pitch = pit;
+                        new_world.globe_distance = dist;
+                        new_world.active_tab = tab;
+                    }
+                }
+                self.world = Some(new_world);
+                self.screen = AppScreen::Workbench;
+                self.pending_job = None;
+                self.set_status(status, false);
+                true
+            }
+            Ok(Err(err)) => {
+                self.pending_job = None;
+                self.set_status(err, true);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_job = None;
+                self.set_status("World build worker terminated unexpectedly", true);
+                true
+            }
+        }
+    }
+}
+
+fn run_tectonic_steps(
+    tec: &mut TectonicState,
+    mesh: &GeodesicMesh,
+    params: &PlanetParams,
+    terrain: &mut PlanetTerrain,
+    total_ma: f32,
+) {
+    let mut rem = total_ma.max(0.0);
+    while rem > 0.05 {
+        let step = rem.min(2.0);
+        tec.step_ma(mesh, params, terrain, step);
+        rem -= step;
+    }
+}
+
+enum StagedCreatorEdit {
+    Geodesic(GeodesicMesh, PlanetTerrain),
+    Pixel(Box<PixelMapCanvas>),
+}
+
+fn build_world_from_draft(
+    draft: NewProjectDraft,
+    staged_edited: Option<StagedCreatorEdit>,
+) -> Result<WorldBuildOutput, String> {
+    let lvl = draft.mesh_level.clamp(5, 10);
+    let sea_lvl = draft.planet.sea_level_m as f32;
+    let use_proxy =
+        lvl > 6 && draft.tectonic_res == CreatorTectonicResolution::FastProxyThenUpsample;
+
+    let mesh = GeodesicMesh::build(lvl);
+    let mut tectonics: Option<TectonicState> = None;
+
+    let mut terrain = if draft.source == CreationSource::GenerateFromScratch
+        && draft.tectonic_mode == CreatorTectonicMode::SimulateFromScratch
+    {
+        if use_proxy {
+            let proxy_mesh = GeodesicMesh::build(6);
+            let mut proxy_terrain = PlanetTerrain::new_ocean(&proxy_mesh, sea_lvl - 2800.0);
+            let mut proxy_tec = TectonicState::init_from_scratch(
+                &proxy_mesh,
+                &draft.planet,
+                &mut proxy_terrain,
+                draft.plate_gen_cfg.clone(),
+            );
+            run_tectonic_steps(
+                &mut proxy_tec,
+                &proxy_mesh,
+                &draft.planet,
+                &mut proxy_terrain,
+                draft.tectonic_spinup_ma,
+            );
+            let mut high_terrain = proxy_terrain.resample_to_mesh(&proxy_mesh, &mesh, sea_lvl);
+            let high_tec =
+                proxy_tec.resample_to_mesh(&proxy_mesh, &mesh, &draft.planet, &mut high_terrain);
+            segment_landmasses(&mesh, &draft.planet, &mut high_terrain);
+            tectonics = Some(high_tec);
+            high_terrain
+        } else {
+            let mut t = PlanetTerrain::new_ocean(&mesh, sea_lvl - 2800.0);
+            let mut tec = TectonicState::init_from_scratch(
+                &mesh,
+                &draft.planet,
+                &mut t,
+                draft.plate_gen_cfg.clone(),
+            );
+            run_tectonic_steps(&mut tec, &mesh, &draft.planet, &mut t, draft.tectonic_spinup_ma);
+            segment_landmasses(&mesh, &draft.planet, &mut t);
+            tectonics = Some(tec);
+            t
+        }
+    } else if let Some(staged) = staged_edited {
+        // Use the user's Full-Screen Creator Live Editor terrain (Geodesic Mesh OR up-to-L10 2D Pixel Map!)
+        let mut t = match staged {
+            StagedCreatorEdit::Geodesic(ed_mesh, ed_terrain) => {
+                if ed_mesh.level == mesh.level {
+                    ed_terrain
+                } else {
+                    ed_terrain.resample_to_mesh(&ed_mesh, &mesh, sea_lvl)
+                }
+            }
+            StagedCreatorEdit::Pixel(canvas) => {
+                canvas.bake_to_geodesic_terrain(&mesh, &draft.planet)
+            }
+        };
+        t.ensure_relief_mask_len();
+        if t.two_tone_mode && draft.synthesize_nontectonic_on_create {
+            synthesize_nontectonic_terrain_from_masks(
+                &mesh,
+                &draft.planet,
+                &mut t,
+                &draft.relief_synth_cfg,
+            );
+        } else {
+            segment_landmasses(&mesh, &draft.planet, &mut t);
+        }
+        t
+    } else {
+        match draft.source {
+            CreationSource::GenerateFromScratch => {
+                generate_from_scratch(&mesh, &draft.planet, &draft.scratch_cfg)
+            }
+            CreationSource::CreateTwoTone => {
+                let mut t = PlanetTerrain::new_ocean(&mesh, sea_lvl - 2800.0);
+                t.two_tone_mode = true;
+                t
+            }
+            CreationSource::CreateHeightmap => {
+                PlanetTerrain::new_ocean(&mesh, sea_lvl - 2800.0)
+            }
+            CreationSource::OfficialEarth => {
+                let (t, _) =
+                    import_earth_preset_terrain(&mesh, &draft.planet, Some(&draft.import_opts))?;
+                t
+            }
+            CreationSource::ImportMap => {
+                let path = draft.import_path.as_ref().ok_or_else(|| {
+                    "Select an image or .r16 map file before creating the world".to_owned()
+                })?;
+                let (mut t, _) =
+                    import_map_to_terrain(path, &mesh, &draft.planet, &draft.import_opts)?;
+                if t.two_tone_mode && draft.synthesize_nontectonic_on_create {
+                    synthesize_nontectonic_terrain_from_masks(
+                        &mesh,
+                        &draft.planet,
+                        &mut t,
+                        &draft.relief_synth_cfg,
+                    );
+                }
+                t
+            }
+        }
+    };
+
+    let has_land = terrain.land_mask.iter().any(|&l| l);
+
+    if draft.apply_coastline_pass_on_create && has_land {
+        apply_coastline_processing(&mesh, &draft.planet, &mut terrain, &draft.coastline_opts);
+    }
+
+    // Optional Backward Tectonics inferred directly from painted Height-Biome Relief Masks!
+    if tectonics.is_none()
+        && draft.tectonic_mode == CreatorTectonicMode::BackwardFromReliefMasks
+        && has_land
+    {
+        if use_proxy {
+            let proxy_mesh = GeodesicMesh::build(6);
+            let mut proxy_terrain = terrain.resample_to_mesh(&mesh, &proxy_mesh, sea_lvl);
+            let proxy_tec = infer_tectonics_from_relief_masks(
+                &proxy_mesh,
+                &draft.planet,
+                &mut proxy_terrain,
+                draft.plate_gen_cfg.clone(),
+            );
+            let high_tec =
+                proxy_tec.resample_to_mesh(&proxy_mesh, &mesh, &draft.planet, &mut terrain);
+            tectonics = Some(high_tec);
+        } else {
+            let tec = infer_tectonics_from_relief_masks(
+                &mesh,
+                &draft.planet,
+                &mut terrain,
+                draft.plate_gen_cfg.clone(),
+            );
+            tectonics = Some(tec);
+        }
+    }
+
+    // Optional Pre-Fit / Pre-Slice into Tectonic Plates on generated or imported terrain!
+    if tectonics.is_none()
+        && draft.tectonic_mode == CreatorTectonicMode::PreFitToTerrain
+        && has_land
+    {
+        if use_proxy {
+            let proxy_mesh = GeodesicMesh::build(6);
+            let mut proxy_terrain = terrain.resample_to_mesh(&mesh, &proxy_mesh, sea_lvl);
+            let proxy_el_before = proxy_terrain.elevation_m.clone();
+            let mut proxy_tec = TectonicState::init_on_prebased_terrain(
+                &proxy_mesh,
+                &draft.planet,
+                &mut proxy_terrain,
+                draft.plate_gen_cfg.clone(),
+            );
+            proxy_tec.sim_cfg.coastline_lock = draft.prefit_coastline_lock;
+            if draft.prefit_relief_ma > 0.5 {
+                run_tectonic_steps(
+                    &mut proxy_tec,
+                    &proxy_mesh,
+                    &draft.planet,
+                    &mut proxy_terrain,
+                    draft.prefit_relief_ma,
+                );
+                // Add only the tectonic elevation delta onto the crisp high-res imported/generated terrain!
+                let deltas: Vec<f32> = proxy_terrain
+                    .elevation_m
+                    .iter()
+                    .zip(proxy_el_before.iter())
+                    .map(|(&a, &b)| a - b)
+                    .collect();
+                let max_el = draft.planet.max_elevation_m as f32;
+                let min_bath = draft.planet.min_bathymetry_m as f32;
+                let min_dry = draft.planet.min_dry_land_m as f32;
+                for i in 0..mesh.cell_count() {
+                    let (tri, w) = proxy_mesh.locate_barycentric(mesh.pos_dvec3(i));
+                    let d = deltas[tri[0] as usize] * w[0] as f32
+                        + deltas[tri[1] as usize] * w[1] as f32
+                        + deltas[tri[2] as usize] * w[2] as f32;
+                    terrain.elevation_m[i] = (terrain.elevation_m[i] + d).clamp(min_bath, max_el);
+                }
+                terrain.two_tone_mode = false;
+                if draft.prefit_coastline_lock < 0.99 {
+                    terrain.classify_ocean_and_dry_depressions(&mesh, sea_lvl, min_dry);
+                }
+            }
+            let high_tec =
+                proxy_tec.resample_to_mesh(&proxy_mesh, &mesh, &draft.planet, &mut terrain);
+            segment_landmasses(&mesh, &draft.planet, &mut terrain);
+            tectonics = Some(high_tec);
+        } else {
+            let mut tec = TectonicState::init_on_prebased_terrain(
+                &mesh,
+                &draft.planet,
+                &mut terrain,
+                draft.plate_gen_cfg.clone(),
+            );
+            tec.sim_cfg.coastline_lock = draft.prefit_coastline_lock;
+            if draft.prefit_relief_ma > 0.5 {
+                run_tectonic_steps(
+                    &mut tec,
+                    &mesh,
+                    &draft.planet,
+                    &mut terrain,
+                    draft.prefit_relief_ma,
+                );
+            }
+            segment_landmasses(&mesh, &draft.planet, &mut terrain);
+            tectonics = Some(tec);
+        }
+    }
+
+    if !draft.planet.has_surface_liquid() {
+        terrain.apply_dry_surface_mode();
+        segment_landmasses(&mesh, &draft.planet, &mut terrain);
+    }
+
+    let lut = mesh.build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+    let sim_mode = if lvl >= 7 {
+        SimulationMode::HighResBake
+    } else {
+        SimulationMode::FastInteractive
+    };
+    let tec_tag = if let Some(ref tec) = tectonics {
+        format!(", {} plates @ {:.0} Ma", tec.plates.len(), tec.time_ma)
+    } else {
+        String::new()
+    };
+    let status = format!(
+        "Created '{}' (L{}, {} cells, {:.1}% land, {} landmasses{})",
+        draft.planet.name,
+        lvl,
+        format_cell_count(mesh.cell_count()),
+        terrain.land_area_fraction(&mesh) * 100.0,
+        terrain.landmasses.len(),
+        tec_tag
+    );
+
+    let star_system = if draft.use_star_system {
+        let mut s = draft.star_system.clone();
+        if let Some(b) = s.body_mut(s.active_body_id) {
+            b.planet_params = draft.planet.clone();
+        }
+        Some(s)
+    } else {
+        None
+    };
+
+    Ok(WorldBuildOutput {
+        mesh,
+        equirect_lut: lut,
+        terrain,
+        planet: draft.planet,
+        orbit: draft.orbit,
+        star_system,
+        secondary_worlds: Vec::new(),
+        loaded_climate: None,
+        loaded_climate_cfg: None,
+        loaded_stations: None,
+        simulation_mode: sim_mode,
+        scratch_cfg: draft.scratch_cfg,
+        coastline_opts: draft.coastline_opts,
+        plate_gen_cfg: draft.plate_gen_cfg,
+        tectonics,
+        status,
+    })
+}
+
+pub fn format_cell_count(n: usize) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{n}")
+    }
+}
+
+pub fn mesh_level_description(level: u8, radius_km: f64) -> String {
+    let count = GeodesicMesh::expected_cell_count(level);
+    // Approximate geodesic edge angle ≈ 1.1 / 2^level rad
+    let spacing_km = (1.107 / (1u64 << level) as f64) * radius_km;
+    let mem_hint = match level {
+        5 => "~2 MB",
+        6 => "~6 MB",
+        7 => "~24 MB",
+        8 => "~90 MB",
+        9 => "~360 MB",
+        10 => "~1.4 GB",
+        _ => "",
+    };
+    format!(
+        "L{level} — {} cells (~{spacing_km:.1} km spacing, {mem_hint})",
+        format_cell_count(count)
+    )
+}

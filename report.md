@@ -1,0 +1,547 @@
+# Astride-Terranova — Change Report
+
+## 2026-12-24 — Project Initialization & Planning
+
+### Summary
+Initialized the **Astride-Terranova** standalone Rust project (`E:\Astride-Terranova`) from `https://github.com/MakyCze/Astride-Terranova` as a planetary geology, tectonics, insolation, and climate simulation suite designed to support Project Astride and general fictional worldbuilding.
+
+### Files Created / Updated
+- `MILESTONES.md` — 6-milestone development roadmap covering the 5-crate architecture, dual 2D/3D viewports, tectonics, orbital/ring insolation, 2-layer GCM + ocean gyres, forced updrafts/downdrafts & dynamic temperature sources, hydrology/cryosphere, backward biome solver, and `.awx` weather export format.
+- `report.md` — Running development changelog following Project Astride conventions.
+- `.gitignore` — Standard Rust workspace ignore rules.
+- `README.md` — Updated with workspace overview, key capabilities, and build commands.
+
+## 2026-12-24 — Milestone 1: 5-Crate Workspace, Dual 2D/3D Viewport, Canvas, Coastline Tools & Map I/O
+
+### Summary
+Built and verified **Milestone 1** of `Astride-Terranova`: a 5-crate Rust workspace (`eframe 0.38` + `wgpu 30` + `rayon` + `glam` + `fastnoise-lite` + `image`) delivering a multiresolution geodesic spherical planet foundation, synchronized 2D & 3D viewports, interactive painting & landmass selection, coastline smoothing & shoreline modifiers, planetary ring profile painting, arbitrary-aspect map import, selectable-quality heightmap/map exports, and `.terranova` project persistence.
+
+### Changes
+- **Workspace Manifest (`Cargo.toml`)**:
+  - Configured 5-member Rust 2024 workspace: `terranova-core`, `terranova-tectonics`, `terranova-climate`, `terranova-format`, and `terranova-app` (`opt-level = 1` dev / `opt-level = 3` for dependencies).
+- **`crates/terranova-core`**:
+  - `src/mesh.rs` — Subdivided icosahedral geodesic Voronoi mesh (Levels 4–8) with exact van Oosterom–Strackee spherical solid angles, CCW neighbor adjacency, `O(level)` hierarchical barycentric point location, BFS spherical brush queries, and cached `EquirectLut` parallel resampling matching Project Astride's UV convention (`lon = atan2(z, x)`, `lat = asin(y)`).
+  - `src/planet.rs` — `PlanetParams` (`500 km – 50,000 km` diameter) with auto-derived gravity, sea-level pressure, scale height, dry/moist lapse rate, Held-Hou thermal Rossby number, circulation regime summary, full manual overrides, retrograde & tidal-lock toggles, `FastInteractive` vs `HighResBake` modes, and 5 presets.
+  - `src/chemistry.rs` — `LiquidCycle` with Clausius-Clapeyron pressure-dependent boiling/freezing points for Water (default) plus experimental Methane, Ammonia, CO₂, and Custom liquids.
+  - `src/orbit.rs` — General `OrbitalSystem` with multi-star `LightSource` list, `CompanionOccluder` list, and `PlanetaryRing` supporting Equatorial-Locked & Inertial-Locked tilt frames, auto-generated or paintable 128-bin multi-band optical depth profiles, Beer-Lambert slant ring-shadow transmittance, and reflected ring-shine.
+  - `src/terrain.rs` — `PlanetTerrain` with elevation, two-tone landmask mode, bathymetry hints, 5 paintable `ShorelineModifier` types (*NormalBeach*, *Cliff*, *Fjord*, *DeltaMarsh*, *CoralReef*), landmass IDs, and multigrid mesh resampling.
+  - `src/project.rs` — Gzip-compressed `.terranova` (`TNVA01`) project save/load.
+- **`crates/terranova-tectonics`**:
+  - `src/generator.rs` — 3D domain-warped spherical FBM + ridged mountain from-scratch planet generator (heightmap & two-tone modes) with exact land-fraction targeting.
+  - `src/canvas.rs` — 9 spherical canvas tools (`SelectLandmass`, `PaintLand`, `PaintOcean`, `RaiseTerrain`, `LowerTerrain`, `Flatten`, `Smooth`, `PaintBathymetry`, `PaintShoreline`) scaled in physical km.
+  - `src/landmass.rs` — Connected-component continent/microcontinent/island segmentation, area/centroid stats, and landmass actions (raise/lower, tag shoreline, keep only, erase).
+  - `src/coastline.rs` — Signed geodesic coastline distance field, toggleable macro coastline smoothing, diameter-scaled fractal bays/headlands naturalizer, and shoreline-modifier elevation/shelf sculpting (fixed coastal distance offset so small/coarse meshes sculpt full shoreline relief accurately).
+- **`crates/terranova-climate`**:
+  - `src/lib.rs` — Foundational data models for ~18 physical biomes + custom biome definitions, forced updraft/downdraft zones (with optional swirl override), static & smooth-dynamic temperature sources (with annual-loop vs free multi-year drift), and backward biome solving modes (ready for Milestones 4–5).
+- **`crates/terranova-format`**:
+  - `src/import.rs` — Heightmap (`PNG`, `TIFF`, `JPG`, `BMP`, `.r16`) and Two-Tone Landmask (threshold + blue-ocean auto-detection) importer with 4 arbitrary aspect-ratio solvers (`Stretch`, `CropTo2to1`, `OceanPad`, `TileWrap`).
+  - `src/export.rs` — Selectable-resolution (`1024×512` to `8192×4096`) Heightmap exporter (`16-bit PNG`, `8-bit PNG`, `16-bit TIFF`, `.r16`, bathymetry toggle) plus Shaded Color PNG, Landmask PNG, Tangent-Space Normal Map PNG, and Shoreline Mask PNG exporters.
+- **`crates/terranova-app`**:
+  - `src/render_2d.rs` — Interactive 2D Map viewport supporting **Equirectangular (2:1)** and **Mollweide (Equal-Area)** projections, 6 map overlays, hillshade, contours, graticule, live day/night terminator & ring-shadow preview, brush footprint preview, pan/zoom, and picking.
+  - `src/render_3d.rs` — Hardware-accelerated **`wgpu` WGSL** analytical ray-cast 3D Planet Globe & Multi-Band Ring renderer with planet-shadow-on-rings, atmospheric Fresnel limb glow, night-side ring-shine, orbit/zoom, and exact CPU ray-picking for direct 3D painting.
+  - `src/ui.rs`, `src/state.rs`, `src/main.rs` — Complete studio workbench with `2D Map` / `3D Globe` / `Split 2D + 3D` view switcher, live geodesic resolution switching (`L5` / `L6` / `L7`), 24-step `Ctrl+Z`/`Ctrl+Y` undo/redo, interactive 1D radial ring-band painter, orbital preview timeline controls, native `rfd` open/save dialogs, and live lat/lon/elevation/ring-shadow telemetry.
+
+### Verification
+- `cargo test --workspace` passed: **12 passed, 0 failed, 0 warnings** (`terranova-core`: 8 tests, `terranova-format`: 2 tests including 16-bit PNG/R16 export-reimport roundtrip, `terranova-tectonics`: 2 tests including landmass segmentation and cliff vs. beach relief verification).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+## 2026-12-24 — Milestone 1.1: Start Screen, New World Creation Wizard, L8–L10 Support, Height Legend, Dry Below-Sea-Level Basins & Flicker Fix
+
+### Summary
+Refined the Milestone 1 workbench based on live testing feedback: removed automatic terrain loading on launch in favor of a **Start Screen** + **Create New Project** setup screen (including Highest Land Peak, Lowest Dry Land below sea level, and Deepest Sea depth bounds), defaulted to the **2D Map viewport** with a one-click **3D Globe** toggle, optimized the geodesic mesh and async background pipeline for **Levels L5–L10** (up to 10.5M cells with zoom-adaptive crisp 2D detail tiles), added a **Height Map & Overlay Legend**, and resolved the occasional UI/swapchain flicker.
+
+### Changes
+- **`crates/terranova-core`**:
+  - `src/mesh.rs` — Extended `GeodesicMesh::build` up to **Level 10** (`L8 = 655k`, `L9 = 2.62M`, `L10 = 10.49M` cells) while cutting memory footprint by >65%: switched unit positions to compact `Vec3` (promoted to `DVec3` for exact `f64` spherical ops), replaced `Vec<Vec<u32>>` with flat fixed-6 adjacency + parallel `rayon` CCW sorting, stored `cell_steradians` as `f32`, and removed duplicate triangle/lat-lon arrays.
+  - `src/planet.rs` — Added `min_dry_land_m` (**Lowest Dry Land** altitude for below-sea-level dry depressions like the Dead Sea / rift basins, serde-defaulted to `-430 m` for backward compatibility).
+  - `src/terrain.rs` — Added `classify_ocean_and_dry_depressions` (ocean connectivity flood-fill so landlocked below-sea-level basins remain dry land), switched `biome_override` to compact `Vec<u16>`, and parallelized `resample_to_mesh` with `rayon`.
+- **`crates/terranova-tectonics` & `crates/terranova-format`**:
+  - `generator.rs`, `canvas.rs`, `import.rs`, `export.rs` — Updated from-scratch generation, lowering brush, heightmap importer, and `hypsometric_rgb` to generate, sculpt, preserve, and render enclosed dry below-sea-level land depressions distinctly in warm ochre/terracotta tones separate from blue ocean.
+- **`crates/terranova-app`**:
+  - `src/wizard.rs` (new) — Added clean **Start Screen** (instant startup with no terrain loaded) and full 2-column **Create New Project** setup screen exposing all planetary parameters, **Highest Land Peak / Sea Level / Lowest Dry Land / Deepest Sea** bounds, paintable planetary rings, stars/occluders, map source (Generate From Scratch, Blank Heightmap, Blank Two-Tone, Import Map), Geodesic **L5–L10** selector, and optional initial coastline smoothing before pressing **Create World**.
+  - `src/state.rs` — Split `AppModel` (`Start` / `CreateProject` / `Workbench`) from `WorldState`; defaulted workbench to `ViewMode::Map2D` with toggleable 3D Globe; added non-blocking background worker threads for world creation, project loading, and L5–L10 mesh switching; added memory-safe adaptive undo limits (24 steps on L5–L6 down to 1 step on L9–L10).
+  - `src/render_2d.rs` — Added **Height Map & Overlay Legend** HUD card (smooth vertical gradient bar with Peak, Sea Level, Lowest Dry Land, and Abyss ticks, plus Shoreline/Two-Tone/Bathymetry keys, toggleable in toolbar) and **zoom-adaptive HD 2D detail tile rasterizer** (up to `48×` zoom on L7–L10 showing crisp per-cell detail when zoomed in).
+  - `src/render_3d.rs`, `src/ui.rs`, `src/main.rs` — **Flicker fix:** enabled `wgpu::PresentMode::AutoVsync`, replaced auto-wrapping top/bottom toolbars with fixed-height single-line rows (eliminating 1-row↔2-row hover layout bounce), scoped `Split2D3D` sub-viewports cleanly via `UiBuilder::max_rect`, cleared hover telemetry each frame before hit-testing, and pre-initialized `ring_tex` in `init_globe_gpu`.
+
+### Verification
+- `cargo test --workspace` passed: **13 passed, 0 failed, 0 warnings** (including new `enclosed_below_sea_level_basin_stays_dry_land` test and L8/L9/L10 cell-count checks).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+## 2026-12-24 — Milestone 1.2: Star/Moon Distance Units, Direct Heightmap Import + Grayscale Alert, Stacked/Resizable 2D+3D Split, Inspector Squish Fix & Anti-Flicker Pass
+
+### Summary
+Resolved all UI, import, layout, and flicker issues reported during live testing: added inline Star & Companion Moon distance editors (`km`, `miles`, `AU`), wired direct file-picker buttons for Heightmap and Two-Tone import with automatic non-grayscale color detection and conversion prompts, added side-by-side and vertically stacked 2D/3D splits with a draggable ratio divider, fixed the squished/clipped right inspector panel, and strengthened swapchain/frame-pacing anti-flicker controls.
+
+### Changes
+- **`crates/terranova-core`**:
+  - `src/orbit.rs` — Added `DistanceUnit` (`Km`, `Miles`, `Au`) with exact `KM_PER_AU` / `KM_PER_MILE` conversions and per-body `distance_unit` fields on `LightSource` and `CompanionOccluder`.
+- **`crates/terranova-format`**:
+  - `src/import.rs` — Added `inspect_image_info` (detects dimensions and whether an image is strictly grayscale/B&W vs. color palette) and `GrayscaleConversion` (`LuminanceRec709`, `AverageRgb`, `RedChannel`, `GreenChannel`, `BlueChannel`, `MaxChannel`) wired into heightmap sampling.
+- **`crates/terranova-app`**:
+  - `src/ui.rs`, `src/wizard.rs`, `src/state.rs`:
+    - Added reusable `draw_lights_and_occluders_editor` for inline editing of Stars and Companion Moons (including distance from planet in `km`, `miles`, or `AU`, luminosity, color temp, radius, orbital period, inclination, and removal).
+    - Added reusable `draw_map_import_controls` where clicking **Import Heightmap...** or **Import Two-Tone Map...** (and Start Screen's **Import Heightmap / Map...**) opens the native `.png`/`.jpg`/`.tif`/`.bmp`/`.r16` file picker immediately. Non-grayscale images trigger a clear warning card with grayscale conversion channel selection, one-click **Convert to Grayscale**, **Use as Two-Tone Map**, or **Cancel**.
+    - Fixed squished right inspector panel by changing `Panel::right("right_inspector")` from `.exact_size(345.0)` to `.resizable(true).default_size(400.0).min_size(350.0).max_size(640.0)`, wrapping the 4-tab bar, and replacing fixed `315 px` widget widths with dynamic `ui.available_width()`.
+    - Upgraded split view to support **Side-by-Side (2D | 3D)** and **Stacked (2D / 3D)** with a `6 px` interactive draggable splitter bar (`split_ratio` in `15%..85%`, double-click resets to `50%`, plus toolbar ratio readout).
+  - `src/main.rs`, `src/render_3d.rs`:
+    - Switched swapchain to strict `wgpu::PresentMode::Fifo` with `desired_maximum_frame_latency = Some(2)`, overrode `eframe::App::clear_color` to match the dark studio slate background, matched `planet_tex` sRGB format to `render_state.target_format.is_srgb()`, displayed active GPU adapter/backend info on the Start Screen, and added a toggleable **Anti-Flicker Steady Refresh** VSync cadence (`16 ms`) to prevent Windows DWM MPO / VRR idle black-frame flashes on the Main Menu and 3D Globe.
+
+### Verification
+- `cargo test --workspace` passed: **15 passed, 0 failed, 0 warnings** (added `distance_unit_conversions_roundtrip` and `inspect_detects_grayscale_vs_colored_images`).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+## 2026-12-24 — Milestone 2: Spherical Plate Tectonics, Coastline-Locked & Forward Drift, Isostasy, Geological Erosion & Drift GIF Export
+
+### Summary
+Completed **Milestone 2** of `Astride-Terranova`: a physically grounded spherical plate tectonics engine supporting both **from-scratch planetary plate generation** and **tectonic synthesis/drift fitted onto pre-drawn or imported terrain**, complete with Airy isostasy, Parsons-Sclater oceanic cooling, stationary mantle hotspots, stream-power + thermal erosion, live geological time controls with epoch rollback, interactive plate/age/stress overlays with velocity arrows, and pure-Rust **Tectonic Drift GIF export**.
+
+### Changes
+- **`Cargo.toml`**:
+  - Enabled `"gif"` feature on `image = "0.25.10"` (pulling pure-Rust `gif` + `color_quant` for reusable animated GIF exports across Milestones 2–4).
+- **`crates/terranova-tectonics`**:
+  - `src/plates.rs` (new) — Rigid-body spherical `TectonicPlate` with 3D Euler rotation poles (`v = omega × p`, compass azimuth editing, `cm/yr` velocity scaling), stationary `MantleHotspot` plumes, domain-warped from-scratch partitioning (`partition_plates_from_scratch`), terrain/ridge-aware pre-based partitioning (`partition_plates_on_prebased_terrain`), and 6-class kinematic boundary classification (`ContinentContinentConvergent`, `OceanContinentSubduction`, `OceanOceanSubduction`, `OceanOceanDivergent`, `ContinentContinentDivergent`, `Transform`).
+  - `src/erosion.rs` (new) — Geological-timescale steepest-descent topological drainage accumulation + Stream-Power fluvial incision with alluvial deposition and thermal/talus slope diffusion (`apply_geological_erosion`), with coastline-preservation support.
+  - `src/simulation.rs` (new) — `TectonicState` implementing semi-Lagrangian spherical plate advection via exact Rodrigues rotation over Ma, diffused orogenic/trench/ridge/rift geological belts, Airy isostatic relaxation + Parsons-Sclater oceanic thermal subsidence (`-310 * sqrt(age)`), stationary hotspot volcanic trail building, **Coastline-Lock slider** (`0%` free drift ↔ `100%` coastline-locked uplift), and geological history snapshots (`TectonicSnapshot`) for timeline scrubbing & rollback.
+  - `src/canvas.rs` — Added `SelectPlate` canvas tool for picking tectonic plates directly on the 2D map or 3D globe.
+- **`crates/terranova-format`**:
+  - `src/gif_export.rs` (new) — Reusable pure-Rust animated GIF encoder (`write_animated_gif`) and parallel `rayon` **Tectonic Drift GIF** renderer (`export_tectonic_drift_gif`) encoding all recorded geological snapshots.
+- **`crates/terranova-app`**:
+  - `src/state.rs`, `src/render_2d.rs`, `src/ui.rs`, `src/main.rs` — Added **Tectonics** inspector tab, 3 new map overlays (`Tectonic Plates & Boundaries`, `Crustal Age (Ma)`, `Boundary Stress / Orogeny`) with dedicated legend cards, 2D Euler-pole velocity arrows (`cm/yr`) & mantle hotspot markers, live **Geological Time Controls** (Play/Pause, +1/+5 steps, Ma/s speed, dt per step, epoch scrubber, Drift GIF export), inline plate azimuth/speed/crust editor, hotspot manager, standalone erosion pass, and live hover telemetry for plate ID, boundary class, and crustal age.
+
+### Verification
+- `cargo test --workspace` passed: **18 passed, 0 failed, 0 warnings** (including `from_scratch_tectonics_and_forward_drift_run_cleanly`, `coastline_locked_tectonics_preserves_prebased_two_tone_coastlines`, and `animated_gif_writes_valid_gif89a_header`).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+## 2026-12-24 — Milestone 3: Multi-Body Orbital Insolation, Ring & Moon Eclipses, Weather Station Solar Charts & 3-Mode Sunset GIF Export
+
+### Summary
+Completed **Milestone 3** of `Astride-Terranova`: a complete multi-star + planetary ring + companion eclipse insolation engine, exact diurnal/seasonal sunrise/sunset/twilight physics, 4 new interactive solar map overlays with legends, clickable **Weather Station Pins** with live annual **Sunrise/Sunset/Twilight & Ring-Eclipse diagrams**, dual orbital playback modes, and a pure-Rust **3-Mode Sunset/Sundown GIF exporter** supporting both **2D Equirectangular** and **3D Ray-Cast Globe** views.
+
+### Changes
+- **`crates/terranova-core`**:
+  - `src/orbit.rs` — Added `StarIllumination`, multi-star `star_illuminations` (accounting for Keplerian eccentricity $1/r^2$ flux variation, axial tilt, orbital phase, inclination, retrograde spin, and tidal locking), `CompanionOccluder::position_planet_radii` & `eclipse_transmittance` (umbral + solar-angular penumbral eclipse softening), `total_companion_transmittance`, and physical `ring_shine_flux_w_m2` diffuse night-side illumination.
+  - `src/insolation.rs` (new) — Added `SolarCondition` (*Daylight, EclipsedDaylight, Civil/Nautical/Astronomical Twilight, Night*), `WeatherStation` pins, `evaluate_instant_solar`, `compute_day_solar_summary` (exact sunrise/sunset hours, polar day/night, daily-mean clear vs. net W/m², ring-eclipse duration & energy loss), `compute_annual_solar_profile`, and `season_label`.
+- **`crates/terranova-format`**:
+  - `src/gif_export.rs` — Added `SunsetGifMode` (`SeasonalDaylightAndRingSweep`, `DiurnalDaySweep`, `FixedClockAnnualSweep`), `SunsetGifProjection` (`Equirectangular2D` & pure-Rust ray-cast `Globe3D` with 3D multi-band rings and planet shadow cone), `shade_sunset_pixel` (golden hour + 3 twilight bands + ring/eclipse attenuation + ring-shine), and `export_sunset_gif`.
+- **`crates/terranova-tectonics`**:
+  - `src/canvas.rs` — Added `BrushKind::PlaceStation` canvas tool for dropping and selecting Weather Station pins on the 2D map or 3D globe.
+- **`crates/terranova-app`**:
+  - `src/state.rs`, `src/render_2d.rs`, `src/ui.rs`, `src/main.rs`:
+    - Added 4 new solar map overlays (`SunsetTerminator`, `DaylightHours`, `DailyInsolation`, `RingShadowDaily`) with parallel `192×96` daily-solar integration, zoom-tile support, and dedicated legend cards.
+    - Rendered clickable Weather Station pins & labels directly onto the 2D map.
+    - Added the **Insolation & Sun** inspector tab with dual time controls (`AnnualFixedClock`, `DiurnalDay`, `CombinedOrbit`, season/declination readout, Equinox/Solstice quick jumps), interactive **Annual Sunrise/Sunset/Twilight & Ring-Eclipse Diagram**, **Annual Clear vs. Net Insolation Chart**, and the **3-Mode Sunset/Sundown GIF Exporter** UI.
+    - Upgraded bottom hover telemetry to show live solar elevation angle, net irradiance (W/m²), twilight/eclipse condition, and ring transmittance.
+
+### Verification
+- `cargo test --workspace` passed: **21 passed, 0 failed, 0 warnings** (added `earth_equinox_and_solstice_daylight_hours_match_astronomy`, `ringed_world_annual_profile_detects_winter_ring_eclipses`, and `sunset_gif_exports_cleanly_in_2d_and_3d`).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+## 2026-12-24 — Exported Detailed Technical Specification for Milestones 4 & 5
+
+### Summary
+Exported the complete physics, mathematical formulation, crate/module layout, UI design, and verification plan for **Milestone 4** (Coupled 2-Layer Atmosphere GCM, Stommel-Munk Ocean Currents, Forced Updrafts/Downdrafts & Dynamic Temperature Sources, Exotic Liquids, Climographs & Weather over Year GIF) and **Milestone 5** (Priority-Flood Hydrology, Rainfall Basins, Exorheic/Endorheic Lakes, SIA Glaciers & Sea Ice, Climate-Coupled Erosion, ~18 + Custom Biomes, and the Backward Biome-Constrained Climate Solver) into `MILESTONES_4_5_SPEC.md`.
+
+
+## 2026-12-24 — Creator & Workbench QoL Upgrade + Milestone 4 Complete (Coupled Atmosphere, Ocean Currents & Forced Weather Sources)
+
+### Summary
+Delivered all requested Creator & Workbench QoL upgrades (Spherical Brush Shapes, Solar Chart Legends + Interactive Tooltips, Live Creator Heightmap Visualizer with Color Balance/RGB/Levels/Stretch, and Creator Tectonic Genesis + Pre-Fit/Pre-Slice with Proxy/Native resolution options) AND completed **Milestone 4** — the full coupled 2-layer atmospheric GCM, Stommel-Munk ocean currents + coastal Ekman upwelling, forced updrafts/downdrafts & static/dynamic smooth-random temperature sources, animated 2D flow streamlines, Weather Station Climographs + 8-sector Wind Roses, and Weather over Year GIF exporter.
+
+### Changes
+- **QoL Upgrades (`terranova-tectonics`, `terranova-format`, `terranova-app`):**
+  - `crates/terranova-tectonics/src/canvas.rs` — Added distortion-free tangent-plane `BrushShape` (`Circle`, `Square`, `Ellipse`, `Organic`, `Scatter / Islands`) with rotation angle, aspect ratio, organic roughness, scatter density & seed, plus `brush_preview_outline_units` for exact geodesic footprint projection onto 2D Equirectangular & Mollweide maps.
+  - `crates/terranova-app/src/ui.rs` — Added compact color-swatch legends below both Solar Station charts plus interactive hover crosshairs, exact local-hour / W·m² tooltips, and click-to-scrub date jumping.
+  - `crates/terranova-format/src/import.rs` — Added `HeightmapAdjustments` (Black/White levels stretch, Brightness, Contrast, Gamma, per-channel R/G/B weights via `GrayscaleConversion::CustomRgbWeights`), `PreviewRenderMode` (`Hypsometric`, `Grayscale`, `LandOceanMask`), and `ImportPreviewSource` (`load`, `compute_auto_levels`, `render_preview_rgba`) for 60 FPS live preview in the creator.
+  - `crates/terranova-tectonics/src/simulation.rs` — Added `TectonicState::resample_to_mesh` so L6 proxy tectonic pre-generation / pre-slicing and workbench mesh-level upgrades cleanly preserve plates, crustal age, and boundaries onto L7–L10.
+  - `crates/terranova-app/src/wizard.rs` & `state.rs` — Added live 2:1 Heightmap Visualizer with Auto-Stretch Levels & real-time land/ocean coverage readout in Step 4, and added Step 6 **Tectonic Pre-Generation & Pre-Slicing** supporting *Simulate From Scratch (Tectonic Genesis)*, *Pre-Fit / Pre-Slice Imported Heightmap into Tectonic Plates*, and both *Fast L6 Proxy → Upsample* and *Native Target Mesh Level* strategies.
+- **Milestone 4 — Coupled Climate & Ocean Engine (`terranova-climate`, `terranova-format`, `terranova-app`):**
+  - `crates/terranova-climate/src/state.rs` — Added `ClimateSimConfig`, `ClimateKeyframe`, `InstantWeatherSample`, and `AnnualClimate` with barycentric spatial & temporal interpolation across seasonal keyframes.
+  - `crates/terranova-climate/src/forcing.rs` — Implemented `ForcedVerticalAirZone` (Updraft/Downdraft + compensating outer ring + optional swirl override or natural Coriolis) and `ForcedTemperatureSource` (`Static` and `DynamicSmoothRandom` with periodic circular 2D noise when `loop_with_year = true` vs. free multi-year drift when `false`, plus UI sparkline sampling).
+  - `crates/terranova-climate/src/ocean.rs` — Implemented `SphericalOps` least-squares tangent-plane differential operators, wind-stress Stommel-Munk ocean gyre streamfunction solver (automatically switching western/eastern boundary intensification for retrograde worlds), coastal Ekman upwelling cooling, and semi-Lagrangian SST advection.
+  - `crates/terranova-climate/src/atmosphere.rs` — Implemented `simulate_annual_climate`: grey-gas radiative transfer with planetary ring shadows, Rayleigh/cloud/ice-albedo feedback, tropical evaporative thermostat, land/ocean thermal inertia (monsoons), Rossby-emergent 1/3/5/7-cell overturning & thermal-wind upper jet streams, Ekman-Guldberg-Mohn lower winds with topographic blocking & cliff orographic lift, multi-pass semi-Lagrangian moisture advection & rain shadows, Clausius-Clapeyron exotic liquid support (with low-pressure sublimation detection), and full ocean coupling.
+  - `crates/terranova-climate/src/climograph.rs` — Added `StationClimograph` with monthly rain/snow/temp extraction, 8-sector meteorological Wind Rose, and Köppen-Geiger classification.
+  - `crates/terranova-format/src/gif_export.rs` — Added shared meteorological color ramps (`air_temp_rgb`, `sst_rgb`, `precip_rgb`, `pressure_rgb`, `wind_speed_rgb`, `vertical_w_rgb`, `weather_composite_rgb`), `WeatherGifLayer`, `WeatherGifConfig`, and `export_weather_gif` (2D Equirectangular with optional animated flow arrows + 3D Ray-Cast Globe with rings).
+  - `crates/terranova-app/src/` — Added non-blocking async climate worker, 7 new weather overlays & legends, animated 2D wind/jet/ocean-current streamlines, forcing pin markers, `PlaceVerticalZone` & `PlaceTempSource` tools, the **Climate & Weather** inspector tab (simulation tuning, annual playback, forcing zone & dynamic temp source editors with live sparklines, Station Climograph & Wind Rose, and Weather over Year GIF exporter), and live hover weather telemetry in the bottom bar.
+
+### Verification
+- `cargo test --workspace` passed: **28 passed, 0 failed, 0 warnings** (added `all_brush_shapes_paint_and_generate_outlines`, `earth_like_climate_produces_realistic_temperature_trade_winds_and_gyres`, `forced_updraft_and_dynamic_temp_source_modify_local_weather`, `ring_shadow_cools_winter_subtropics_and_super_world_has_multi_jets`, `dynamic_temp_source_loops_seamlessly_when_enabled_and_drifts_multiyear_when_disabled`, `climograph_extracts_valid_wind_rose_and_koppen_code`, and `weather_gif_exports_cleanly_in_2d`).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+
+## 2026-12-24 — Milestone 4.1: Mountain Flow-Splitting, High-Res L5–L10 Weather Precalculation, Live Animated 2D/3D Clouds & Rain, and Point Info Inspector
+
+### Summary
+Upgraded the Milestone 4 climate engine with full non-local mountain wind-splitting & upper-jet Rossby waves, wind-advected 3-layer clouds & frontal/orographic rain with live animated 2D/3D cloud & rain rendering, compact 29-byte/cell quantized climate storage enabling up to `L10` weather precalculation (in both Fast Orographic Downscale and Full Native GCM modes), and added the **Inspect Point** canvas tool with a comprehensive **Point Info** inspector tab on the right.
+
+### Changes
+- **`crates/terranova-climate`**:
+  - `src/state.rs` — Switched `ClimateKeyframe` to compact quantized fixed-point arrays (`29 bytes/cell/keyframe`, `0.01°C` / `0.01 m/s` / `0.01 mm/day` precision, ~2.35× RAM savings), added `ClimateResolutionStrategy` (`OrographicDownscale { base_gcm_level }` vs. `FullNativeGcm`), and added `estimate_climate_resources` for live RAM & runtime estimates up to `L10`.
+  - `src/atmosphere.rs` — Added two-pass non-local **Windward Blocking High / Leeward Foehn Trough** pressure dipole, **Froude-number mountain flow-splitting** (up to 90% lateral barrier-jet channeling around tall massifs + sheltered lee wakes), adiabatic **Foehn/Chinook warming & rain-shadow drying**, **Upper-Jet Topographic Rossby Wave** ridge deflection over high plateaus, **baroclinic mid-latitude frontal rain bands**, 3-step semi-Lagrangian **wind-advected 3-layer clouds** (Layer-1 advected Low Stratus & Mid Cumulus/Orographic cap clouds + Layer-2 jet-advected High Cirrus plumes), and `downscale_climate_to_target` for fast full-resolution `L7–L10` terrain microclimate baking.
+- **`crates/terranova-format`**:
+  - `src/gif_export.rs`, `src/lib.rs` — Added `cloud_cover_rgb` (dedicated 3-layer cloud + rain/snow storm visualization) and `WeatherGifLayer::CloudCover`.
+- **`crates/terranova-tectonics`**:
+  - `src/canvas.rs` — Added `BrushKind::InspectPoint` ("Inspect Point") to the canvas toolset.
+- **`crates/terranova-app`**:
+  - `src/state.rs`, `src/main.rs` — Unlocked `L5–L10` climate precalculation in the async worker, added `MapOverlay::CloudCover`, `InspectorTab::PointInfo`, `inspected_unit`, `show_animated_clouds`, `cloud_drift_phase`, and `512×256` `shared_weather_cloud_rgba` synchronization.
+  - `src/render_2d.rs` — Added `CloudCover` overlay & legend, live animated drifting 2D cloud puffs & diagonal falling rain/snow streaks (`draw_animated_clouds_and_rain_2d`), and the green **Inspect Point** crosshair pin.
+  - `src/render_3d.rs` — Added `cloud_tex` GPU texture binding and 3D spherical FBM cloud/storm advection + surface cloud shadows directly inside `GLOBE_WGSL` for smooth 60 FPS animated 3D clouds & storms.
+  - `src/ui.rs` — Added the full **Point Info** right-side inspector tab (Location/Elevation/Slope/Aspect/Landmass, Plate Tectonics, Solar/Twilight/Ring-Shadow, Temperature/Pressure/Winds/Jets/Ocean Currents, 3-Layer Clouds/Humidity/Precipitation, Köppen-Geiger classification, and Active Forced Sources) and upgraded the **Climate & Weather** tab with `L5–L10` resolution selection, Orographic Downscale vs. Full Native GCM toggle, live RAM/ETA estimator, `Clouds` overlay button, and `Live Clouds/Rain` toggle.
+
+### Verification
+- `cargo test --workspace` passed: **29 passed, 0 failed, 0 warnings** (added `high_res_orographic_downscale_resolves_sharp_peak_cooling_and_clouds`).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+
+## 2026-12-24 — Milestone 4.2: Star Systems & Co-Orbital Pairs, Non-Tectonic Terrain Synthesis + Relief Biome Masks, Backward Tectonics & Sub-Daily Continuable Weather
+
+### Summary
+Implemented all three pre-Milestone-5 revisions across all five crates: (1) an optional full **Star System & Co-Orbital Builder** with 2D top-down Orrery and live simulable world switching, (2) interactive **Creator Two-Tone & Height-Biome Relief Mask drawing**, **Non-Tectonic Terrain Synthesis**, and **Backward Tectonics from Relief Masks**, and (3) strict **weather animation freeze when paused**, **sub-daily (`3h` min) / partial-year weather simulation**, prognostic **checkpoint continuation** (append or fresh), standalone **`.tnwx`** weather archives, and embedded weather + star-system persistence inside **`.terranova`** v2 project saves.
+
+### Changes
+- **`crates/terranova-core`**:
+  - `src/system.rs` — Added `SystemBodyKind`, `CoOrbitalKind` (`None`, `BinaryBarycenter`, `TrojanL4`, `TrojanL5`), `SystemBody`, `StarSystemPreset` (`AstrideBinary` with Decillon, Leiner, Resia, Stella, Esaron, Xinan & Astride; `SolLike`, `BinaryStars`, `HabitableMoonSystem`), and `StarSystem` with Kepler third-law auto-period calculation + manual overrides, heliocentric/barycentric 3D orbital positioning, `build_orbital_system_for_body` (translating binary partners, moons & host gas giants into active light/eclipse occluders), and `.tnsys` JSON save/load.
+  - `src/terrain.rs` — Added 14-variant `TerrainRegionKind` Height-Biome Relief Mask (`Auto`, `Flatlands`, `Lowlands`, `Hills`, `Midlands`, `Highlands`, `Mountains`, `ExtremePeaks`, `Cliffs`, `RiftValley`, `ShallowShelf`, `AbyssalPlain`, `OceanRidge`, `DeepTrench`) with `relief_mask: Vec<TerrainRegionKind>` and mesh-resampling preservation.
+  - `src/project.rs` — Bumped `TerranovaProject::CURRENT_VERSION = 2` with backward-compatible `#[serde(default)]` fields for `star_system`, `weather_checkpoint_bytes`, and `secondary_worlds` (`SavedSecondaryWorld`).
+- **`crates/terranova-tectonics`**:
+  - `src/relief.rs` — Implemented `ReliefSynthConfig`, `synthesize_nontectonic_terrain_from_masks` (auto or relief-mask-guided elevation synthesis on Two-Tone masks, preserving exact coastlines, auto-tagging coastal `Cliffs` onto `ShorelineModifier::Cliff`, and carving below-sea-level dry `RiftValley` basins), and `infer_tectonics_from_relief_masks` (Dijkstra barrier-cost plate partitioning snapped along painted Mountains/Peaks/Cliffs/Rifts/Ridges/Trenches with backward Euler pole solving for convergent & divergent kinematics).
+  - `src/canvas.rs` — Added `BrushKind::PaintReliefMask` ("Relief Biome Mask") and `BrushSettings::relief_region`.
+- **`crates/terranova-climate`**:
+  - `src/state.rs` — Added `WeatherTimeInterval` (`Seasonal`, `Hours3`, `Hours6`, `Hours12`, `Days1`, `Days5`, `Days10`), partial-year `start_day`/`end_day`, `append_when_continuing`, `WeatherCheckpoint`, `SavedWeatherArchive` (`TNWX01` gzip-compressed JSON), non-periodic & periodic timeline interpolation (`keyframe_blend`, `keyframe_blend_at_day`), and `save_tnwx_file`/`load_tnwx_file`/`to_archive_bytes`/`from_archive_bytes`.
+  - `src/atmosphere.rs` — Added `simulate_climate_with_continuation` supporting sub-daily (`3h`/`6h`/`12h`) diurnal instantaneous solar forcing + hourly ring/moon eclipses, partial-year runs, seamless continuation from a saved prognostic `WeatherCheckpoint` (skipping cold spin-up and appending new frames to the timeline), and upgraded `estimate_climate_resources` to return `(est_mb, planned_frames, est_eta)`.
+- **`crates/terranova-app`**:
+  - `src/system_ui.rs` — Added `CreatorSketchpad` (`256×128` 2:1 interactive Two-Tone + 14-band Height-Biome Relief Mask painter with live terrain synthesis preview), `draw_topdown_orrery` (interactive 2D top-down star system map with sqrt radial scaling, magnified binary barycenter pairs, rings, simulable badges, and click-to-switch), and `draw_star_system_editor`.
+  - `src/wizard.rs` & `src/state.rs` — Added optional Step 0 **Star System & Co-Orbital Setup** (unchecked = standalone planet), `CreationSource::DrawTwoToneSketchpad`, non-tectonic synthesis toggle for sketchpad & imported Two-Tone maps, `CreatorTectonicMode::BackwardFromReliefMasks`, `WorldState::switch_active_system_body` (preserving per-planet terrain & weather with a shared synchronized system clock), and embedded weather/system save & restore in `.terranova`.
+  - `src/render_2d.rs` — Added `MapOverlay::ReliefMasks` rendering and 2-column Height-Biome Relief Mask legend card.
+  - `src/ui.rs` — Added top-toolbar **Active World Switcher**, left-palette **Relief Biome Mask** swatches, **Star System & 2D Orrery** panel in Planet & Rings, **Non-Tectonic Terrain Synthesis & Backward Tectonics** panel in Terrain & Coast, `Relief Biome Mask` readout in Point Info, and **Time Interval (`3h`–`10d` / Seasonal)**, **Start/Stop Day**, **Simulate Fresh / Continue from Checkpoint (Append)**, **`◀ Step` / `Step ▶`**, and **Save/Load `.tnwx`** controls in Climate & Weather.
+  - `src/main.rs` — Fixed weather pause behavior so `streamline_phase` and `cloud_drift_phase` advance strictly when `weather_playing || orbit_playing` (completely freezing all wind, ocean, cloud, and rain animations when paused), synced shared Star System clock during playback, and wired live `CreatorSketchpad` texture uploads.
+
+### Verification
+- `cargo test --workspace` passed: **33 passed, 0 failed, 0 warnings** (added `kepler_period_matches_earth_1_au`, `astride_binary_system_maintains_decillon_leiner_barycenter_and_eclipses`, `nontectonic_synthesis_respects_twotone_coastlines_and_relief_masks`, and `subdaily_3h_partial_year_checkpoint_save_load_and_continue_appends_frames`).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+
+## 2026-12-24 — Milestone 4.3: Weather Physics & Visual Realism Overhaul, Reverse Gravity/Composition Solver & Full-Screen Creator Studios
+
+### Summary
+Diagnosed and fixed all unnatural weather artifacts (tropical zebra-ring oscillations, zig-zag ocean arrows, polka-dot clouds, and sharp winter polar cutoff), upgraded weather to synoptic Rossby-wave cyclones/fronts with satellite-grade wind-sheared clouds and silky RK2 streamlines, added planetary composition presets with a bidirectional backwards Sea-Level Gravity → Density/Size/Weight solver, fused Creator Cards 0 & 3 with a Full-Screen Stellar System Creator (embedding Card-1 physics for every body), and built a Full-Screen Live 2D Creator Map Editor supporting new & imported Two-Tone and Heightmap canvases with selectable resolution, Coast/Shoreline masks, and Height-Biome Relief masks.
+
+### Changes
+- **`crates/terranova-climate`**:
+  - `src/ocean.rs` — Fixed critical missing `/ r_m` divisor on planetary vorticity gradient `beta = 2 * Omega * cos(lat) / R` inside `solve_ocean_gyres_and_upwelling` (which caused `±1.5e6` checkerboard oscillations in tropical ocean currents and SST), smoothed wind-stress curl forcing & coastal velocities, increased Jacobi convergence to 70 passes, and calibrated gyre scaling for realistic `0.15–1.8 m/s` basin currents.
+  - `src/state.rs` — Added `synoptic_activity: f32` (`0.0..=2.0`, default `1.0`) to `ClimateSimConfig`.
+  - `src/atmosphere.rs` — Replaced the hard sea-ice albedo/evaporation step at `freeze_c - 1.5°C` with a smooth ramp over `[-3.5°C .. +1.5°C]`; added traveling baroclinic Rossby-wave cyclones & anticyclones, tropical easterly waves, subtropical oceanic high-pressure domes, vorticity Ekman pumping, and warm-air-advection frontogenesis (looping cleanly in Seasonal mode and propagating day-by-day on sub-daily/partial-year runs); added light vector coherence smoothing preserving mountain barrier jets.
+- **`crates/terranova-core`**:
+  - `src/planet.rs`, `src/lib.rs` — Added 7 `PlanetComposition` presets (`RockySilicate`, `IronRich`, `LightRocky`, `OceanIceWorld`, `IceGiant`, `GasGiant`, `Custom`), `mass_kg()`, `mass_earth()`, and bidirectional backwards solvers (`solve_from_composition_and_gravity` using interior self-compression, `solve_density_from_gravity_keeping_diameter`, `solve_diameter_from_mass_keeping_density`, `solve_density_from_mass_keeping_diameter`).
+  - `src/system.rs` — Extended `SystemBody` with gas-giant diameter bounds and `sync_body_from_planet_params` so editing any body's embedded Card-1 physics panel immediately updates orbital radius, mass (`M⊕`), eccentricity, and period.
+- **`crates/terranova-app`**:
+  - `src/render_2d.rs`, `src/render_3d.rs` — Removed the discrete `circle_filled` cloud-dot grid completely; added parallel spherical 3D domain-warped FBM wind-sheared satellite cloud compositing (`shade_satellite_clouds`) with low cellular marine stratus, mid cumulus/frontal bands + terrain drop-shadows, and anisotropically jet-stretched high cirrus; upgraded `draw_flow_streamlines_2d` to barycentric-sampled 2-stage RK2 tapered fading flow ribbons (Windy / Earth-Nullschool aesthetic) and upgraded `GLOBE_WGSL` 3D clouds with domain warping.
+  - `src/creator_screens.rs` *(new)* — Built reusable `draw_planet_physics_editor` (Card 1 standalone AND embedded in every Stellar body + Workbench) & `draw_altitude_bounds_editor`, `draw_fullscreen_creator_map_editor` (`AppScreen::CreatorMapEditor` reusing the exact full-size 2D live viewport, all 5 brush shapes, Undo/Redo, Coast/Shoreline masks, 14 Height-Biome Relief masks, Ocean Depth Hints, Auto-Sketch Continents, Non-Tectonic Terrain Preview & Coastline Smoothing), and `draw_fullscreen_stellar_creator` (`AppScreen::StellarCreator` with zoom/pan 2D Orrery, Habitable Zone glow, live Play/Pause orbit animation, click-to-select body, and full Card-1 physics + rings for every body).
+  - `src/state.rs`, `src/wizard.rs`, `src/system_ui.rs`, `src/ui.rs`, `src/main.rs` — Removed obsolete Blank Canvas source tabs in favor of `CreateTwoTone` & `CreateHeightmap` (with selectable Geodesic `L5–L10` OR 2D Pixel Grid `512×256`–`4096×2048` resolution) plus live full-screen editing of imported Two-Tone & Heightmap files; fused Creator Cards 0 & 3 cleanly while leaving Card 1 standalone; added the **Storm / Eddy Activity** slider in Climate & Weather and wired the new Composition / Reverse Gravity solver into the Workbench **Planet & Rings** tab.
+
+### Verification
+- `cargo test --workspace` passed: **35 passed, 0 failed, 0 warnings** (added `fixed_stommel_ocean_gyres_are_smooth_and_synoptic_activity_modulates_pressure` and `reverse_gravity_and_composition_solvers_match_earth_and_jupiter`).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+
+
+## 2026-12-24 — Milestone 4.4: 6-Belt Coriolis Wind Fix, Turing-Stripe & Cirrus Fixes, Dry/Airless Planet Modes, Universal Orbit Tilt, L10 Non-Mesh Pixel Editor & Direct-to-Disk Weather Streaming (`.tnwxs`)
+
+### Summary
+Implemented all five Milestone 4.4 upgrades across all five workspace crates: (1) planets without surface liquids and 3 selectable **Planet Weather Modes** (`No Atmosphere` vacuum blocking liquids, `No Liquids — Wind Only`, and `Full`), (2) **Orbital Tilt (`Inclination °` & `Ascending Node °`)** on every body and orbit (stars, planets, gas giants, moons, co-orbital binary pairs, and standalone worlds), (3) a true non-mesh **2D Pixel Map Editor** supporting scratch creation and map import up to **`L10` (`16384×8192`)**, (4) root-cause physics & rendering fixes establishing all 6 textbook **Coriolis Global Wind Belts**, eliminating the pulsing concentric Turing-stripe resonance pattern, and removing vertical high-cirrus smears, and (5) expanded weather sampling presets (`48/yr`, `96/yr`, `Days/Yr`, `Every 3h/Yr`, `Custom`) paired with indexed compressed **direct-to-disk `.tnwxs` streaming** with bounded-RAM LRU playback and lightweight linked paths in `.terranova` project saves.
+
+### Changes
+- **`crates/terranova-core`**:
+  - `src/chemistry.rs` — Added `LiquidKind::None` ("None (Dry / No Surface Liquid)") and `is_none()`.
+  - `src/planet.rs`, `src/lib.rs` — Added `PlanetWeatherMode` (`NoAtmosphere`, `DryAtmosphere`, `Full`), `orbital_inclination_deg`, `ascending_node_deg`, `set_weather_mode()`, `has_atmosphere()`, `has_surface_liquid()`, vacuum `0.0 bar` enforcement, and automatic liquid blocking in `NoAtmosphere` / `DryAtmosphere`.
+  - `src/orbit.rs`, `src/system.rs` — Wired `params.orbital_inclination_deg` + `ascending_node_deg` into `OrbitalSystem::star_illuminations` and synced `SystemBody::inclination_deg` bidirectionally with `PlanetParams`.
+  - `src/terrain.rs` — Added `PlanetTerrain::apply_dry_surface_mode()` (removes surface liquid while keeping all elevation terrain intact as dry basins/craters).
+  - `src/project.rs` — Added backward-compatible `linked_weather_stream_path: Option<String>` on `TerranovaProject` and `SavedSecondaryWorld` so `.tnwxs` disk streams link without bloating `.terranova` files.
+- **`crates/terranova-climate`**:
+  - `src/stream.rs` *(new)* — Implemented `TNWXS002` indexed compressed binary disk-streaming archive (`StreamedClimateWriter`, `StreamedClimateReader`, compact raw-binary + gzip frame codec, incremental streaming summary accumulators, and O(1) seek bounded-RAM LRU cache).
+  - `src/ocean.rs` — Fixed local tangent basis to match `mesh.rs` True East (`p × ref_up`) & True North (`east × p`) with matching Stommel–Munk forcing sign for physically accurate NH clockwise / SH counterclockwise gyres and western boundary intensification.
+  - `src/state.rs`, `src/climograph.rs` — Added `WeatherTimeInterval::FullYearDays` & `FullYear3Hours`, `stream_to_disk_path`, `stream_cache_frames`, `planned_frame_count_for_year`, updated `estimate_climate_resources` to return `(ram_mb, disk_mb, est_frames, est_eta)`, and upgraded `AnnualClimate` with lock-free `resolve_frame_pair`, `sample_pair_cell`, `sample_pair_unit`, `frame_count`, `frame_timestamp`, `is_disk_streamed`, and `load_weather_file_auto` (supporting both `.tnwx` and `.tnwxs`).
+  - `src/atmosphere.rs` — Fixed True East (`p × ref_up`) across both native GCM & orographic downscaler; eliminated the grid-scale Cloud–Temp–Pressure–Divergence Turing-stripe instability via 10-pass macro-smoothed radiative cloud forcing, 36-band zonal-mean-subtracted synoptic `p_thermal`, authoritative Coriolis `p_zonal` Global Wind Belts, 3-pass smoothed divergence (`-div * 2.8e4`), and temporal cloud-cover relaxation; implemented `NoAtmosphere` (pure radiative equilibrium, zero wind/rain/currents) & `DryAtmosphere` (full Coriolis winds/jets, zero rain/clouds/liquid); wired direct-to-disk `.tnwxs` streaming (including safe atomic `.tnwxs.tmp` replace when appending onto an existing stream) for both native GCM and single-frame orographic downscaling.
+- **`crates/terranova-format`**:
+  - `src/gif_export.rs` — Updated `export_weather_gif` to resolve keyframe pairs once per frame (`resolve_frame_pair` + `sample_pair_unit`) for lock-free high-speed GIF export directly from disk-streamed `.tnwxs` archives.
+- **`crates/terranova-app`**:
+  - `src/pixel_canvas.rs` *(new)* — Implemented `PixelMapCanvas` true non-mesh 2D pixel editor up to `16384×8192` (`L10`) supporting scratch creation & native-resolution map import, all 5 brush shapes, Coast/Shoreline masks, 14 Height-Biome Relief masks, Ocean Depth hints, sparse-patch Undo/Redo (memory-safe even at 16K), `64×` zoom with crisp native pixel detail tiles, parallel FBM Auto-Sketch Continents, and parallel baking onto `L5–L10` `GeodesicMesh` terrains.
+  - `src/render_2d.rs`, `src/render_3d.rs` — Fixed True East (`unit × ref_up`) in satellite clouds & RK2 streamlines; fixed vertical high-cirrus smears at 45°S–60°S by replacing global sphere projection with continuous tangent-plane flow-warped wisps; upgraded all texture/tile/streamline sampling to lock-free `resolve_frame_pair`; added full dry-surface elevation rendering & legend support when `!has_surface_liquid()` and suppressed 3D GPU clouds on airless/dry worlds.
+  - `src/state.rs`, `src/creator_screens.rs`, `src/wizard.rs`, `src/system_ui.rs`, `src/ui.rs`, `src/main.rs` — Integrated `PixelMapCanvas` (presets up to `8192×4096 L9` & `16384×8192 L10` + native-size imported pixel editing) into `AppScreen::CreatorMapEditor`; added `PlanetWeatherMode`, `LiquidKind::None`, and **Orbital Tilt / Ascending Node** across Card 1, Workbench, inline Stars, Star System bodies, and Binary Pairs; fixed Point Info slope True East axis; added `48/yr`, `96/yr`, `Days/Yr`, `Every 3h/Yr`, `Custom`, **Direct-to-Disk `.tnwxs` Streaming**, and `.tnwx`/`.tnwxs` unified loading + linked stream persistence in `.terranova`.
+
+### Verification
+- `cargo test --workspace` passed: **38 passed, 0 failed, 0 warnings** (added `all_six_coriolis_global_wind_belts_have_exact_physical_directions`, `no_atmosphere_and_dry_atmosphere_modes_and_disk_streaming_work`, and `pixel_canvas_paints_undoes_redoes_and_bakes_to_geodesic_mesh`).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+
+## 2026-12-24 — Milestone 4.5: 5-Layer Primitive-Equation GCM, Shallow-Water Ocean Gyres, Prognostic Cryosphere & Live Progress/Cancel
+
+### Summary
+Replaced the diagnostic zonal pressure/wind-belt climate model and equilibrium Stommel–Munk ocean solver with a genuine **5-Layer Hybrid $\sigma$–$p$ Primitive-Equation Atmospheric GCM** coupled to a **Prognostic 1.5-Layer Reduced-Gravity Shallow-Water Ocean Solver**, **Kasten–Young Zenith Air-Mass Shortwave** & **Two-Band Two-Stream Longwave Radiation**, and a **Prognostic Cryosphere** (thermodynamic sea ice & land snowpack/polar ice caps with exact latent heat of fusion). Set **`L4`** as the fast default Base Global GCM while preserving selectable **Orographic Downscale (`L4–L7` → `L5–L10`)** and **Full Native Dynamical GCM (`L4–L10`)**, and added an atomic **Live Progress Bar + Safe Cancel Simulation** modal.
+
+### Changes
+- **`Cargo.toml`**:
+  - Enabled `opt-level = 2` for `[profile.dev]` so local runs and GCM tests execute at near-release speed while preserving fast incremental rebuilds.
+- **`crates/terranova-core`**:
+  - `src/insolation.rs` — Added Kasten–Young (1989) spherical atmospheric air-mass `clear_sky_sw_transmittance` (`k = 0.242`), `InstantSolarSample::surface_sw_flux_w_m2`, `DaySolarSummary::daily_mean_surface_sw_w_m2`, and `mean_daylight_cos_zenith` so grazing high-latitude polar sunlight experiences realistic optical path attenuation.
+- **`crates/terranova-climate`**:
+  - `src/ocean.rs` — Complete rewrite with pole-free 3D spherical operators (`SphericalOps`), `OceanGeometry`, prognostic 1.5-layer reduced-gravity shallow-water gyre solver (`step_ocean_shallow_water`) resolving Western Boundary Currents, subtropical/subpolar gyres, ACC, and coastal/equatorial Ekman upwelling, plus `step_ocean_mixed_layer_and_ice` (55 m ocean mixed layer, Fresnel open-ocean vs. `0.76` sea-ice albedo, conductive ice skin temperature, basal melt, and exact $L_f = 334\text{ kJ/kg}$ sea-ice thickness `0..5 m`).
+  - `src/atmosphere.rs` — Complete rewrite with a **5-Layer Hybrid $\sigma$–$p$ Primitive-Equation Dynamical Core** (`SIGMA = [0.92, 0.74, 0.50, 0.26, 0.09]`, `TOPO_W = [1.0, 0.70, 0.30, 0.05, 0.0]`), adaptive-CFL Wicker–Skamarock RK3 covariant horizontal advection, energy-conserving 5×5 tridiagonal Crank–Nicolson physical-$T_k$ vertical thermodynamics with rigid tropopause lid, 4th-order biharmonic + Rhie–Chow A-grid pressure stabilization, Two-Band (8–12 µm IR window + square-root Beer–Lambert H₂O/GHG) two-stream LW radiation + humidity-weighted tropospheric SW + Layer 4 ozone UV, dry & Betts–Miller deep moist convection, large-scale frontal/orographic condensation, prognostic 3-layer clouds (with marine stratocumulus), prognostic land snowpack (`0..6 m` SWE, `albedo = 0.80`), baroclinic forced vertical-zone coupling, live `ClimateProgressTracker` + cancellation support, and `L4–L10` downscaler with alpine snowline refinement.
+  - `src/state.rs`, `src/stream.rs`, `src/lib.rs` — Added `ClimateProgressTracker`, `sea_ice_q`/`snow_depth_q` (`31 B/cell`) on `ClimateKeyframe`, `sea_ice_m`/`snow_depth_m` on `InstantWeatherSample`, full 5-layer + cryosphere checkpoint fields, default `OrographicDownscale { base_gcm_level: 4 }`, and upgraded `.tnwxs` streaming to `TNWXS003` (backwards-compatible with `TNWXS002`).
+- **`crates/terranova-format`**:
+  - `src/gif_export.rs`, `src/lib.rs` — Added `blend_cryosphere_rgb`, `cryosphere_overlay_rgb`, `WeatherGifLayer::SnowAndSeaIce`, and integrated cryosphere shading into `WeatherGifLayer::CompositeWeather`.
+- **`crates/terranova-app`**:
+  - `src/state.rs` — Added `MapOverlay::SnowAndSeaIce` (`23` overlays), `WorldState::show_snow_and_ice` (default `true`), upgraded `PendingClimateJob` with `Arc<ClimateProgressTracker>` + `started_at`, and wired cancellation handling.
+  - `src/render_2d.rs` — Updated `sample_climate_lut_pair` with cryosphere fields; blended prognostic polar ice caps, sea ice, and alpine snow onto `Elevation` (2D & 3D globe + HD zoom tiles), `WeatherComposite`, and `SeaTemperatureAndCurrents`; rendered `MapOverlay::SnowAndSeaIce` with a dedicated Cryosphere Legend card; slightly boosted ocean streamline visibility (`steps = 15`) for Western Boundary Currents.
+  - `src/ui.rs` — Enabled `Target Level` `L4–L10`, showed `Orographic Downscale (Fast)` (`L4` default base) vs. `Full Native GCM` for `sim_level >= 5`, updated resource display to `31 B/cell`, added **Snow & Ice** quick overlay pill and **Snow & Sea Ice** visibility checkbox, and added **Sea Ice Thickness** / **Snowpack & Ice Cap** telemetry rows in **Point Info**.
+  - `src/main.rs` — Upgraded the climate simulation modal with a live `egui::ProgressBar`, Spin-Up / Recording phase, simulated Day, Frames written, elapsed seconds, and a safe **Cancel Simulation** button.
+
+### Verification
+- `cargo test --workspace` passed: **36 passed, 0 failed, 0 warnings** (Earth-like 5-layer `L4` benchmark verified: Global Mean `15.7°C`, Global SST `15.6°C`, Open-Ocean Eq SST `22.6°C` > Subtropics `19.6°C`, Precip `1078 mm/yr`, Max Wind `36.1 m/s`, Max Ocean `1.00 m/s`, Permanent Summer Polar Caps: North Pole `2.79 m` sea ice at `-0.1°C` & South Pole `3.37 m` SWE Antarctic ice cap at `-6.8°C`, emergent Trade Winds + NH/SH Westerlies + `+20 m/s` Upper Jets with zero hard-coded wind belts).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+
+
+## 2026-12-24 — Milestone 4.5.1: L7/L8 Panic Fix, CPU Parallelization, Organic Non-Hexagonal Clouds & 15-Minute Minimum Frame Step
+
+### Summary
+Fixed the `L7`/`L8` Full Native GCM `f32::clamp` panic in cold high-altitude / polar domes, parallelized the remaining single-threaded CPU physics & radiation passes across all cores, eliminated low-`Lx` (`L4`/`L5`) hexagonal cloud contours and frame-to-frame cloud popping in both 2D and 3D views, and lowered the minimum weather frame interval from 3 hours down to **15 minutes**.
+
+### Changes
+- **`crates/terranova-climate`**:
+  - `src/state.rs` — Added `WeatherTimeInterval::Minutes15`, `Minutes30`, and `Hours1` (minimum step `15 min` = `1/96` day), raised disk-streamed frame cap to `40,000` frames, updated parallelized CPU runtime ETAs, and added fast lock-free `AnnualClimate::sample_single_cell` & `sample_clouds_single_unit`.
+  - `src/atmosphere.rs` — Fixed the `L7`/`L8` `clamp(min=1e-6, max<1e-6)` panic by clamping condensation threshold & post-condensation `q_k` to `>= 1e-6` and strictly ordering `(lo, hi)` bounds in RK3 moisture/cloud/temperature advection; parallelized Phase B3 (both biharmonic hyperdiffusion passes), Phase C1 (2-stream column radiation), Phase C3 (land/snowpack/convection/condensation/clouds), and lightweight inner passes (`A1`, `A3`, `B2`, `C1b`) at `L6+`; replaced hard convective on/off switching with a smooth $C^1$ Hermite `smoothstep` ramp over CAPE & RH + time-step-aware precipitation/cloud relaxation for 15-minute steps; added gentle horizontal cloud-shield diffusion (`C3b`) to remove isolated 1-cell hexagons; fixed `est_total_phys_steps` progress budgeting for sub-hourly frame intervals.
+- **`crates/terranova-app`**:
+  - `src/render_2d.rs` — Added `sample_warped_advected_clouds` (mesh-cell-scaled 3D FBM domain warping of cloud/precip fields + dual-advected upwind/downwind smoothstep keyframe cross-fading) and applied it to `rebuild_preview_textures`, `rebuild_zoom_detail_tile`, AND the parallelized `512×256` 3D Globe GPU cloud texture; smoothed cloud layer edge falloff with `smoothstep_f32` to eliminate edge popping.
+  - `src/ui.rs` — Lowered partial-span Start/Stop Day minimum step & drag bounds to `15 min` (`15/1440` day), added `+6h` quick span button, and formatted sub-daily playback clock time as `HH:MM`.
+
+### Verification
+- `cargo test --workspace` passed: **37 passed, 0 failed, 0 warnings** (added `subdaily_15min_stepping_and_extreme_cold_moisture_clamping_never_panic` verifying exact 15-minute frame spacing and cold `-55°C` 7.5 km high-peak moisture clamping safety).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+
+
+
+## 2026-12-24 — Official Real-Earth Preset, Solar System & Multi-Year Radiative Calibration
+
+### Summary
+Bundled the user-provided `1280×640` official Earth ETOPO bathymetry + topography heightmap (`assets/earth_heightmap.jpg`) with exact pixel-to-elevation calibration, exact NASA Earth–Sun–Moon & Solar System parameters, 8 iconic real-world Earth verification stations, one-click Start Screen & Creator Wizard preset integration, and a full end-to-end Real-Earth scientific validation benchmark (`official_earth_preset_matches_real_earth_astronomy_terrain_and_climate`).
+
+### Changes
+- **`assets/earth_heightmap.jpg`** *(new)*: Bundled official `1280×640` equirectangular Earth heightmap (embedded cleanly via `include_bytes!`).
+- **`crates/terranova-core`**:
+  - `src/planet.rs` — Fixed geocentric solar longitude of Earth perihelion (`102.9°` → `282.9°`, Jan 3 perihelion / Jul 4 aphelion) and added `PlanetParams::earth_official()` (`12,742 km`, `5,514 kg/m³`, `9.80665 m/s²`, `1.01325 bar`, `24.0 h`, `365.25636 d`, `23.4393°` tilt, `e = 0.0167086`, `+8,849 m` / `-430 m` / `-10,984 m`).
+  - `src/orbit.rs` — Added `OrbitalSystem::earth_sun_moon()` (Sun `1.000 L☉` / `1,361.0 W/m²` / `5,772 K` @ `1.000 AU`; Moon `384,400 km`, `27.32166 d`, `1.023 km/s`, `5.145°` inclination, `1,737.4 km` radius; rings disabled).
+  - `src/system.rs` — Added `StarSystemPreset::SolarSystem` (Sun, Mercury, Venus, Earth [active, simulable], Moon, Mars [simulable], Jupiter, Saturn w/ Cassini rings) with exact NASA Fact Sheet orbits.
+  - `src/insolation.rs` — Added `WeatherStation::earth_reference_stations()` (Manaus/Amazon, Tamanrasset/Sahara, Mumbai/Monsoon, London/Gulf Stream, New York, Tokyo/Kuroshio, North Pole, Vostok/Antarctica).
+- **`crates/terranova-climate`**:
+  - `src/atmosphere.rs`, `src/ocean.rs` — Calibrated multi-year radiative equilibrium (`gh_base = 1.92`, cloud SW attenuation `-0.40/-0.32/-0.10`) and ocean Rayleigh drag (`0.24 * beta * dx`) against the 2-year Real-Earth benchmark so Earth stays near `+15–17°C` with permanent Arctic sea ice & Antarctic ice sheet instead of drifting warm.
+- **`crates/terranova-format`**:
+  - `src/import.rs`, `src/lib.rs` — Embedded `EARTH_HEIGHTMAP_BYTES`, added `earth_heightmap_import_options()` (`-8,160 m .. +6,390 m`, `57.06 m/gray`, exact sea level at `gray = 143` -> `28.7%` land on `L6`), `inspect_image_bytes`, `ImportPreviewSource::from_bytes`, `import_map_bytes_to_terrain`, `import_earth_preset_terrain`, and the end-to-end `official_earth_preset_matches_real_earth_astronomy_terrain_and_climate` benchmark test.
+- **`crates/terranova-app`**:
+  - `src/state.rs`, `src/wizard.rs`, `src/main.rs`, `src/system_ui.rs`, `src/creator_screens.rs` — Added `CreationSource::OfficialEarth`, `NewProjectDraft::official_earth()`, one-click **"🌍 Official Earth Preset (Real Terrain + Sun & Moon)"** button on the Start Screen, live 2:1 Earth preview in the Wizard, Solar System preset in all Orrery/Stellar UIs, and auto-populated 8 Earth reference stations when creating Earth.
+
+### Verification
+- `cargo test --workspace` passed: **38 passed, 0 failed, 0 warnings** (`terranova-core`: 15, `terranova-climate`: 9, `terranova-format`: 7, `terranova-tectonics`: 6, `terranova-app`: 1).
+- `cargo build -p terranova-app` succeeded with exit code `0` and **0 warnings**.
+- **Official Earth Preset Benchmark (`L4` 5-Layer GCM → `L6` Terrain, 2 spin-up years):**
+  - Astronomy: `1,361.0 W/m²` (Jan `1,407.6` / Jul `1,316.6`), Moon `384,400 km` / `27.32 d` / `1.023 km/s` / `5.14°`
+  - Terrain (`L6`): `28.70%` land (Real `29.2%`), Andes `+4,030 m`, Greenland `+3,252 m`, Antarctica `+3,769 m`, London `+47 m`, Pacific `-4,556 m`
+  - Climate: Global SST `+17.1°C` (Real `17°C`), Global Air `+17.0°C` (Real `14.5°C`), Precip `1,191 mm/yr` (Real `990`), Manaus `+26.5°C` (`Aw`), Mumbai `2,036 mm/yr` (`Aw`), Tokyo `Cfa` `1,073 mm/yr`, New York `Cfa`, North Pole permanent `1.44–2.10 m` sea ice, Vostok `EF` permanent `3.30–3.38 m` ice cap.
+
+---
+
+## Milestone 5 Complete + Uncapped Frames & Earth Benchmark Defaults (2026-12-24)
+
+### 1. Uncapped Weather Generation Frames & Pre-Configured Earth Benchmark Defaults
+- **Removed Artificial Frame Ceilings:** Removed hard upper caps (`4,096` / `20,000` / `40,000` frames) in `terranova-climate/src/state.rs` (`ClimateSimConfig::planned_frame_count_for_year`) and widened the `Custom Samples/Yr` UI input in `terranova-app/src/ui.rs` to `4..=10_000_000`. Pair large runs with Direct-to-Disk `.tnwxs` chunked streaming to keep RAM bounded.
+- **One-Click Official Earth Benchmark Defaults:** Added `ClimateSimConfig::official_earth_benchmark(world_level)` (`keyframe_count = 12`, `spinup_years = 3`, `L4` base GCM with `OrographicDownscale` for `L5+`, `synoptic_activity = 1.0`, `greenhouse_boost = 1.0`, `ocean_heat_transport = 1.0`, `moisture_scale = 1.0`, `orographic_strength = 1.0`). In `WorldState::from_build`, loading the **Official Earth** preset now automatically applies all benchmark defaults, calibrated NASA/ETOPO `earth_heightmap_import_options()`, `preview_year_frac = 0.31` (July), `preview_day_frac = 0.50`, `show_ring_shadow = false`, all 8 real-world reference `WeatherStation`s, and opens directly to the **Climate & Weather** tab ready for one-click simulation.
+
+### 2. Milestone 5 — Hydrology, Full SIA Cryosphere, Climate-Coupled Erosion, Biomes & Backward Solver
+- **Global Hydrology, Lakes & Rainfall Basins (`terranova-climate/src/hydrology.rs`):**
+  - Exact Barnes (2014) **Priority-Flood** depression filling and spill-rim discovery on the geodesic spherical mesh.
+  - Physical water-balance lake solver balancing catchment runoff (`Budyko-Turc P_rain + snowmelt - AET`) against open-water lake evaporation (`1.15 × PET`) to distinguish **Freshwater Exorheic Lakes** (overflowing spill rim to ocean), **Saline Endorheic Lakes** (Caspian/Dead Sea equilibrium level), and **Salt Flat / Playas**.
+  - Topological Kahn flow accumulation computing annual + 4-season river discharge (`m³/s`), exact **Strahler stream orders (`1..=10`)**, oceanic vs. endorheic **Rainfall Basins / Watersheds**, and optional **River-Valley Carving** (`carve_river_valleys`).
+- **Full Planetary Cryosphere (`terranova-climate/src/cryosphere.rs`):**
+  - Annual Surface Mass Balance (SMB) combining snowfall accumulation minus Positive Degree-Day (PDD) + net-insolation radiative melt (directly responsive to planetary ring shadows and elevation lapse cooling).
+  - Nonlinear **Glen's Flow Law ($n = 3$) Shallow Ice Approximation (SIA)** on the spherical geodesic mesh with adaptive-CFL conservative flux divergence, elevation-lapse feedback, ocean-margin iceberg calving (**Ice Shelves**), sea-ice classification respecting `liquid.solid_floats`, and optional **Glacial Eustatic Sea-Level Drawdown** (`apply_glacial_sea_level_drawdown`).
+- **Climate-Coupled Erosion Pass (`terranova-tectonics/src/erosion.rs`):**
+  - Added `ClimateErosionConfig` and `apply_climate_coupled_erosion` combining precipitation/discharge-weighted fluvial incision (windward vs. rain-shadow asymmetry), SIA ice-flux U-valley & coastal **Fjord** over-deepening, and thermal talus relaxation (auto-refreshing hydrology when active).
+- **18 Physical Biomes + Custom User Biomes (`terranova-climate/src/biomes.rs` & `terranova-tectonics/src/canvas.rs`):**
+  - Defined physical climate envelopes (`BiomeEnvelope`) for all 18 `BiomeKind` categories plus user-defined `CustomBiomeDef` entries, Whittaker/Köppen global biome classification with annual Aridity Index (`P / PET`) and area-weighted coverage summary.
+  - Added `BrushKind::PaintBiome` and `BrushSettings::target_biome_override` (`0` = Clear/Auto, `1..=18` = standard biomes, `100+` = custom biomes) to paint target biomes directly onto the 2D map or 3D globe.
+- **Backward Biome-Constrained Climate Solver (`terranova-climate/src/inverse.rs`):**
+  - Implemented `solve_backward_biome_climate` supporting all three modes (`StrictPhysics`, `GuidedAssimilation { enforcement }`, and `EnforcedBiomes`): Stage 1 global & offshore-SST physical boundary levers, Stage 2 smooth compensating thermal & vertical forcing clusters passed through the **real 5-layer GCM** so downstream winds/rain shadows stay coherent, Stage 4 outward-feathered residual assimilation, per-cell **Naturalness / Anomaly Heat Map** (`anomaly_score`, `ΔT`, `ΔP`), and human-readable **Physical Conflict Diagnostics**.
+- **Studio UI, Overlays & Vector Rivers (`terranova-app`):**
+  - Added 5 new overlays (`Biomes`, `RainfallBasins`, `RiversAndLakes`, `GlaciersAndSeaIce`, `BiomeAnomaly`) with publication-grade Legend Cards, crisp 2D Strahler-scaled seasonal vector river rendering (`draw_rivers_2d`), the new **Hydrology & Biomes** right-inspector tab, Custom Biome editor, async cancelable Backward Biome solving via `PendingClimateJob`, `PaintBiome` brush swatch selector, and full Milestone 5 **Point Info** telemetry.
+
+### 3. Verification
+- Executed full 5-crate workspace `cargo test --workspace` and `cargo build -p terranova-app`: **42 / 42 unit tests passing** (including 4 new Milestone 5 physics unit tests covering Priority-Flood freshwater vs. saline lakes, SIA polar ice sheets + ring-shadow snowline lowering, 18+custom biome envelopes, and backward biome solver convergence & anomaly isolation), **0 compiler warnings, 0 errors**.
+
+---
+
+## Post-Milestone 5 Codebase Audit, 15 Bug Fixes, QoL Upgrades & Earth Re-Benchmark (2026-12-24)
+
+### 1. Physics & Accuracy Bug Fixes
+- **All-Keyframe 4-Quarter Averaging (`hydrology.rs`, `biomes.rs`):** Replaced 4-instant snapshot sampling (`0.0, 0.25, 0.50, 0.75`) with up-to-24-frame seasonal quarter averaging so traveling baroclinic storms no longer produce random desert/steppe dropouts in humid basins.
+- **Calibrated PET (`hydrology.rs::estimate_pet_mm_yr`):** Re-calibrated to real Priestley–Taylor / Thornthwaite demand (`~500 mm/yr` at 10°C, `~800 mm/yr` at 15°C, `~1,450 mm/yr` humid tropics, `~2,050 mm/yr` sunny deserts).
+- **Chained Exorheic Lake Outflow (`hydrology.rs`):** Sorted depressions in descending spill elevation and propagated upstream freshwater lake outflow downstream into lower lakes/catchments.
+- **SIA Glacier Diffusivity Unit Fix & Equilibrium Integration (`cryosphere.rs`):** Corrected the `10¹⁰×` SIA diffusivity unit scaling (`D = 3.5e9 * g_ratio³ * H_km⁵ * |∇s|²` m²/yr) and raised default `sia_years` to `4,500` yrs (UI slider `100..=15,000` yrs, `~0.02–0.04s` at L6).
+- **Exotic Non-Floating Liquid Sea-Ice Fix (`ocean.rs`):** `step_ocean_mixed_layer_and_ice` now respects `liquid.solid_floats`, preventing floating surface ice on methane/CO₂ worlds where frozen solids sink.
+- **Glacier vs. Alpine Biome Threshold (`biomes.rs`):** Prevented warm high plateaus (`Tibet +5.2°C, 0 m ice`) from misclassifying as `GlacierIceSheet` when SIA ice is absent; refined `BorealTaiga` and `TropicalRainforest` envelopes.
+- **5-Layer GCM Vertical-Motion Convection Coupling & Fixes (`atmosphere.rs`):**
+  - Added physical Arakawa–Schubert / Tiedtke vertical-velocity coupling (`vert_conv_mod`) to Betts–Miller convection + subsidence suppression in `downscale_single_keyframe` so sinking subtropical highs suppress desert rainfall while ascending ITCZ zones amplify tropical rainfall.
+  - Removed the hidden `.min(2.0)` clamp on `spinup_years` so `3` and `4` spin-up years work as configured; replaced fixed `c_int` approximation with exact Brunt–Väisälä `N·H/π`; balanced `gh_base = 1.90` against the strengthened tropical cloud deck.
+
+### 2. Feature, Rendering, Persistence & Cleanup Fixes
+- **3D Globe Double-Cloud Ghosting (`render_3d.rs`):** Restricted GPU 3D cloud overlay to non-cloud-baked maps (`Elevation`, `Biomes`, `Precipitation`) so `WeatherComposite` and `CloudCover` no longer render misaligned double clouds.
+- **Backward Biome Solver + Disk Streaming (`inverse.rs`):** Prevented Stage 4 residual assimilation from silently skipping when `.tnwxs` disk streaming is checked.
+- **Project Save/Load Persistence (`project.rs` v3, `state.rs`, `terranova-climate/src/lib.rs`):** Added backward-compatible `climate_forcing_json` (Updrafts/Downdrafts, Temp Sources, Custom Biomes, Backward Mode) and `stations` persistence to `.terranova` files.
+- **Stale Layer Reset (`state.rs`, `ui.rs`):** Added `WorldState::clear_derived_m5_layers()` called on `Regenerate From Scratch`, `New Empty Canvas`, and `Apply Imported Map`.
+- **Minor Cleanup:** Removed redundant `if/else if` branch in `terranova-tectonics/src/simulation.rs` and unused test import in `terranova-format/src/import.rs`.
+
+### 3. QoL Upgrades Added
+- **One-Click Full World Pipeline (`state.rs`, `ui.rs`):** Added `🌍 Simulate Full World (Weather → Rivers → Glaciers → Biomes)` button in both **Climate & Weather** and **Hydrology & Biomes** tabs, running the full coupled chain asynchronously on worker threads.
+- **Major River & Lake Map Labels (`render_2d.rs`, `ui.rs`):** Toggleable crisp pill labels for the top major lakes (Fresh/Saline/Playa + km²) and major exorheic river mouths (m³/s + Strahler order).
+- **Planetary Realism Scorecard (`ui.rs`):** Collapsible at-a-glance global summary card in **Hydrology & Biomes** showing Land/Ocean %, Mean Air/SST, Mean Precip, Forest/Desert %, Glaciated Land / Sea Ice %, Glacial Sea-Level Δ, Peak River, and Largest Lake.
+
+### 4. Re-Verified Official Earth Benchmark (`L6`, `40,962` cells, 42/42 Workspace Tests Passing, 0 Warnings)
+- **SIA Cryosphere (`0.02s`):** Land Ice **`25.93M km³`** (Real `~29.7M km³`), Glaciated Land **`9.4%`** (Real `~10%`), Perennial Sea Ice **`4.1%`** (Real `~3–4%`, Arctic Pole `3.22m` Win / `1.73m` Sum), Greenland Dome **`3,360m`** (Real `~3,200m`), Eustatic Sea-Level Drawdown **`-65.4 m`** (Real `~-66 m`).
+- **Wind Belts (Equinox):** `NH_Trades = -1.39 m/s`, `SH_Trades = -0.92 m/s`, `NH_West = +5.70 m/s`, `SH_West = +3.80 m/s`, Upper Jets `32°N = +14.4`, `46°N = +21.6`, `32°S = +12.5`, `50°S = +15.5 m/s`.
+- **Hydrology (`0.01s`):** Great Lakes (`+44.3°, -81.9°`, `202m` deep) classified as Freshwater Exorheic; Nile (`+29.9°, +31.4°`, `3.63M km²`), Mississippi (`+33.3°, -91.4°`, `2.64M km²`), Ob/Yenisei (`6.78M km²`), and Caspian/Aral Endorheic (`2.87M km²`) basins emerged naturally.
+- **Biomes:** Sahara (`Tamanrasset`) **`Hot Desert (BWh, 134 mm/yr, AI 0.10)`**, Amazon (`Manaus`) **`Tropical Monsoon Forest (Aw, +26.6°C, 1,047 mm/yr)`**, Tibet Plateau **`Alpine / High Mountain (+5.2°C, 0m ice)`**, Antarctica (`Vostok`) **`Glacier / Ice Sheet (EF, -19.9°C, 1,199m ice)`**.
+
+---
+
+## Climate Calibration, 3D Globe Orientation Fix, Paused Streamlines, Partial-Year Isolation & High-Contrast Biomes (2026-12-24)
+
+### 1. Climate Physics Calibration (Fixing Hothouse Overheating, `+20°C` Himalayas & `L5→L7` Foehn Deserts)
+- **Elevation-Scaled Column Radiation (`terranova-climate/src/atmosphere.rs`):** Passed local mountain surface pressure `p_local_bar = p_bar * p_surf_ratio[i]` and elevation-scaled greenhouse optical depth `gh_local = gh_base * p_surf_ratio[i]^0.68` into `column_radiation`. High plateaus (Himalayas/Tibet, Greenland, Antarctica) now radiate through physically thin alpine air instead of receiving a sea-level greenhouse blanket with half-mass air layers.
+- **Radiative Balance & Soil-Moisture Recycling (`atmosphere.rs`):** Calibrated `gh_base = 1.86`, H₂O band absorption, cloud SW/LW balance, snowmelt recharge into the root-zone soil bucket (`170 mm`), and stronger subtropical subsidence suppression (`vert_conv_mod`) so global Earth climate equilibrates cleanly around `+14.5–15.8°C` with permanent polar caps, sub-zero Himalayas, temperate Europe/North America, and arid subtropics.
+- **Resolution-Normalized `L7–L10` Orographic Downscaling (`atmosphere.rs`):** Normalized `PreparedDownscale` elevation gradients by mesh cell spacing (`(dx_km / 80.0)^0.45`) and gated Foehn leeward warming/drying onto genuine mountain slopes so `L5 → L7`/`L10` no longer turns rolling continental hills into `+6.5°C` Foehn deserts.
+
+### 2. 3D Globe East-West Inversion Fix
+- **GPU 3D Viewport (`terranova-app/src/render_3d.rs`):** Fixed east-west mirroring caused by projecting `terranova-core`'s `+Z = +90° E` sphere into a right-handed 3D camera (`cam.right = -Z`). Reflected display Z consistently across the WGSL shader (`lon = atan2(-p.z, p.x)`), sun & ring plane normals, 3D cloud advection, and CPU ray-picking (`screen_to_unit_3d`).
+- **3D GIF Exporters (`terranova-format/src/gif_export.rs`):** Applied the matching camera basis (`right = Y × fwd`, `up = fwd × right`) to both `export_sunset_gif` and `export_weather_gif` so 3D exported GIFs match 2D orientation 1-to-1.
+
+### 3. Paused Air & Ocean Streamlines (Clouds & Clock Frozen)
+- **`terranova-app/src/main.rs` & `ui.rs`:** Re-enabled smooth 60 FPS `streamline_phase` animation for wind, upper jets, and ocean currents while paused (visualizing instantaneous velocity vectors on the frozen date), while keeping `cloud_drift_phase` and calendar time strictly frozen at their precomputed positions when paused.
+
+### 4. Partial-Year Isolation, Auto-Promotion at 1 Year & "Finish Year Simulation"
+- **`terranova-climate/src/state.rs`:** Added `AnnualClimate::covers_full_year`, `remaining_days_to_full_year`, and `split_completed_year` (plus unit test `partial_year_isolation_and_overflow_split_at_year_threshold`). When a continued partial simulation reaches or crosses `1.0` planetary year, the exact 1-year slice `[start .. start + year_days]` is promoted into a periodic full-year dataset and any overflow days past 1 year are split cleanly into Year 2's partial dataset with the live checkpoint preserved.
+- **`terranova-app/src/state.rs` & `ui.rs`:** Separated `WorldState::annual_climate` (canonical full-year baseline driving Hydrology, SIA Glaciers, Biomes, Realism Scorecard, Annual Climographs, and Weather-over-Year GIF export) from `WorldState::partial_climate` (isolated partial window). Added a `🌍 Full Year | ⏱ Partial` view switcher in the Weather panel and a one-click **`✦ Finish Year Simulation`** button to fill in the exact remaining days of the year from the partial checkpoint.
+
+### 5. High-Contrast Biome Palette
+- **`terranova-climate/src/lib.rs`, `biomes.rs` & `terranova-app` (`state.rs`, `render_2d.rs`, `ui.rs`):** Added `BiomePalette { Natural, HighContrast }` with 18 vivid, hue-separated colors across all standard biomes, toggleable instantaneously in both the **Hydrology & Biomes** tab and the top toolbar when the Biomes overlay is active (reflected in 2D/3D maps, L7–L10 detail tiles, Legend Card, coverage list, and `PaintBiome` swatches).
+
+### 6. Verification
+- **43 / 43 workspace unit tests passing** (`terranova-core`: 15, `terranova-climate`: 14, `terranova-format`: 7, `terranova-tectonics`: 6, `terranova-app`: 1) and `cargo build -p terranova-app` succeeded with **0 errors, 0 warnings**.
+- **Official Earth Benchmark (`L4 → L6`):** Global Air **`+15.8°C`**, SST **`+16.1°C`**, Precip **`1,049 mm/yr`**; SIA Land Ice **`30.93M km³`** (`11.2%` land, Greenland `2,543 m`, Antarctica `1,574 m`, Arctic Sea Ice `3.82 m` Win / `3.18 m` Sum); Tibet Plateau **`-0.3°C` (`ET`, Glacier)**; London **`+16.0°C` (`Temperate Broadleaf Forest`)**; New York **`+16.9°C` (`Temperate Broadleaf Forest`)**; Siberia **`-0.5°C` (`Boreal / Taiga`)**.
+
+
+---
+
+## Resolution-Invariant 5-Layer GCM & `wgpu` GPU Compute Engine (2026-12-25)
+
+### 1. Root-Cause Fixes for `L5+` High-Resolution Climate Convergence
+Diagnosed via exact step-by-step global enthalpy budgeting why `L5+` native GCM runs previously overheated into a `+28°C` desert hothouse while `L4` stayed temperate: the non-conservative vertical advection & horizontal RK3 advection leaked `~+60 W/m²` of spurious numerical heat at `L4` and `~+120 W/m²` at `L5+`.
+- **Strictly Monotone Implicit Upwind Potential-Temperature (`θ`) Vertical Solve (`terranova-climate/src/atmosphere.rs`):** Replaced centered `T_k` vertical differences in `step_cont_cell` with an unconditionally stable 5×5 Thomas tridiagonal upwind `θ = T / σ^κ` solve, completely eliminating Layer 0→3 numerical heat pumping across all geodesic levels.
+- **Exact Global Adiabatic Enthalpy Conservation (`atmosphere.rs`):** Added spherical area-weighted per-layer enthalpy conservation after Phase B1 (horizontal RK3 advection) and exact global column enthalpy conservation after Phase B3 (biharmonic hyperdiffusion), enforcing **`0.000 K` dynamical energy drift** across `13,000+` steps on `L3–L10`.
+- **Time-Invariant Condensation & `dx`-Scaled Synoptic Filtering (`atmosphere.rs`):** Made stratiform condensation rate timestep-invariant (`cond_frac = 1 - exp(-dt / 3600s)`), normalized hourly cloud feed (`cond_rate_hr`), scaled `oro_res_scale`, `biharm_coeff`, `ps_lap1_coeff`, and `f_up_smooth_passes` with cell spacing `dx_m`, and calibrated radiative equilibrium (`gh_base = 2.22`, `f_win = 0.225`) directly onto Earth's real `+14.5–15.5°C` balance.
+- **Subtropical ELA Cryosphere Test Calibration (`cryosphere.rs`):** Raised the synthetic 25°N subtropical highland in `sia_cryosphere_builds_polar_ice_sheets_and_responds_to_ring_shadows` from `2,400 m` to a physically realistic `4,000 m` subtropical glacier snowline now that `L3` no longer has a `-10°C` cold bias.
+
+### 2. Dedicated `wgpu 30.0.2` WGSL GPU Compute Engine (Windows AMD & NVIDIA + Automatic CPU Fallback)
+- **`crates/terranova-climate/Cargo.toml`:** Added optional `gpu` feature (enabled by default) backed by `wgpu 30.0.2`, `pollster 1.0.3`, and `bytemuck 1.25.2` (zero extra network downloads).
+- **`crates/terranova-climate/src/gpu/device.rs`:** Dedicated headless `OnceLock<Option<Arc<GpuComputeContext>>>` prioritizing discrete GPUs (AMD Vulkan/DX12, NVIDIA Vulkan/DX12, Apple Metal) over integrated graphics on a separate `Device` + `Queue` so heavy `L5–L7` simulations never stall or flicker the UI viewport.
+- **`crates/terranova-climate/src/gpu/buffers.rs`:** 100% 16-byte-aligned `vec4` `bytemuck::Pod` structs (`StaticCellGpu`, `CellStencilGpu`, `AtmoStateGpu`, `SurfaceStateGpu`, `RadStateGpu`, `AuxScratchGpu`, `LapScratchGpu`, `TempForcingGpu`, `SolarSampleGpu`, `SimUniformsGpu`, `GlobalStatsGpu`) using `@workgroup_size(64)` for full AMD Wave64/Wave32 and NVIDIA Warp32 occupancy.
+- **`crates/terranova-climate/src/gpu/shaders/` (`common.wgsl`, `phase_a.wgsl`, `phase_b.wgsl`, `phase_c.wgsl`, `phase_d.wgsl`, `reduce.wgsl`):** Full 1-to-1 WGSL port of all 5-layer GCM kernels (hydrostatic geopotential, covariant PGF + Coriolis + mountain flow-splitting, continuity + implicit upwind `θ` Thomas solve, monotone Wicker–Skamarock RK3 advection, PBL/moisture vertical mixing, 4th-order biharmonic hyperdiffusion, 2-pass shared-memory global mass/enthalpy reductions, 2-band elevation-scaled radiation, 55 m ocean mixed layer + sea ice, land snowpack/soil/Betts–Miller convection/stratiform condensation/3-layer clouds/dry adjustment, and 1.5-layer shallow-water ocean gyres + coastal/equatorial upwelling). Every pipeline strictly stays at `<= 8` storage buffers for universal GPU compatibility.
+- **`crates/terranova-climate/src/gpu/solver.rs` & `mod.rs`:** Persistent VRAM ping-pong state buffers, dynamic-offset `SimUniformsGpu` ring buffer (`4096` slots), TDR-safe micro-batching (`< 150 ms` per submit), live `ClimateProgressTracker` + cancellation support, per-keyframe readback, and seamless CPU Rayon fallback.
+- **UI & Config Integration (`terranova-climate/src/state.rs`, `lib.rs`, `atmosphere.rs`, `terranova-app/src/ui.rs`):** Added `ComputeBackend::{Auto, Gpu, Cpu}` selector and live hardware GPU status badge (`⚡ GPU Compute Ready: <adapter> (<backend>)`) in the **Climate & Weather** panel.
+
+### 3. Verification & Benchmarks (`AMD Radeon RX 9070 XT`, Vulkan, Release Build)
+- **45 / 45 workspace unit tests passing** (`terranova-core`: 15, `terranova-climate`: 16 + 1 ignored `L6` GPU benchmark verified explicitly, `terranova-format`: 7, `terranova-tectonics`: 6, `terranova-app`: 1), **0 warnings**.
+- **Resolution Invariance & GPU Speedup (2 simulated years, Earth-like continents + 4.2 km Tibetan Plateau):**
+  - **`L4` (`2,562` cells):** CPU `43.18 s` (`+15.0°C`, SST `+14.1°C`, `1,135 mm/yr`) vs **GPU `8.83 s` (`4.9×` speedup)** (`+14.6°C`, SST `+13.9°C`, `1,148 mm/yr`, Plateau `-2.1°C`) — **`0.4°C` CPU-vs-GPU parity**.
+  - **`L5` (`10,242` cells):** CPU `487.00 s` (`8.1 min`, `+15.3°C`) vs **GPU `18.19 s` (`26.8×` speedup!)** (`+15.4°C`, SST `+14.3°C`, `1,220 mm/yr`, Plateau `-2.8°C`, Arctic ice `3.00 m`, Antarctic snow `3.14 m`).
+  - **`L6` (`40,962` cells):** **GPU `84.43 s` (`1.4 min` vs `~65+ min` CPU, `~46×` speedup!)** (`+14.9°C`, SST `+13.7°C`, Plateau `-2.0°C`, Arctic ice `1.35 m`, Antarctic snow `3.06 m`) — **`0.8°C` spread across `L4–L6` (16× cell scaling)**.
+- **Official Earth Preset (`L6` terrain, `L4→L6` GCM + Hydrology + SIA Cryosphere + Biomes on GPU):** Finished end-to-end in **`15.9 s`** with all 18 biomes populated (Amazon `Tropical Rainforest +23.9°C / 2,154 mm`, London `Temperate Broadleaf +12.7°C / 1,010 mm`, New York `Temperate Broadleaf +13.7°C / 1,408 mm`, Tibet Plateau `Glacier/Ice Sheet -6.0°C`, Siberia `Boreal/Taiga +0.3°C`, North Pole `Polar Sea Ice -10.4°C`, Vostok `Glacier/Ice Sheet -21.9°C / 677 m ice`).
+
+
+### 4. `L7–L10` Resolution-Invariance Hardening & Low-VRAM 2-Bin GPU Mode (2026-12-25)
+- **Ocean Shallow-Water CFL & TDR Micro-Flushing (`ocean.rs`, `gpu/solver.rs`):** Lifted the `n_sub = 160` clamp to `2400` so `L7–L9` shallow-water ocean spin-up bursts never violate CFL (`dt <= dt_max`), and added 32-substep TDR micro-flushes inside `gpu/solver.rs`.
+- **Resolution-Invariant SIA Glaciers & Ice Shelves (`cryosphere.rs`):** Scaled SIA timestep count adaptively with `dx_m` (`24..=480` steps) so `L7–L10` ice sheets don't throttle under `max_d_cfl`, and scaled coastal `IceShelf` reach physically (`~55–110 km`, 1–3 ocean rings).
+- **Downscale, `f_up`, Wetlands & Basin Scaling (`atmosphere.rs`, `biomes.rs`, `hydrology.rs`):** Raised `f_up_smooth_passes` cap to `24` (`L7–L8`), switched `prepare_downscale_geom` from point-sampling to area-averaged `resample_to_mesh` base elevations, gated `WetlandSwamp` floodplains on physical river discharge (`>= 2,200 m³/s` planet-scaled), and filtered basin counts by physical area (`>= 1,200 km²` planet-scaled).
+- **2D GPU Dispatch, High-VRAM `L9` & Low-VRAM 2-Bin Compute Mode (`device.rs`, `state.rs`, `solver.rs`, `shaders/*.wgsl`, `ui.rs`):**
+  - Raised storage-buffer limit cap to `2 GB` so `L4–L8` (and `L9` on 16 GB+ GPUs) keep all 24 seasonal solar bins resident in VRAM by default (`low_vram_mode = false`).
+  - Added **Low-VRAM Compute Mode** (`ClimateSimConfig::low_vram_mode` checkbox in **Climate & Weather** tab, plus automatic fallback when full 25-bin solar exceeds the GPU's binding limit) streaming only the 2 active bracketing solar bins (`~12×` less solar VRAM: `84 MB` at `L9`).
+  - Converted all WGSL compute kernels & reductions to 2D workgroup dispatch `(wg_x, wg_y, 1)` to lift the `65,535` 1D workgroup ceiling.
+  - Verified **45 / 45 workspace tests passing** (including `< 0.05°C` High-VRAM vs Low-VRAM GPU parity) with **0 warnings**.
+
+
+### 5. Pre-Milestone 6 Calibration, Biome Smoothing, Cloud De-Hexagonizing & Unified Time Bar (2026-12-25)
+- **Earth Climate & Sahara Re-Calibration (`atmosphere.rs`, `ocean.rs`, `phase_c.wgsl`):** Raised `gh_base` to `2.27`, lowered low-zenith open-ocean albedo (`0.055 → 0.048`), and strengthened descending-branch Hadley subsidence drying (`vert_conv_mod` & stratiform `rh_crit` boost where `f_up_syn < 0`). Global Earth mean sits at `+14.4–15.8°C`, London warms to `+13.2°C` (`Temperate Broadleaf`), Rome warms to `+14.6°C` (`Csa`), and Sahara (`Tamanrasset`) dries cleanly back into **`Hot Desert (BWh, 224 mm/yr, AI 0.17)`**.
+- **Köppen Tundra Fix & Elevation-Aware Biome Smoothing (`biomes.rs`, `state.rs`, `ui.rs`):** Fixed Tundra (`ET`) to require cold summers (`t_max < 9.5°C`) instead of `t_mean < -3°C` so cold-winter/warm-summer continental interiors properly become `Boreal / Taiga`. Added configurable **Biome Smoothing** (`0..=3` passes, default `1`, `classify_biomes_with_smoothing`) removing isolated 1-cell speckles while preserving oceans, mountains, glaciers, wetlands, and custom overrides.
+- **Organic Cloud Nucleation & Wind-Elongated Anisotropic Renderer (`atmosphere.rs`, `phase_c.wgsl`, `solver.rs`, `render_2d.rs`):** Combined smooth Sundqvist sub-grid cloud onset + higher horizontal cloud diffusion (`0.18`) with a wind-aligned 5-tap anisotropic Gaussian envelope and emerging-cloud FBM warp boost in `sample_warped_advected_clouds`, eliminating hard 1-cell hexagonal pop-ups while keeping exact storm locations.
+- **Unified Reworked Bottom Time Bar, Mixed-Interval Binary Search, Settling Buffer & Full-Year 15m Preset (`terranova-climate/src/state.rs`, `atmosphere.rs`, `terranova-app/src/state.rs`, `main.rs`, `render_2d.rs`, `render_3d.rs`, `ui.rs`):**
+  - Replaced uniform frame-index lookup on non-periodic timelines with exact `O(log N)` binary search on real `sim_time_days` timestamps (`keyframe_blend_at_day` + `frame_phase_01`, unit tested in `mixed_interval_timeline_uses_exact_timestamp_binary_search`), fixing stuck playback when appending fine intervals onto coarse runs and preserving sub-daily spans on Continue.
+  - Added `WorldState::effective_solar_year_day_frac()` and completely reworked `draw_bottom_bar` so custom planet year lengths, partial windows, extended multi-year runs, and mixed-interval timelines all scrub real simulated days with `◀ / ▶` frame stepping and 100% locked sun/ring/weather clocks.
+  - Added configurable **Settling Buffer** (`spinup_years` / `spinup_days_override` honored on BOTH Full-Year and Partial-Span cold starts + optional `continue_settle_days` on resume) and **`Full Year — Every 15 Minutes`** (`WeatherTimeInterval::FullYear15Minutes`, `35,064` frames/yr on Earth).
+- **Verification:** **46 / 46 workspace release tests passing** with **0 warnings** (`Official Earth Preset` completed in `13.32 s` on GPU).
+- **Interval-Invariant Biharmonic Scaling, 2-Pass Cloud Diffusion & FBM Rain Cores (`atmosphere.rs`, `gpu/solver.rs`, `render_2d.rs`):** Scaled `biharm_step` strictly by `dt_phys_f / dt_phys_target_s` (eliminating the `15m` vs `3h` damping mismatch while preserving Held–Suarez baroclinic eddies & `NH_W = +3.66 m/s`, `SH_W = +3.76 m/s`), switched `diff_clouds` to 2-pass time-invariant diffusion (smoothing cumulus spots into swirling frontal bands across all intervals without damping winds), and modulated heavy equatorial rain cores with 3D FBM noise in `shade_satellite_clouds`. Verified **46 / 46 workspace release tests passing** (`0.2°C` CPU-vs-GPU parity, exact `-0.8°C` L4-vs-L5 plateau parity, Sahara & Outback both `Hot Desert (BWh)`).
+- **Fine-Grid (`L5–L7+`) Biharmonic Fix, `earth.nullschool.net` Flowing Streamlines & Bottom-Bar Play Fix (`atmosphere.rs`, `render_2d.rs`, `ui.rs`):** Fixed `biharm_coeff` scaling so `L5–L7+` scale UP (`0.083 / 0.111 / 0.140`) instead of shrinking (`0.028`)—eliminating 2Δx wind checkerboarding while keeping `L4` (`0.062`) eddies intact. Upgraded `draw_flow_streamlines_2d` to dense (`~1,800` trails) sliding RK2 comet streamlines on a smoothed `128×64` spherical velocity field with jet-stream color spectrum. Fixed the `egui` bottom-bar slider `.fixed_decimals()` rounding bug that auto-paused playback back to `Paused (Flow Live)`. Verified **46 / 46 workspace tests passing**, Sahara `111 mm/yr (BWh)`, Siberia `Boreal/Taiga (Dfc)`, Congo `Tropical Rainforest (1,878 mm/yr)`.
+
+
+---
+
+## Gulf Stream Fix, Forced Jet Streams & Swirls, and Milestone 6 Complete (2026-12-25)
+
+### 1. Gulf Stream Inversion & Rossby-Wave Spin-Up Fix (`gpu/solver.rs`, `atmosphere.rs`, `ocean.rs`, `phase_a.wgsl`)
+- **GPU `n_rk` Parity Fix (`gpu/solver.rs`, `atmosphere.rs`):** Replaced the GPU's hardcoded `95 m/s` RK3 substep bound (`n_rk = 2` on `L4`, which double-damped baroclinic eddies and collapsed `NH_West` from `+2.49 m/s` down to `+0.19 m/s`) with matched CFL `n_rk` scaling (`52 m/s / 1.05·dx` → `n_rk = 1` on `L4–L8`).
+- **Mid-Latitude Jet & Ocean Rossby Spin-Up (`atmosphere.rs`, `ocean.rs`, `phase_a.wgsl`):** Calibrated free-troposphere eddy drag (`L1–L3`), continental roughness (`cd_land = 3.6e-3 + 1.6e-3·elev_km`), and hybrid barotropic-baroclinic ocean reduced gravity (`g' = 0.45·g_ratio`, `c_wave ≈ 7.2 m/s`, cutting Atlantic/Pacific gyre Rossby spin-up from ~10 years down to ~10 months with `eta_diff = 0.012·dx²/dt`). Verified Gulf Stream (`35°N, -72°W`) flipped from southward `-0.12 m/s` to northward `+0.12 m/s`, alongside eastward `ACC` (`0.31 m/s`) and northward `Kuroshio`.
+
+### 2. Forced Jet Streams & Standalone Swirl Vortices (`terranova-climate`, `terranova-tectonics`, `terranova-app`)
+- **Data Model & Coupled/Decoupled Physics (`terranova-climate/src/{lib.rs, forcing.rs, atmosphere.rs, ocean.rs, gpu/}`):**
+  - Added `ForcedJetStream` (geodesic waypoint corridors, open or closed planetary loops, smooth Gaussian cross-section) and `ForcedSwirlVortex` (Rankine/Holland calm eye + eyewall ring, `-CW/+CCW` spin, `-Out/+In` spiral angle, optional storm/dry vertical core).
+  - Added 4 target bands (`SurfaceLower`, `UpperJet`, `FullColumn`, `OceanCurrent`), 2 blend modes (`AdditivePush` vs. `HardOverride` semi-implicit Coriolis-ignoring relaxation), and **`OceanForcingCoupling::{Coupled, Decoupled}`** so forced air jets/swirls can either drive ocean gyres or leave them untouched, and forced ocean currents/maelstroms can ignore surface wind stress & Ekman drift.
+  - Packed directly into `StaticCellGpu` (`wind_lo`, `wind_hi`, `ocean_f`, `coast.w`) with zero extra GPU storage buffers (`<= 8` bindings preserved) and 1-to-1 CPU+GPU execution.
+- **Interactive Map Tools & UI (`canvas.rs`, `state.rs`, `render_2d.rs`, `ui.rs`):**
+  - Added `BrushKind::PlaceJetStream` (supporting both **Freehand Drag** auto-simplified via `simplify_spherical_polyline` and **Click Waypoints** committed with Enter / Finish button) and `BrushKind::PlaceSwirlVortex`.
+  - Added glowing directional ribbon markers, animated CW/CCW eyewall spirals on the 2D map, Point Info coverage readouts, editable cards, and 1-click fantasy presets (*Equatorial Super-Jet*, *Eternal Hypercane*, *Great Red Spot*, *Ocean Maelstrom*).
+
+### 3. Milestone 6 — `.awx` / `.awxm` Format, `AwxWeatherRuntime`, Vectors, Auxiliary PNGs & Planetary Almanac
+- **Custom Weather Behavior Exchange Formats (`crates/terranova-format/src/awx.rs`, `docs/AWX_FORMAT.md`):**
+  - Implemented **`.awx`** (`AWX1` universal 2:1 Equirectangular grid: `128×64` to `1024×512`) and **`.awxm`** (`AWXM` native lossless Geodesic Mesh) binary containers: UTF-8 JSON `AwxManifest` + gzip-compressed IEEE-754 `f16` 5-channel static maps + 17-channel seasonal/sub-daily keyframe cubes + Markov weather behavior parameters + forced-source replay recipes.
+  - Implemented standalone, UI-independent **`AwxWeatherRuntime`** (`load`, `from_bytes`, `sample_climate`, `sample_live_weather`, `sample_forecast`, plus zero-disk `sample_live_from_annual` / `forecast_from_annual`) driving the new **Live Weather & 7-Day Forecast Preview** card in the **Point Info** tab.
+- **Auxiliary Raster PNGs (`crates/terranova-format/src/export.rs`):** Added `export_biomes_png` (respecting Natural / High-Contrast palette), `export_rivers_and_lakes_png`, `export_rainfall_basins_png`, and `export_cryosphere_png`.
+- **Vector & Almanac Exports (`crates/terranova-format/src/{vectors.rs, almanac.rs}`):** Added layered **`SVG`** and standard **`GeoJSON` (`FeatureCollection`)** exporters for Coastlines, Strahler-scaled Rivers, Watershed Divides, and Tectonic Plate Boundaries, plus **Planetary Almanac `JSON`** and **Weather Stations `CSV`** exporters wired into the **Import & Export** tab.
+- **Verification:** **51 / 51 workspace release tests passing** (`terranova-core`: 15, `terranova-climate`: 18 + 1 ignored L6 benchmark, `terranova-format`: 11, `terranova-tectonics`: 6, `terranova-app`: 1) and `cargo build -p terranova-app --release` succeeded with **0 warnings**.
+
+### 4. Interactive Live Weather (AWX) Map Overlay & `.awx` / `.awxm` Sandbox Tester
+- **Zero-Allocation Global Live Sampler (`crates/terranova-format/src/awx.rs`, `lib.rs`):** Added `AwxLiveSampleFast`, `AwxWeatherRuntime::sample_live_fast`, and `AwxWeatherRuntime::sample_live_fast_from_annual`, mapping global UTC time + longitude into local solar hours so the diurnal heating wave sweeps continuously east-to-west while synoptic fronts and rain/snow/thunderstorm bursts travel across the globe.
+- **Live Weather (AWX) Map Mode & Playable Clock (`crates/terranova-app/src/{state.rs, main.rs, render_2d.rs, ui.rs}`):**
+  - Added `MapOverlay::LiveWeatherAwx` (`Live Weather (AWX Radar / Fronts)`) with 4 sub-modes (`Composite Radar`, `Live Temp (Diurnal)`, `Precip / Storm Radar`, `Wind & Gusts`), parallel `256×128` 60 FPS shading + crisp per-pixel zoomed tiles, Doppler radar legends, flowing wind streamlines, and synchronized top-bar / bottom-bar `▶ Live / ⏸ Live` clock + live hover readout.
+  - Works seamlessly on **either** a loaded `.awx` / `.awxm` archive OR the active in-memory climate simulation.
+- **`.awx` / `.awxm` Sandbox Tester, Station Board & 24h Sparkline (`crates/terranova-app/src/ui.rs`):**
+  - Added **Live Weather Sandbox & `.awx` / `.awxm` Tester** inside the **Import / Export** tab: load/unload any `.awx` or `.awxm` archive, inspect its manifest metadata/grid/channels, control Day/UTC Hour/Playback Speed/Seed/Radar Mode, and browse a clickable **All-Stations Live Weather Board** that jumps directly to **Point Info**.
+  - Upgraded **Point Info → Live Weather & 7-Day Forecast** with an interactive **24-Hour Diurnal Temperature & Rain Sparkline**, local solar time readout, and direct `👁 Live Radar` / `Sandbox` jump buttons.
+- **Verification:** `terranova-format` (11/11) and `terranova-app` (1/1) release tests passed with **0 warnings** (`terranova-app.exe` link overwrite returned `Access is denied` because an existing `terranova-app.exe` instance is currently open).
+
+### 5. Option C: 5-Layer GCM Cyclogenesis Upgrade & Dynamic Merging Storm / Cyclone Engine
+- **5-Layer CPU + GPU GCM Cyclogenesis Upgrade (`terranova-climate/src/{atmosphere.rs, ocean.rs, gpu/shaders/{phase_a.wgsl, phase_b.wgsl, phase_c.wgsl}}`):**
+  - Added **WISHE** storm-wind sea-spray evaporation over warm open oceans (`wspd > 12 m/s`, `SST > T_freeze + 23°C`, lifting `lh` ceiling from `200 → 420 W/m²` strictly inside active warm-ocean storm cores so calm global climate stays unchanged).
+  - Reduced 2nd-order `ln_ps` Laplacian damping (`ps_lap1_coeff`) under active synoptic storms while retaining 4th-order biharmonic damping to preserve deep low-pressure cyclone cores.
+  - Raised dynamical updraft ceiling (`f_up`: `±7.5e-6 → ±1.1e-5`, total `±2.0e-5`), lifted surface storm wind cap (`42 → 56 m/s`) and convective/total rain ceilings (`90/120 → 180/240 mm/day`), and accelerated Betts–Miller convective relaxation (`8h → 4.5h`) strictly via resolution-invariant smoothed `f_up_syn`.
+  - Added 1-click **Storm Presets** (`Calm`, `Earth`, `Stormy`, `Superstorms`) in the **Climate & Weather** tab.
+- **Deterministic Lagrangian Storm Lifecycle & Fujiwhara Merger Engine (`terranova-format/src/{storms.rs, awx.rs, lib.rs}`):**
+  - Built `StormSimCache` + `AwxStormSnapshot` simulating `TropicalCyclone` (warm-ocean WISHE hurricanes with calm clear eyes, eyewalls & logarithmic spiral rainbands), `ExtratropicalCyclone` (mid-latitude comma-head + trailing cold-front squall line + dry slot), and `ConvectiveCluster` (mesoscale storm complexes).
+  - **Fujiwhara Orbiting & Physical Fusion:** Nearby storms within `2.15 × (R_A + R_B)` visibly orbit cyclonically and pull inward; within `0.80 × (R_A + R_B)` they **fuse into a larger, deeper superstorm** (`merge_count += 1`), and merging `ConvectiveCluster`s over warm seas or mid-latitude jets organically self-organize into brand-new Tropical or Extratropical Cyclones.
+  - Added `storm_activity` to `AwxMarkovParams` (saved in `.awx`/`.awxm` manifests) and `active_storm` warning banners to `AwxLiveWeather`.
+- **Live Storm Tracker Overlays & UI (`terranova-app/src/{state.rs, render_2d.rs, ui.rs}`):**
+  - Wired cached 60 FPS `live_storm_snapshot` into `MapOverlay::LiveWeatherAwx` map shading, zoomed detail tiles, Point Info active storm alerts, and bottom-bar hover readouts.
+  - Added `draw_live_storms_2d` rendering storm track tails, rotating 2-arm tropical cyclone spirals, frontal `L` low centers, and golden `×N` merger halos (toggleable via `Storms` checkbox), plus a clickable **Active Cyclones & Merging Storms Tracker** in **Import / Export → Live Weather Sandbox**.
+- **Verification:** **52 / 52 workspace release tests passing** (`terranova-core`: 15, `terranova-climate`: 18 + 1 ignored L6 benchmark, `terranova-format`: 12 including `storms_spawn_intensify_and_fujiwhara_merge_over_warm_ocean` and `official_earth_preset`, `terranova-tectonics`: 6, `terranova-app`: 1) with **0 warnings**.
+
+---
+
+## Release `v1.0.0` (2026-12-25)
+- Bumped workspace version across all 5 crates (`terranova-core`, `terranova-tectonics`, `terranova-climate`, `terranova-format`, `terranova-app`) to **`1.0.0`**.
+- Completed full feature documentation & step-by-step usage tutorial in `README.md` and expanded `docs/AWX_FORMAT.md` into a full developer specification & cross-language implementation guide (Rust `AwxWeatherRuntime` + `StormSimCache`, Python reference reader, Unity/Godot/Unreal GPU texture-packing guide, and merging-storm mechanics).
+- Built standalone `v1.0.0` Windows `x86_64` release binary (`terranova-app.exe`), packaged portable release archive, tagged `v1.0.0`, and published GitHub Release `v1.0.0`.

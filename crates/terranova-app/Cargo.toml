@@ -1,0 +1,17 @@
+[package]
+name = "terranova-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+eframe.workspace = true
+fastnoise-lite.workspace = true
+glam.workspace = true
+image.workspace = true
+rayon.workspace = true
+rfd.workspace = true
+terranova-core.workspace = true
+terranova-tectonics.workspace = true
+terranova-climate.workspace = true
+terranova-format.workspace = true

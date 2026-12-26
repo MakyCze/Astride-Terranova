@@ -247,14 +247,69 @@ pub fn compute_day_solar_summary(
     let (lat, lon) = lat_lon_from_unit(surface_unit);
     let day_len = params.day_length_hours.max(1.0);
 
-    // Tidally locked worlds have permanent sun position at `(lat, lon)` for a given `year_frac`
+    // Tidally locked worlds have permanent sun position at `(lat, lon)` for a given `year_frac`,
+    // except companion eclipses which still sweep across `day_frac`!
     if params.tidally_locked {
-        let s = evaluate_instant_solar(surface_unit, params, orbit, year_frac, 0.5);
-        let is_day = s.primary_elevation_deg > 0.0;
-        let is_twi = s.primary_elevation_deg <= 0.0 && s.primary_elevation_deg > -12.0;
-        let loss = if s.clear_flux_w_m2 > 1e-3 {
-            (1.0 - (s.net_flux_w_m2 - s.ring_shine_w_m2).max(0.0) / s.clear_flux_w_m2)
-                .clamp(0.0, 1.0)
+        let has_comp = orbit.occluders.iter().any(|o| matches!(o, crate::orbit::Occluder::Companion(c) if c.enabled));
+        if !has_comp {
+            let s = evaluate_instant_solar(surface_unit, params, orbit, year_frac, 0.5);
+            let is_day = s.primary_elevation_deg > 0.0;
+            let is_twi = s.primary_elevation_deg <= 0.0 && s.primary_elevation_deg > -12.0;
+            let loss = if s.clear_flux_w_m2 > 1e-3 {
+                (1.0 - (s.net_flux_w_m2 - s.ring_shine_w_m2).max(0.0) / s.clear_flux_w_m2)
+                    .clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return DaySolarSummary {
+                year_frac,
+                sunrise_local_h: None,
+                sunset_local_h: None,
+                daylight_hours: if is_day { day_len } else { 0.0 },
+                twilight_hours: if is_twi { day_len } else { 0.0 },
+                polar_day: is_day,
+                polar_night: !is_day,
+                daily_mean_clear_w_m2: s.clear_flux_w_m2,
+                daily_mean_net_w_m2: s.net_flux_w_m2,
+                daily_mean_surface_sw_w_m2: s.surface_sw_flux_w_m2,
+                mean_daylight_cos_zenith: s.primary_elevation_deg.to_radians().sin().max(0.0),
+                ring_shadow_loss_frac: loss,
+                ring_eclipse_hours: if s.condition == SolarCondition::EclipsedDaylight {
+                    day_len
+                } else {
+                    0.0
+                },
+                hourly_conditions: vec![s.condition; n_samples],
+            };
+        }
+        let mut clear_s = 0.0_f64;
+        let mut net_s = 0.0_f64;
+        let mut sw_s = 0.0_f64;
+        let mut shine_s = 0.0_f64;
+        let mut ecl_c = 0usize;
+        let mut conds = Vec::with_capacity(n_samples);
+        let mut last_el = 0.0_f64;
+        for k in 0..n_samples {
+            let df = (k as f64 + 0.5) / n_samples as f64;
+            let s = evaluate_instant_solar(surface_unit, params, orbit, year_frac, df);
+            clear_s += s.clear_flux_w_m2;
+            net_s += s.net_flux_w_m2;
+            sw_s += s.surface_sw_flux_w_m2;
+            shine_s += s.ring_shine_w_m2;
+            last_el = s.primary_elevation_deg;
+            if s.condition == SolarCondition::EclipsedDaylight {
+                ecl_c += 1;
+            }
+            conds.push(s.condition);
+        }
+        let inv_n = 1.0 / n_samples as f64;
+        let is_day = last_el > 0.0;
+        let is_twi = last_el <= 0.0 && last_el > -12.0;
+        let dc = clear_s * inv_n;
+        let dn = net_s * inv_n;
+        let ds = shine_s * inv_n;
+        let loss = if dc > 1e-3 {
+            (1.0 - (dn - ds).max(0.0) / dc).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -266,23 +321,26 @@ pub fn compute_day_solar_summary(
             twilight_hours: if is_twi { day_len } else { 0.0 },
             polar_day: is_day,
             polar_night: !is_day,
-            daily_mean_clear_w_m2: s.clear_flux_w_m2,
-            daily_mean_net_w_m2: s.net_flux_w_m2,
-            daily_mean_surface_sw_w_m2: s.surface_sw_flux_w_m2,
-            mean_daylight_cos_zenith: s.primary_elevation_deg.to_radians().sin().max(0.0),
+            daily_mean_clear_w_m2: dc,
+            daily_mean_net_w_m2: dn,
+            daily_mean_surface_sw_w_m2: sw_s * inv_n,
+            mean_daylight_cos_zenith: last_el.to_radians().sin().max(0.0),
             ring_shadow_loss_frac: loss,
-            ring_eclipse_hours: if s.condition == SolarCondition::EclipsedDaylight {
-                day_len
-            } else {
-                0.0
-            },
-            hourly_conditions: vec![s.condition; n_samples],
+            ring_eclipse_hours: (ecl_c as f64) * inv_n * day_len,
+            hourly_conditions: conds,
         };
     }
 
     // Offset planetary clock so `local_frac = 0.5` puts the primary sun directly on `lon` (local solar noon)
+    // and `day_frac` always advances forward in time as `local_frac` sweeps 0.0 -> 1.0!
     let dir_sign = if params.retrograde { 1.0 } else { -1.0 };
     let lon_offset = lon / (2.0 * PI); // [-0.5, 0.5]
+    let primary_phase_frac = orbit
+        .lights
+        .iter()
+        .find(|l| l.enabled)
+        .map(|l| l.phase_offset_deg / 360.0)
+        .unwrap_or(0.0);
 
     let mut clear_sum = 0.0_f64;
     let mut net_sum = 0.0_f64;
@@ -300,10 +358,9 @@ pub fn compute_day_solar_summary(
 
     for k in 0..n_samples {
         let local_frac = (k as f64 + 0.5) / n_samples as f64; // 0 = local midnight, 0.5 = local noon
-        // Choose `day_frac` so subsolar_lon matches `lon` when `local_frac == 0.5`
-        // subsolar_lon = dir_sign * (day_frac - 0.5) * TAU - PI  (mod TAU)
-        // At local noon: subsolar_lon == lon => dir_sign * (day_frac - 0.5) = lon/TAU + 0.5
-        let day_frac = (0.5 + dir_sign * (lon_offset + (local_frac - 0.5))).rem_euclid(1.0);
+        // subsolar_lon = dir_sign * (day_frac - 0.5) * TAU + primary_phase_rad (mod TAU)
+        // Setting subsolar_lon == lon at local_frac == 0.5 gives:
+        let day_frac = (local_frac + dir_sign * (lon_offset - primary_phase_frac)).rem_euclid(1.0);
         // Evaluate at the point's latitude/longitude directly
         let sample = evaluate_instant_solar(
             unit_from_lat_lon(lat, lon),
@@ -345,8 +402,14 @@ pub fn compute_day_solar_summary(
     let polar_night = day_count == 0;
 
     // Exact analytical sunrise/sunset refinement using primary declination for crisp symmetry
+    // Clamp latitude away from ±90° so `tan(±90°) * 1e-16` never amplifies equinox rounding error!
     let primary_dec = orbit.star_illuminations(params, year_frac, 0.5)[0].declination_rad;
-    let cos_h0 = -(lat.tan() * primary_dec.tan());
+    let lat_safe = lat.clamp(-89.99_f64.to_radians(), 89.99_f64.to_radians());
+    let cos_h0 = if primary_dec.abs() < 1e-7 {
+        0.0
+    } else {
+        -(lat_safe.tan() * primary_dec.tan())
+    };
     let (sunrise_local_h, sunset_local_h, daylight_hours) = if cos_h0 <= -1.0 {
         (None, None, day_len)
     } else if cos_h0 >= 1.0 {
@@ -488,7 +551,7 @@ mod tests {
         let params = PlanetParams::default(); // 23.44 deg tilt, 24h day
         let orbit = OrbitalSystem::default();
 
-        // At vernal equinox (year_frac = 0.0), 45°N has ~12h daylight
+        // At vernal equinox (year_frac = 0.0), 45°N has ~12h daylight AND noon=Daylight / midnight=Night!
         let p45 = unit_from_lat_lon(45.0_f64.to_radians(), 0.0);
         let eq = compute_day_solar_summary(p45, &params, &orbit, 0.0, 48);
         assert!(
@@ -496,6 +559,14 @@ mod tests {
             "equinox daylight={}",
             eq.daylight_hours
         );
+        // Verify local solar noon (slot 24 = 12:15) is Daylight and local midnight (slot 0 = 00:15) is Night!
+        assert_eq!(eq.hourly_conditions[24], SolarCondition::Daylight);
+        assert_eq!(eq.hourly_conditions[0], SolarCondition::Night);
+        // Direct instant check: day_frac = 0.5 (12:00 UTC) must put sun overhead at lon = 0°
+        let noon_0 = evaluate_instant_solar(unit_from_lat_lon(0.0, 0.0), &params, &orbit, 0.0, 0.5);
+        let mid_0 = evaluate_instant_solar(unit_from_lat_lon(0.0, 0.0), &params, &orbit, 0.0, 0.0);
+        assert!(noon_0.primary_elevation_deg > 80.0, "noon elev={}", noon_0.primary_elevation_deg);
+        assert!(mid_0.primary_elevation_deg < -80.0, "midnight elev={}", mid_0.primary_elevation_deg);
 
         // At N. summer solstice (year_frac = 0.25), 75°N has 24h polar day and 75°S has 0h polar night
         let p75n = unit_from_lat_lon(75.0_f64.to_radians(), 0.0);

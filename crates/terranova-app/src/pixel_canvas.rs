@@ -1333,7 +1333,7 @@ impl PixelMapCanvas {
 
         self.overview_rgba = rgba;
         self.overview_dirty = false;
-        self.overview_rev = self.overview_rev.wrapping_add(1);
+        self.overview_rev = crate::state::next_global_tex_rev();
         self.detail_rev = u64::MAX;
     }
 

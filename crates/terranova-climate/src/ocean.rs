@@ -861,7 +861,7 @@ pub fn step_ocean_mixed_layer_and_ice(
             let sw_abs = (sw_surf_clear_w_m2[i].max(0.0) as f64)
                 * (cloud_sw_trans[i] as f64).clamp(0.22, 1.0)
                 * (1.0 - surf_albedo);
-            let lw_down = lw_down_w_m2[i].max(20.0) as f64;
+            let lw_down = lw_down_w_m2[i].max(0.1) as f64;
 
             let wspd = (wind_lower[i][0].hypot(wind_lower[i][1]) as f64).clamp(2.8, 52.0);
             let t_air_k = (air_pbl_temp_k[i] as f64).clamp(50.0, 520.0);
@@ -885,7 +885,8 @@ pub fn step_ocean_mixed_layer_and_ice(
                         - c_sh * (ts_k - t_air_k)
                         + k_cond * (sea_freeze_k - ts_k);
                     let df_dt = -4.0 * 0.97 * SIGMA_SB * ts_k.powi(3) - c_sh - k_cond;
-                    ts_k = (ts_k - f_res / df_dt.min(-1.0)).clamp(60.0, sea_freeze_k + 40.0);
+                    ts_k = (ts_k - f_res / df_dt.min(-1.0))
+                        .clamp(60.0_f64.min(sea_freeze_k + 40.0), sea_freeze_k + 40.0);
                 }
 
                 // Basal ocean heat flux from advected warm currents (Gulf Stream melts polar ice from below!)
@@ -954,7 +955,7 @@ pub fn step_ocean_mixed_layer_and_ice(
                 )
             } else {
                 // ----- OPEN OCEAN: Full 55m Mixed-Layer Radiative & Turbulent Energy Budget -----
-                let ts_k = (t_adv as f64 + 273.15).clamp(sea_freeze_k, 420.0);
+                let ts_k = (t_adv as f64 + 273.15).clamp(sea_freeze_k, sea_freeze_k.max(420.0));
                 let lw_up = 0.97 * SIGMA_SB * ts_k.powi(4);
                 // Layer 0 sits at σ=0.92 (~700m), so effective bulk transfer coefficients are 0.90e-3 / 0.82e-3
                 let sh = rho_air * cp_air * 0.90e-3 * wspd * (ts_k - t_air_k);

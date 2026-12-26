@@ -82,10 +82,11 @@ pub fn compute_signed_coast_distance_km(
         }
     }
 
+    let max_interior_km = (params.radius_km() * std::f64::consts::PI) as f32;
     (0..n)
         .map(|i| {
             let mag = if dist_hops[i] == u32::MAX {
-                step_km * 128.0
+                max_interior_km
             } else {
                 (dist_hops[i] as f32 + 0.5) * step_km
             };
@@ -103,6 +104,12 @@ pub fn apply_coastline_processing(
     opts: &CoastlineOptions,
 ) {
     let n = mesh.cell_count();
+    let has_land = terrain.land_mask.iter().any(|&v| v);
+    let has_ocean = terrain.land_mask.iter().any(|&v| !v);
+    if !has_land || !has_ocean || !params.has_surface_liquid() {
+        // No coastlines exist (e.g. dry/airless planet or all-ocean world) -> skip coastline sculpting
+        return;
+    }
     let step_km = mesh.mean_spacing_km(params.radius_km()) as f32;
     let mut sdf = compute_signed_coast_distance_km(mesh, params, &terrain.land_mask);
 

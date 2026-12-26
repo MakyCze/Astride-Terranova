@@ -145,14 +145,15 @@ pub fn generate_from_scratch(
             // Gentle lowlands near coasts, sharp alpine belts inland driven by ridged noise
             let plain = norm.powf(1.35) * 0.48;
             let mountain = norm.powf(0.85) * r.powf(1.8) * (0.20 + 0.62 * rug);
-            let mut h = (plain + mountain).min(1.0) * max_el;
+            let max_above_sea = (max_el - sea_lvl).max(100.0);
+            let mut h = (plain + mountain).min(1.0) * max_above_sea;
             // Carve occasional enclosed dry below-sea-level interior basins when `min_dry_land_m < sea_level_m`
             if has_dry_basins && norm > 0.24 && norm < 0.62 && b_n < -0.34 {
                 let dep = ((-0.34 - b_n) / 0.45).clamp(0.0, 1.0).powf(1.4);
                 let target_dry = min_dry - sea_lvl; // negative meters
                 h = h * (1.0 - dep) + target_dry * dep;
             }
-            terrain.elevation_m[i] = (sea_lvl + h.clamp(min_dry - sea_lvl, max_el)) as f32;
+            terrain.elevation_m[i] = (sea_lvl + h.clamp(min_dry - sea_lvl, max_above_sea)) as f32;
         } else {
             let norm = (-rel / max_below).clamp(0.0, 1.0);
             let shelf = if norm < 0.14 {

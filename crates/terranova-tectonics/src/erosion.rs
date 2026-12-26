@@ -98,6 +98,7 @@ pub fn apply_climate_coupled_erosion(
             }
 
             let k_fluv = cfg.fluvial_strength * 85.0;
+            let mut dep_cap = vec![f32::INFINITY; n];
             for i in 0..n {
                 let r = receiver[i];
                 if r == usize::MAX || !terrain.land_mask[i] {
@@ -118,17 +119,21 @@ pub fn apply_climate_coupled_erosion(
                 delta[i] -= cut;
                 if terrain.land_mask[r] && slope < 0.015 {
                     delta[r] += cut * 0.24;
+                    dep_cap[r] = dep_cap[r].min((drop - cut).max(0.0) * 0.45);
                 }
             }
 
             for i in 0..n {
+                if delta[i] > 0.0 && dep_cap[i].is_finite() {
+                    delta[i] = delta[i].min(dep_cap[i]);
+                }
                 if delta[i].abs() > 0.0 {
                     let mut next = (terrain.elevation_m[i] + delta[i]).clamp(min_bath, max_el);
                     if cfg.preserve_coastline && terrain.land_mask[i] {
                         let floor = if terrain.elevation_m[i] < sea_lvl {
-                            min_dry
+                            min_dry.min(terrain.elevation_m[i])
                         } else {
-                            sea_lvl + 5.0
+                            (sea_lvl + 5.0).min(terrain.elevation_m[i])
                         };
                         next = next.max(floor);
                     }
@@ -169,16 +174,18 @@ pub fn apply_climate_coupled_erosion(
             for i in 0..n {
                 if delta[i].abs() > 0.0 {
                     let mut next = (terrain.elevation_m[i] + delta[i]).clamp(min_bath, max_el);
-                    if cfg.preserve_coastline
-                        && terrain.land_mask[i]
-                        && terrain.shoreline_mod[i] != ShorelineModifier::Fjord
-                    {
-                        let floor = if terrain.elevation_m[i] < sea_lvl {
-                            min_dry
+                    if cfg.preserve_coastline && terrain.land_mask[i] {
+                        if terrain.shoreline_mod[i] == ShorelineModifier::Fjord {
+                            // Fjord incision can deepen down to sea level without desyncing `land_mask`
+                            next = next.max(sea_lvl.min(terrain.elevation_m[i]));
                         } else {
-                            sea_lvl + 4.0
-                        };
-                        next = next.max(floor);
+                            let floor = if terrain.elevation_m[i] < sea_lvl {
+                                min_dry.min(terrain.elevation_m[i])
+                            } else {
+                                (sea_lvl + 4.0).min(terrain.elevation_m[i])
+                            };
+                            next = next.max(floor);
+                        }
                     }
                     terrain.elevation_m[i] = next;
                 }
@@ -219,7 +226,7 @@ pub fn apply_climate_coupled_erosion(
     }
 
     terrain.two_tone_mode = false;
-    if !cfg.preserve_coastline {
+    if !cfg.preserve_coastline && params.has_surface_liquid() {
         terrain.classify_ocean_and_dry_depressions(mesh, sea_lvl, min_dry);
     }
 }
@@ -255,7 +262,10 @@ pub fn apply_geological_erosion(
     preserve_coastline: bool,
 ) {
     let n = mesh.cell_count();
-    if cfg.iterations == 0 || (cfg.fluvial_strength <= 1e-4 && cfg.thermal_strength <= 1e-4) {
+    if cfg.iterations == 0
+        || dt_ma <= 1e-6
+        || (cfg.fluvial_strength <= 1e-4 && cfg.thermal_strength <= 1e-4)
+    {
         return;
     }
 
@@ -270,7 +280,7 @@ pub fn apply_geological_erosion(
     let mut area = vec![1.0_f32; n];
     let mut delta = vec![0.0_f32; n];
 
-    let dt_scale = (dt_ma / cfg.iterations as f32).clamp(0.1, 5.0);
+    let dt_scale = (dt_ma / cfg.iterations as f32).clamp(0.0, 5.0);
 
     for _ in 0..cfg.iterations {
         // 1. Fluvial Stream-Power Incision

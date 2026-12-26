@@ -436,7 +436,7 @@ impl PlanetParams {
             }
             PlanetWeatherMode::DryAtmosphere => {
                 self.liquid_cycle = LiquidCycle::from_kind(LiquidKind::None);
-                if self.pressure_override_bar.is_some_and(|p| p < 0.01) {
+                if self.pressure_override_bar.is_some_and(|p| p < 1e-4) {
                     self.pressure_override_bar = None;
                 }
             }
@@ -444,7 +444,7 @@ impl PlanetParams {
                 if self.liquid_cycle.kind.is_none() {
                     self.liquid_cycle = LiquidCycle::from_kind(LiquidKind::Water);
                 }
-                if self.pressure_override_bar.is_some_and(|p| p < 0.01) {
+                if self.pressure_override_bar.is_some_and(|p| p < 1e-4) {
                     self.pressure_override_bar = None;
                 }
             }
@@ -477,11 +477,29 @@ impl PlanetParams {
         self.orbital_inclination_deg = self.orbital_inclination_deg.clamp(-89.0, 89.0);
         self.ascending_node_deg = self.ascending_node_deg.rem_euclid(360.0);
         self.periapsis_lon_deg = self.periapsis_lon_deg.rem_euclid(360.0);
-        self.max_elevation_m = self.max_elevation_m.clamp(500.0, 60_000.0);
-        self.min_bathymetry_m = self.min_bathymetry_m.clamp(-60_000.0, -200.0);
-        self.min_dry_land_m = self
-            .min_dry_land_m
-            .clamp(self.min_bathymetry_m.max(-10_000.0), self.sea_level_m);
+        self.max_elevation_m = if self.max_elevation_m.is_finite() {
+            self.max_elevation_m.clamp(500.0, 60_000.0)
+        } else {
+            8_848.0
+        };
+        self.min_bathymetry_m = if self.min_bathymetry_m.is_finite() {
+            self.min_bathymetry_m.clamp(-60_000.0, -200.0)
+        } else {
+            -10_984.0
+        };
+        let sea_lo = (self.min_bathymetry_m + 100.0).min(self.max_elevation_m - 100.0);
+        let sea_hi = (self.max_elevation_m - 100.0).max(sea_lo);
+        self.sea_level_m = if self.sea_level_m.is_finite() {
+            self.sea_level_m.clamp(sea_lo, sea_hi)
+        } else {
+            0.0_f64.clamp(sea_lo, sea_hi)
+        };
+        let dry_min = self.min_bathymetry_m.max(-10_000.0).min(self.sea_level_m);
+        self.min_dry_land_m = if self.min_dry_land_m.is_finite() {
+            self.min_dry_land_m.clamp(dry_min, self.sea_level_m)
+        } else {
+            self.sea_level_m
+        };
         if let Some(g) = &mut self.gravity_override_ms2 {
             *g = g.clamp(0.1, 80.0);
         }
@@ -719,6 +737,27 @@ mod tests {
         assert!((e.dry_lapse_rate_c_per_km() - 9.77).abs() < 0.2);
         let ro = e.thermal_rossby_number();
         assert!(ro > 0.04 && ro < 0.15, "Earth Ro_T={ro}");
+    }
+
+    #[test]
+    fn clamp_valid_never_panics_on_inverted_altitude_bounds_or_nan() {
+        let mut p = PlanetParams::default();
+        p.min_bathymetry_m = -200.0;
+        p.sea_level_m = -1500.0;
+        p.min_dry_land_m = -5000.0;
+        p.clamp_valid();
+        assert!(p.min_bathymetry_m < p.sea_level_m);
+        assert!(p.min_dry_land_m <= p.sea_level_m);
+
+        p.max_elevation_m = 500.0;
+        p.sea_level_m = 2000.0;
+        p.clamp_valid();
+        assert!(p.sea_level_m < p.max_elevation_m);
+
+        p.sea_level_m = f64::NAN;
+        p.min_dry_land_m = f64::NAN;
+        p.clamp_valid();
+        assert!(p.sea_level_m.is_finite() && p.min_dry_land_m.is_finite());
     }
 
     #[test]

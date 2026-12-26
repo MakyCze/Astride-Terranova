@@ -512,6 +512,30 @@ pub struct ClimateKeyframe {
 }
 
 impl ClimateKeyframe {
+    /// Builds a safe zeroed placeholder keyframe for `cell_count` cells (prevents OOB panics if
+    /// an archive is empty or an external `.tnwxs` file cannot be read).
+    pub fn empty_placeholder(cell_count: usize) -> Self {
+        Self {
+            year_frac: 0.0,
+            sim_time_days: 0.0,
+            day_frac: 0.5,
+            air_temp_q: vec![0; cell_count],
+            sea_temp_q: vec![0; cell_count],
+            pressure_q: vec![10_132; cell_count],
+            wind_lower_q: vec![[0, 0]; cell_count],
+            wind_upper_q: vec![[0, 0]; cell_count],
+            vertical_w_q: vec![0; cell_count],
+            ocean_vel_q: vec![[0, 0]; cell_count],
+            precip_q: vec![0; cell_count],
+            snow_frac_q: vec![0; cell_count],
+            humidity_q: vec![128; cell_count],
+            cloud_cover_q: vec![[0, 0, 0]; cell_count],
+            insolation_q: vec![0; cell_count],
+            sea_ice_q: vec![0; cell_count],
+            snow_depth_q: vec![0; cell_count],
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_f32_fields(
         year_frac: f64,
@@ -807,7 +831,7 @@ impl AnnualClimate {
 
         // Disk-streamed `.tnwxs`: extract a compact 24-frame representative annual summary from
         // the exact first planetary year `[sim_start_day .. cutoff_day]` so Hydrology/Biomes work
-        // with zero RAM bloat, while optionally preserving overflow in the partial slot!
+        // with zero RAM bloat, while extracting only true post-cutoff frames into overflow!
         if self.is_disk_streamed() {
             let n_rep = n_fr.clamp(4, 24);
             let mut rep_kfs = Vec::with_capacity(n_rep);
@@ -818,14 +842,15 @@ impl AnnualClimate {
                 kf.year_frac = (target_d / yr).rem_euclid(1.0);
                 rep_kfs.push(kf);
             }
+            rep_kfs.sort_by(|a, b| a.year_frac.total_cmp(&b.year_frac));
             let annual = crate::atmosphere::finalize_annual_climate(
                 self.sim_mesh.clone(),
                 self.sim_land_mask.clone(),
                 self.base_gcm_level,
                 params,
                 &self.config,
-                self.sim_start_day,
-                cutoff_day,
+                0.0,
+                yr,
                 true,
                 rep_kfs,
                 if has_overflow { None } else { self.checkpoint.clone() },
@@ -833,9 +858,43 @@ impl AnnualClimate {
                 self.hadley_cells_per_hemisphere,
             );
             let overflow = if has_overflow {
-                let mut ov = self.clone();
-                ov.sim_start_day = cutoff_day;
-                Some(ov)
+                let mut ov_indices = Vec::new();
+                for idx in 0..n_fr {
+                    if self.frame_timestamp(idx).1 >= cutoff_day - avg_step_d * 0.25 {
+                        ov_indices.push(idx);
+                    }
+                }
+                if ov_indices.len() >= 2 {
+                    let cap = 512usize;
+                    let sampled: Vec<ClimateKeyframe> = if ov_indices.len() <= cap {
+                        ov_indices.iter().map(|&idx| (*self.get_frame_arc(idx)).clone()).collect()
+                    } else {
+                        (0..cap)
+                            .map(|k| {
+                                let pos = (k * (ov_indices.len() - 1)) / (cap - 1);
+                                (*self.get_frame_arc(ov_indices[pos])).clone()
+                            })
+                            .collect()
+                    };
+                    let ov_start = sampled.first().map(|k| k.sim_time_days).unwrap_or(cutoff_day);
+                    let ov_end = sampled.last().map(|k| k.sim_time_days).unwrap_or(self.sim_end_day);
+                    Some(crate::atmosphere::finalize_annual_climate(
+                        self.sim_mesh.clone(),
+                        self.sim_land_mask.clone(),
+                        self.base_gcm_level,
+                        params,
+                        &self.config,
+                        ov_start,
+                        ov_end,
+                        false,
+                        sampled,
+                        self.checkpoint.clone(),
+                        self.sublimation_warning,
+                        self.hadley_cells_per_hemisphere,
+                    ))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -865,7 +924,8 @@ impl AnnualClimate {
         if year_kfs.len() < 2 {
             return None;
         }
-        // Sort/rotate periodic keyframes by `year_frac` (0..1) so seasonal playback & climographs align!
+        // Sort/rotate periodic keyframes by `year_frac` (0..1) and anchor periodic span to `[0.0 .. yr]`
+        // so seasonal playback, climographs, and `day_at_phase(0.0)` align cleanly with `year_frac = 0.0`!
         year_kfs.sort_by(|a, b| a.year_frac.total_cmp(&b.year_frac));
 
         let annual = crate::atmosphere::finalize_annual_climate(
@@ -874,8 +934,8 @@ impl AnnualClimate {
             self.base_gcm_level,
             params,
             &self.config,
-            self.sim_start_day,
-            cutoff_day,
+            0.0,
+            yr,
             true,
             year_kfs,
             if overflow_kfs.len() >= 2 {
@@ -927,6 +987,13 @@ impl AnnualClimate {
         }
     }
 
+    /// Releases any open `.tnwxs` OS file handle so Windows can safely replace the file in-place.
+    pub fn release_stream_handle(&self) {
+        if let Some(ref r) = self.stream_reader {
+            r.release_file_handle();
+        }
+    }
+
     /// Retrieves frame `idx` as an `Arc<ClimateKeyframe>` (instant in RAM or O(1) LRU seek from disk).
     #[inline]
     pub fn get_frame_arc(&self, idx: usize) -> Arc<ClimateKeyframe> {
@@ -935,7 +1002,10 @@ impl AnnualClimate {
                 return arc;
             }
         }
-        let clamped = idx.min(self.keyframes.len().saturating_sub(1));
+        if self.keyframes.is_empty() {
+            return Arc::new(ClimateKeyframe::empty_placeholder(self.sim_mesh.cell_count()));
+        }
+        let clamped = idx.min(self.keyframes.len() - 1);
         self.keyframes[clamped].clone()
     }
 
@@ -1105,7 +1175,7 @@ impl AnnualClimate {
         }
         let clamped = idx.min(n - 1);
         if self.is_periodic_full_year {
-            clamped as f64 / n as f64
+            self.frame_timestamp(clamped).0.rem_euclid(1.0)
         } else {
             let span = (self.sim_end_day - self.sim_start_day).max(1e-6);
             let d = self.frame_timestamp(clamped).1;
@@ -1115,8 +1185,8 @@ impl AnnualClimate {
 
     /// Returns bracketing keyframe indices `(k0, k1)` and linear blend weight `t in [0, 1]`
     /// for normalized timeline phase `phase_01 in [0, 1]` (or periodic `year_frac` for full-year runs).
-    /// Non-periodic / mixed-interval timelines use exact `O(log N)` binary search on real `sim_time_days`
-    /// so appending fine sub-daily frames onto coarse seasonal runs scrubs smoothly at true physical time!
+    /// Both periodic and non-periodic timelines use exact `O(log N)` binary search on real timestamps
+    /// so uniform AND mixed-interval timelines scrub smoothly at true physical time!
     #[inline]
     pub fn keyframe_blend(&self, phase_01: f64) -> (usize, usize, f32) {
         let n = self.frame_count();
@@ -1125,11 +1195,35 @@ impl AnnualClimate {
         }
         if self.is_periodic_full_year {
             let yf = phase_01.rem_euclid(1.0);
-            let scaled = yf * n as f64;
-            let k0 = (scaled.floor() as usize) % n;
-            let k1 = (k0 + 1) % n;
-            let t = (scaled - scaled.floor()) as f32;
-            (k0, k1, t)
+            let t0 = self.frame_timestamp(0).0.rem_euclid(1.0);
+            let t_last = self.frame_timestamp(n - 1).0.rem_euclid(1.0);
+            if yf < t0 || yf >= t_last {
+                let span = (1.0 - t_last + t0).max(1e-9);
+                let dist = if yf >= t_last {
+                    yf - t_last
+                } else {
+                    (1.0 - t_last) + yf
+                };
+                return (n - 1, 0, (dist / span).clamp(0.0, 1.0) as f32);
+            }
+            let mut lo = 0usize;
+            let mut hi = n - 1;
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.frame_timestamp(mid).0.rem_euclid(1.0) <= yf {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let ta = self.frame_timestamp(lo).0.rem_euclid(1.0);
+            let tb = self.frame_timestamp(hi).0.rem_euclid(1.0);
+            let t = if tb > ta + 1e-9 {
+                ((yf - ta) / (tb - ta)).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            (lo, hi, t)
         } else {
             let target_day = self.day_at_phase(phase_01);
             self.keyframe_blend_at_day(target_day)

@@ -213,7 +213,7 @@ struct SimStorm {
 #[derive(Debug, Clone, Default)]
 pub struct StormSimCache {
     world_seed: u64,
-    activity_bits: u32,
+    env_fingerprint: u64,
     tick0: i64,
     state0: Vec<SimStorm>,
     state1: Vec<SimStorm>,
@@ -221,6 +221,29 @@ pub struct StormSimCache {
 }
 
 impl StormSimCache {
+    /// Forces a clean deterministic rebuild on the next `snapshot_at` call (call when switching
+    /// `.awx` archives, re-simulating climate, or switching planets).
+    pub fn invalidate(&mut self) {
+        self.initialized = false;
+        self.state0.clear();
+        self.state1.clear();
+    }
+
+    fn fingerprint(env: StormPlanetEnv) -> u64 {
+        let mut h = 0x517C_C1B7_2722_0A95_u64;
+        let mut mix = |v: u64| {
+            h = splitmix64(h ^ v);
+        };
+        mix((env.radius_km.max(250.0) * 10.0).round() as u64);
+        mix((env.day_length_hours * 100.0).round() as u64);
+        mix((env.year_length_earth_days * 100.0).round() as u64);
+        mix(((env.freeze_c + 500.0) * 100.0).round() as u64);
+        mix((env.storm_activity.clamp(0.0, 2.5) * 1000.0).round() as u64);
+        mix((env.pressure_bar.max(0.0) * 1000.0).round() as u64);
+        mix((env.retrograde as u64) | ((env.tidally_locked as u64) << 1));
+        h
+    }
+
     /// Returns a silky-smooth interpolated `AwxStormSnapshot` at exact `sim_day`.
     pub fn snapshot_at(
         &mut self,
@@ -230,22 +253,24 @@ impl StormSimCache {
         sample_env: impl Fn(f64, f64, f64) -> StormEnvSample,
     ) -> AwxStormSnapshot {
         let act = env.storm_activity.clamp(0.0, 2.5);
-        if act < 0.02 || env.pressure_bar < 0.03 {
+        if act < 0.02 || env.pressure_bar < 0.03 || !sim_day.is_finite() {
+            self.invalidate();
             return AwxStormSnapshot {
-                sim_day,
+                sim_day: if sim_day.is_finite() { sim_day } else { 0.0 },
                 world_seed,
                 storms: Vec::new(),
             };
         }
 
-        let target_f = sim_day / STORM_TICK_DAYS;
+        let safe_day = sim_day.clamp(-1.0e8, 1.0e8);
+        let target_f = safe_day / STORM_TICK_DAYS;
         let t0 = target_f.floor() as i64;
         let frac = (target_f - target_f.floor()).clamp(0.0, 1.0) as f32;
-        let act_bits = (act * 100.0).round() as u32;
+        let fp = Self::fingerprint(env);
 
         let can_step_forward = self.initialized
             && self.world_seed == world_seed
-            && self.activity_bits == act_bits
+            && self.env_fingerprint == fp
             && t0 >= self.tick0
             && (t0 - self.tick0) <= 16;
 
@@ -266,14 +291,14 @@ impl StormSimCache {
             let mut next = cur.clone();
             step_storms_tick(&mut next, t0 + 1, env, world_seed, &sample_env);
             self.world_seed = world_seed;
-            self.activity_bits = act_bits;
+            self.env_fingerprint = fp;
             self.tick0 = t0;
             self.state0 = cur;
             self.state1 = next;
             self.initialized = true;
         }
 
-        interpolate_snapshot(&self.state0, &self.state1, frac, sim_day, env, world_seed)
+        interpolate_snapshot(&self.state0, &self.state1, frac, safe_day, env, world_seed)
     }
 }
 
@@ -316,8 +341,9 @@ pub fn evaluate_storms_at_point(
             continue;
         }
 
-        // Local tangent offset vector from storm center -> query point, expressed in (East, North)
-        let rel = unit - st.unit * cos_d;
+        // Exact outward tangent unit vector at `unit` pointing away from `st.unit`:
+        // `unit * cos_d - st.unit` is orthogonal to `unit` with length `sin(d)` for all 0 < d < π!
+        let rel = unit * cos_d - st.unit;
         let rel_len = rel.length();
         let (rx, ry) = if rel_len > 1e-8 {
             let dir = rel / rel_len;
@@ -361,11 +387,11 @@ pub fn evaluate_storms_at_point(
                 out.d_wind_v += spd * (ty - ry * inflow);
                 out.d_gust_ms += spd * (0.28 + 0.22 * st.intensity);
 
-                // Logarithmic spiral rainbands + dense eyewall ring + clear calm eye!
+                // Logarithmic trailing spiral rainbands rotating cyclonically with the wind + clear calm eye!
                 let log_r = (r_norm.max(0.05) / rmw).ln();
-                let spiral_arg = 2.0 * theta - st.spin_sign * 4.6 * log_r + st.spiral_phase;
+                let spiral_arg = 2.0 * theta + st.spin_sign * 4.6 * log_r - st.spiral_phase;
                 let band1 = (0.5 + 0.5 * spiral_arg.sin()).powf(1.55);
-                let spiral_arg2 = 3.0 * theta - st.spin_sign * 3.2 * log_r - st.spiral_phase * 0.65;
+                let spiral_arg2 = 3.0 * theta + st.spin_sign * 3.2 * log_r - st.spiral_phase * 0.65;
                 let band2 = (0.5 + 0.5 * spiral_arg2.sin()).powf(2.0);
                 let bands = (0.68 * band1 + 0.32 * band2).clamp(0.0, 1.0);
 
@@ -416,29 +442,29 @@ pub fn evaluate_storms_at_point(
                 out.d_wind_v += spd * (ty - ry * inflow);
                 out.d_gust_ms += spd * (0.25 + 0.18 * st.intensity);
 
-                // Rotate local polar angle into the storm's baroclinic frame (poleward = +spin_sign * North)
-                let hemi = if st.lat_deg >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-                // Equatorward-west trailing cold front arc vs poleward comma-head wrap!
-                let rel_ang = (theta - st.heading_rad).rem_euclid(std::f32::consts::TAU);
-                // Comma-head wraps around the poleward & rear flank
-                let comma_spiral = theta - st.spin_sign * 2.35 * (r_norm.max(0.12) / 0.65).ln() + st.spiral_phase * 0.4;
+                // Orient baroclinic comma-head, trailing cold front, warm sector & dry slot
+                // relative to `(heading_rad, spin_sign)` so prograde, retrograde & both hemispheres match!
+                let rel_ang = angle_diff(theta, st.heading_rad);
+                // Comma-head wraps cyclonically around the poleward & rear flank
+                let comma_spiral = theta + st.spin_sign * 2.35 * (r_norm.max(0.12) / 0.65).ln()
+                    - st.spiral_phase * 0.4;
                 let comma_arm = (0.5 + 0.5 * comma_spiral.sin()).powf(1.4);
 
-                // Trailing cold-front squall arc stretching equatorward-west (`theta ≈ -2.1 * hemi`)
-                let cf_target = if hemi > 0.0 { -2.15_f32 } else { 2.15_f32 } + 0.35 * r_norm * st.spin_sign;
-                let cf_diff = angle_diff(theta, cf_target).abs();
+                // Trailing cold-front squall arc curving backward along equatorward-rear flank
+                let cf_target = -2.15_f32 * st.spin_sign - 0.35 * r_norm * st.spin_sign;
+                let cf_diff = angle_diff(rel_ang, cf_target).abs();
                 let cold_front = (-(cf_diff / 0.34).powi(2)).exp()
                     * smoothstep_f32(0.18, 0.55, r_norm)
                     * (1.0 - smoothstep_f32(1.45, 2.55, r_norm));
 
                 // Broad warm-front stratiform shield ahead & poleward of low
-                let wf_target = if hemi > 0.0 { 0.75_f32 } else { -0.75_f32 };
-                let wf_diff = angle_diff(theta, wf_target).abs();
+                let wf_target = 0.75_f32 * st.spin_sign;
+                let wf_diff = angle_diff(rel_ang, wf_target).abs();
                 let warm_front = (-(wf_diff / 0.95).powi(2)).exp() * (-((r_norm / 1.25).powi(2))).exp();
 
                 // Dry slot punching behind the cold front!
-                let ds_target = if hemi > 0.0 { -2.85_f32 } else { 2.85_f32 };
-                let ds_diff = angle_diff(theta, ds_target).abs();
+                let ds_target = -2.85_f32 * st.spin_sign;
+                let ds_diff = angle_diff(rel_ang, ds_target).abs();
                 let dry_slot = (-(ds_diff / 0.42).powi(2)).exp()
                     * smoothstep_f32(0.25, 0.65, r_norm)
                     * (1.0 - smoothstep_f32(1.2, 1.9, r_norm));
@@ -456,8 +482,8 @@ pub fn evaluate_storms_at_point(
                     * alpha;
                 out.d_precip_mm_hr += precip;
 
-                // Thermal advection: warm sector ahead (+3..6°C), cold air surge behind cold front (-3..7°C)!
-                let warm_sector = (rel_ang - if hemi > 0.0 { -0.9 } else { 0.9 }).cos();
+                // Thermal advection: warm sector ahead & equatorward (+3..6°C), cold air surge behind front!
+                let warm_sector = (rel_ang + 0.9 * st.spin_sign).cos();
                 out.d_temp_c += (warm_sector * 4.8 - cold_front * 2.5) * p_prof * st.intensity * alpha;
 
                 let score = (-dp) + spd * 0.5;
@@ -479,7 +505,7 @@ pub fn evaluate_storms_at_point(
                 out.d_wind_v += spd * (ty * 0.55 + ry * 0.45);
                 out.d_gust_ms += spd * 0.48;
 
-                let lobe = 0.72 + 0.28 * (3.0 * theta + st.spiral_phase).sin();
+                let lobe = 0.72 + 0.28 * (3.0 * theta - st.spiral_phase).sin();
                 let cloud_add = (core * lobe * (0.68 + 0.30 * st.intensity) * alpha).clamp(0.0, 0.95);
                 out.d_cloud = out.d_cloud.max(cloud_add).min(1.0);
                 out.d_precip_mm_hr += core * core * (4.5 + 14.0 * st.intensity) * alpha;
@@ -510,8 +536,9 @@ fn step_storms_tick(
 ) {
     let sim_day = tick as f64 * STORM_TICK_DAYS;
     let dt_s = STORM_TICK_DAYS * 86_400.0;
-    let r_m = (env.radius_km.max(250.0)) * 1000.0;
-    let planet_scale = (env.radius_km / 6371.0).clamp(0.25, 2.5) as f32;
+    let r_km = env.radius_km.max(250.0);
+    let r_m = r_km * 1000.0;
+    let planet_scale = (r_km / 6371.0).clamp(0.25, 2.5) as f32;
     let p_scale = env.pressure_bar.clamp(0.15, 5.0);
     let act = env.storm_activity.clamp(0.0, 2.5);
     let rot_sign: f32 = if env.retrograde { -1.0 } else { 1.0 };
@@ -531,7 +558,7 @@ fn step_storms_tick(
             let ua = storms[a].unit;
             let ub = storms[b].unit;
             let cos_d = ua.dot(ub).clamp(-1.0, 1.0);
-            let d_km = cos_d.acos() * env.radius_km;
+            let d_km = cos_d.acos() * r_km;
             let r_sum = (storms[a].radius_km + storms[b].radius_km) as f64;
             let interact_km = r_sum * 2.15;
             if d_km < interact_km && d_km > 15.0 {
@@ -547,17 +574,18 @@ fn step_storms_tick(
                 let strength_b = (storms[b].pressure_drop_hpa * storms[b].radius_km * 0.001).max(1.0) as f64;
                 let tot_s = strength_a + strength_b;
 
-                // Tangential orbit + inward spiral pull toward the binary barycenter
+                // Tangential cyclonic orbit + inward spiral pull toward the binary barycenter.
+                // Note `dir_ab` points INWARD from `a` toward `b`, so outward radial = `(-rx, -ry)`
+                // and true cyclonic CCW/CW tangent = `(+ry * spin, -rx * spin)`!
                 let base_v = (4.5 + 13.5 * prox * prox) * (act as f64).clamp(0.5, 1.8);
                 let (ea, na) = tangent_basis(ua);
                 let dir_ab = (ub - ua * cos_d).normalize_or_zero();
                 let rx_a = dir_ab.dot(ea);
                 let ry_a = dir_ab.dot(na);
                 let spin_a = storms[a].spin_sign as f64;
-                // Orbit tangentially + spiral inward (`0.72` inward pull + `0.68` cyclonic orbit)
                 let wa = (strength_b / tot_s).clamp(0.15, 0.85) * base_v;
-                fuji_vel[a][0] += wa * (0.72 * rx_a - 0.68 * ry_a * spin_a);
-                fuji_vel[a][1] += wa * (0.72 * ry_a + 0.68 * rx_a * spin_a);
+                fuji_vel[a][0] += wa * (0.72 * rx_a + 0.68 * ry_a * spin_a);
+                fuji_vel[a][1] += wa * (0.72 * ry_a - 0.68 * rx_a * spin_a);
 
                 let (eb, nb) = tangent_basis(ub);
                 let dir_ba = (ua - ub * cos_d).normalize_or_zero();
@@ -565,8 +593,8 @@ fn step_storms_tick(
                 let ry_b = dir_ba.dot(nb);
                 let spin_b = storms[b].spin_sign as f64;
                 let wb = (strength_a / tot_s).clamp(0.15, 0.85) * base_v;
-                fuji_vel[b][0] += wb * (0.72 * rx_b - 0.68 * ry_b * spin_b);
-                fuji_vel[b][1] += wb * (0.72 * ry_b + 0.68 * rx_b * spin_b);
+                fuji_vel[b][0] += wb * (0.72 * rx_b + 0.68 * ry_b * spin_b);
+                fuji_vel[b][1] += wb * (0.72 * ry_b - 0.68 * rx_b * spin_b);
             }
         }
     }
@@ -709,7 +737,9 @@ fn step_storms_tick(
             }
         }
 
-        if st.intensity < 0.08 || st.age_ticks > 84 {
+        if !st.intensity.is_finite() || !st.pressure_drop_hpa.is_finite() {
+            st.decay_ticks = 3;
+        } else if st.intensity < 0.08 || st.age_ticks > 84 {
             st.decay_ticks = st.decay_ticks.saturating_add(1);
         } else {
             st.decay_ticks = 0;
@@ -726,7 +756,7 @@ fn step_storms_tick(
             if consumed[b] {
                 continue;
             }
-            let d_km = storms[a].unit.dot(storms[b].unit).clamp(-1.0, 1.0).acos() * env.radius_km;
+            let d_km = storms[a].unit.dot(storms[b].unit).clamp(-1.0, 1.0).acos() * r_km;
             let merge_thresh = (storms[a].radius_km + storms[b].radius_km) as f64 * 0.80;
             if d_km > merge_thresh {
                 continue;
@@ -757,7 +787,12 @@ fn step_storms_tick(
             let s_sec = storms[sec].clone();
             let w1 = (s_pri.pressure_drop_hpa + 5.0) as f64;
             let w2 = (s_sec.pressure_drop_hpa + 5.0) as f64;
-            let mid_u = (s_pri.unit * w1 + s_sec.unit * w2).normalize();
+            let mid_raw = s_pri.unit * w1 + s_sec.unit * w2;
+            let mid_u = if mid_raw.length_squared() > 1e-10 {
+                mid_raw.normalize()
+            } else {
+                s_pri.unit
+            };
             let (mid_lat_r, mid_lon_r) = lat_lon_from_unit(mid_u);
             let mid_env = sample_env(mid_lat_r.to_degrees(), mid_lon_r.to_degrees(), sim_day);
 
@@ -833,7 +868,7 @@ fn step_storms_tick(
 
         // Avoid spawning directly inside an existing storm's core
         let too_close = storms.iter().any(|s| {
-            let d_km = s.unit.dot(cand_u).clamp(-1.0, 1.0).acos() * env.radius_km;
+            let d_km = s.unit.dot(cand_u).clamp(-1.0, 1.0).acos() * r_km;
             d_km < (s.radius_km as f64 * 1.15).max(320.0 * planet_scale as f64)
         });
         if too_close {

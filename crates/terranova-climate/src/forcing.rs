@@ -191,8 +191,8 @@ pub fn precompute_vertical_forcing(
                 if let Some(omega_swirl) = zone.swirl_override_rad_s {
                     if omega_swirl.abs() > 1e-9 && arc > 1e-6 {
                         let p = mesh.pos_dvec3(idx);
-                        // Tangential vector around `center`: center × p
-                        let tang = center.cross(p);
+                        // CCW tangential vector around `center` looking down from space: p × center
+                        let tang = p.cross(center);
                         let tlen = tang.length();
                         if tlen > 1e-9 {
                             let tang_dir = tang / tlen;
@@ -513,10 +513,13 @@ pub fn precompute_wind_forcing(
 
     for i in 0..n {
         if lo_ov_w[i] > 1e-4 {
-            let inv = 1.0 / lo_ov_w[i];
+            // Preserve spatial taper `w` (calm vortex eye & Gaussian jet edges) by normalizing
+            // only when multiple override zones overlap (`lo_ov_w > 1.0`), and include any
+            // overlapping AdditivePush contribution scaled by relaxation timescale!
+            let inv = 1.0 / lo_ov_w[i].max(1.0);
             lower_vel_or_acc[i] = [
-                (lo_ov_v[i][0] * inv).clamp(-85.0, 85.0),
-                (lo_ov_v[i][1] * inv).clamp(-85.0, 85.0),
+                (lo_ov_v[i][0] * inv + lo_add[i][0] * 1200.0).clamp(-85.0, 85.0),
+                (lo_ov_v[i][1] * inv + lo_add[i][1] * 1200.0).clamp(-85.0, 85.0),
             ];
             lower_relax_s_inv[i] = (lo_ov_w[i].min(1.0)) / 1200.0;
         } else {
@@ -527,10 +530,10 @@ pub fn precompute_wind_forcing(
         }
 
         if hi_ov_w[i] > 1e-4 {
-            let inv = 1.0 / hi_ov_w[i];
+            let inv = 1.0 / hi_ov_w[i].max(1.0);
             upper_vel_or_acc[i] = [
-                (hi_ov_v[i][0] * inv).clamp(-92.0, 92.0),
-                (hi_ov_v[i][1] * inv).clamp(-92.0, 92.0),
+                (hi_ov_v[i][0] * inv + hi_add[i][0] * 1500.0).clamp(-92.0, 92.0),
+                (hi_ov_v[i][1] * inv + hi_add[i][1] * 1500.0).clamp(-92.0, 92.0),
             ];
             upper_relax_s_inv[i] = (hi_ov_w[i].min(1.0)) / 1500.0;
         } else {
@@ -541,10 +544,10 @@ pub fn precompute_wind_forcing(
         }
 
         if oc_ov_w[i] > 1e-4 {
-            let inv = 1.0 / oc_ov_w[i];
+            let inv = 1.0 / oc_ov_w[i].max(1.0);
             ocean_vel_or_acc[i] = [
-                (oc_ov_v[i][0] * inv).clamp(-2.2, 2.2),
-                (oc_ov_v[i][1] * inv).clamp(-2.2, 2.2),
+                (oc_ov_v[i][0] * inv + oc_add[i][0] * 18_000.0).clamp(-2.2, 2.2),
+                (oc_ov_v[i][1] * inv + oc_add[i][1] * 18_000.0).clamp(-2.2, 2.2),
             ];
             ocean_relax_s_inv[i] = (oc_ov_w[i].min(1.0)) / 18_000.0;
         } else {

@@ -65,15 +65,26 @@ impl TerranovaProject {
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_vec(self)
             .map_err(|e| format!("Failed to serialize Terranova project: {e}"))?;
-        let mut file = File::create(path)
-            .map_err(|e| format!("Failed to create '{}': {e}", path.display()))?;
-        file.write_all(PROJECT_MAGIC)
-            .map_err(|e| format!("Failed to write header: {e}"))?;
-        let mut enc = GzEncoder::new(file, Compression::default());
-        enc.write_all(&json)
-            .map_err(|e| format!("Failed to compress project: {e}"))?;
-        enc.finish()
-            .map_err(|e| format!("Failed to finish project file: {e}"))?;
+        // Atomic write via sibling `.tmp` file so a disk/serialization error never truncates an existing save
+        let tmp_path = path.with_extension("terranova.tmp");
+        {
+            let mut file = File::create(&tmp_path)
+                .map_err(|e| format!("Failed to create '{}': {e}", tmp_path.display()))?;
+            file.write_all(PROJECT_MAGIC)
+                .map_err(|e| format!("Failed to write header: {e}"))?;
+            let mut enc = GzEncoder::new(file, Compression::default());
+            enc.write_all(&json)
+                .map_err(|e| format!("Failed to compress project: {e}"))?;
+            let mut f = enc
+                .finish()
+                .map_err(|e| format!("Failed to finish project file: {e}"))?;
+            f.flush()
+                .map_err(|e| format!("Failed to flush project file: {e}"))?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Failed to finalize project save '{}': {e}", path.display())
+        })?;
         Ok(())
     }
 
@@ -90,8 +101,52 @@ impl TerranovaProject {
         let mut json = Vec::new();
         dec.read_to_end(&mut json)
             .map_err(|e| format!("Failed to decompress project: {e}"))?;
-        serde_json::from_slice(&json)
-            .map_err(|e| format!("Failed to deserialize project JSON: {e}"))
+        let mut proj: Self = serde_json::from_slice(&json)
+            .map_err(|e| format!("Failed to deserialize project JSON: {e}"))?;
+
+        if proj.format_version > Self::CURRENT_VERSION {
+            return Err(format!(
+                "Project format version {} is newer than supported version {}",
+                proj.format_version,
+                Self::CURRENT_VERSION
+            ));
+        }
+
+        fn validate_and_upgrade_terrain(terrain: &mut PlanetTerrain, label: &str) -> Result<(), String> {
+            if !(1..=10).contains(&terrain.mesh_level) {
+                return Err(format!(
+                    "{label}: invalid geodesic mesh level {} (expected 1..=10)",
+                    terrain.mesh_level
+                ));
+            }
+            let expected = crate::mesh::GeodesicMesh::expected_cell_count(terrain.mesh_level);
+            if terrain.elevation_m.len() != expected
+                || terrain.land_mask.len() != expected
+                || terrain.bathymetry_hint.len() != expected
+                || terrain.shoreline_mod.len() != expected
+                || terrain.landmass_id.len() != expected
+                || terrain.plate_id.len() != expected
+                || terrain.coastline_lock.len() != expected
+            {
+                return Err(format!(
+                    "{label}: terrain cell array length mismatch for L{} (expected {expected})",
+                    terrain.mesh_level
+                ));
+            }
+            if terrain.biome_override.len() != expected {
+                terrain.biome_override.resize(expected, 0);
+            }
+            terrain.ensure_relief_mask_len();
+            Ok(())
+        }
+
+        validate_and_upgrade_terrain(&mut proj.terrain, "Primary world")?;
+        proj.planet.clamp_valid();
+        for (idx, sw) in proj.secondary_worlds.iter_mut().enumerate() {
+            validate_and_upgrade_terrain(&mut sw.terrain, &format!("Secondary world #{idx}"))?;
+            sw.planet.clamp_valid();
+        }
+        Ok(proj)
     }
 }
 

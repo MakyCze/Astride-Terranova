@@ -146,7 +146,8 @@ impl LiquidProperties {
                 ref_boil_c: -10.0,
                 ref_pressure_bar: 26.5,
                 triple_pressure_bar: 5.185,
-                latent_heat_vap_j_kg: 235_000.0,
+                // Low-pressure vaporization enthalpy (~380 kJ/kg) matches CO2's real triple point (-56.6°C @ 5.185 bar)
+                latent_heat_vap_j_kg: 380_000.0,
                 latent_heat_fusion_j_kg: 196_000.0,
                 molar_mass_kg_mol: 0.04401,
                 liquid_density_kg_m3: 1101.0,
@@ -168,17 +169,17 @@ impl LiquidProperties {
         let t_ref_k = (self.ref_boil_c + 273.15).max(10.0);
         let h_molar = (self.latent_heat_vap_j_kg * self.molar_mass_kg_mol).max(100.0);
         let inv_t = (1.0 / t_ref_k) - (R_GAS / h_molar) * (p / self.ref_pressure_bar.max(1e-5)).ln();
-        if inv_t <= 1e-5 {
+        if inv_t <= 1.0 / 1273.15 {
             1000.0
         } else {
-            (1.0 / inv_t) - 273.15
+            ((1.0 / inv_t) - 273.15).min(1000.0)
         }
     }
 
-    /// Freezing temperature (°C) with weak pressure dependence (water depresses slightly under pressure).
+    /// Freezing temperature (°C) with weak pressure dependence anchored to the triple point.
     pub fn freezing_point_c(&self, pressure_bar: f64) -> f64 {
         let slope_c_per_bar = if self.solid_floats { -0.0074 } else { 0.015 };
-        self.ref_freeze_c + slope_c_per_bar * (pressure_bar - self.ref_pressure_bar)
+        self.ref_freeze_c + slope_c_per_bar * (pressure_bar - self.triple_pressure_bar)
     }
 
     /// True if surface pressure supports a stable liquid phase above the triple point.

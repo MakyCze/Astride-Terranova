@@ -1944,30 +1944,19 @@ fn draw_point_info_tab(ui: &mut egui::Ui, world: &mut WorldState) {
         });
     }
 
-    // 3. Solar, Twilight & Ring Shadow Card
-    let inst_sun = evaluate_instant_solar(
-        unit,
-        &world.planet,
-        &world.orbit,
-        world.preview_year_frac,
-        world.preview_day_frac,
-    );
-    let day_sun = compute_day_solar_summary(
-        unit,
-        &world.planet,
-        &world.orbit,
-        world.preview_year_frac,
-        24,
-    );
+    // 3. Solar, Twilight & Ring Shadow Card (uses true physical orbital phase even on partial windows!)
+    let (sol_yf, sol_df) = world.effective_solar_year_day_frac();
+    let inst_sun = evaluate_instant_solar(unit, &world.planet, &world.orbit, sol_yf, sol_df);
+    let day_sun = compute_day_solar_summary(unit, &world.planet, &world.orbit, sol_yf, 24);
     info_section(ui, "SOLAR, TWILIGHT & RING SHADOW", |ui| {
         stat_row(
             ui,
             "Date / Season:",
             format!(
                 "Day {:.0}/{:.0} ({})",
-                world.preview_year_frac * world.planet.year_length_earth_days,
+                sol_yf * world.planet.year_length_earth_days,
                 world.planet.year_length_earth_days,
-                season_label(world.preview_year_frac)
+                season_label(sol_yf)
             ),
         );
         stat_row(
@@ -2201,7 +2190,7 @@ fn draw_point_info_tab(ui: &mut egui::Ui, world: &mut WorldState) {
                             hy.runoff_mm_yr[cell], hy.pet_mm_yr[cell]
                         ),
                     );
-                    let q_now = hy.discharge_at_year_frac(cell, world.preview_year_frac);
+                    let q_now = hy.discharge_at_year_frac(cell, sol_yf);
                     let ord = hy.strahler_order[cell];
                     if ord > 0 || hy.discharge_m3s[cell] > 1.0 {
                         stat_row(
@@ -2376,7 +2365,12 @@ fn draw_point_info_tab(ui: &mut egui::Ui, world: &mut WorldState) {
         let lat_deg = lat_r.to_degrees();
         let lon_deg = lon_r.to_degrees();
         let utc_hr = world.preview_day_frac * day_h;
-        let local_hr = (utc_hr + (lon_deg / 360.0) * day_h).rem_euclid(day_h);
+        let is_retro = rt_opt
+            .as_ref()
+            .map(|r| r.manifest.retrograde)
+            .unwrap_or(world.planet.retrograde);
+        let spin_dir = if is_retro { -1.0 } else { 1.0 };
+        let local_hr = (utc_hr + spin_dir * (lon_deg / 360.0) * day_h).rem_euclid(day_h);
 
         let (live, forecast, hourly_24) = if let Some(ref rt) = rt_opt {
             let lv = rt.sample_live_weather_with_storms(
@@ -6280,6 +6274,11 @@ fn draw_planet_and_rings_tab(
             let mut switch_body: Option<u32> = None;
             let mut err_msg: Option<String> = None;
             let mut sys_changed = false;
+            let prev_sys_name = world
+                .star_system
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
             if let Some(ref mut sys) = world.star_system {
                 sys_changed = draw_star_system_editor(
                     ui,
@@ -6289,6 +6288,10 @@ fn draw_planet_and_rings_tab(
                     &mut |e| err_msg = Some(e),
                 );
             }
+            let preset_swapped = world
+                .star_system
+                .as_ref()
+                .is_some_and(|s| s.name != prev_sys_name);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Sync Active Planet Orbit & Rings").clicked() || sys_changed {
@@ -6304,7 +6307,12 @@ fn draw_planet_and_rings_tab(
                 }
             });
             if let Some(tid) = switch_body {
-                match world.switch_active_system_body(tid) {
+                let res = if preset_swapped {
+                    world.reload_star_system_active_body(tid)
+                } else {
+                    world.switch_active_system_body(tid)
+                };
+                match res {
                     Ok(msg) => *action = WorkbenchAction::SetStatus(msg, false),
                     Err(e) => *action = WorkbenchAction::SetStatus(e, true),
                 }
@@ -6382,7 +6390,23 @@ fn draw_planet_and_rings_tab(
     ui.add_space(6.0);
     ui.separator();
     ui.label(RichText::new("Altitude Bounds (Peaks, Dry Low & Sea Depth)").strong());
-    dirty |= draw_altitude_bounds_editor(ui, &mut world.planet);
+    let prev_sea_lvl = world.planet.sea_level_m;
+    let prev_min_dry = world.planet.min_dry_land_m;
+    let bounds_changed = draw_altitude_bounds_editor(ui, &mut world.planet);
+    dirty |= bounds_changed;
+    if bounds_changed
+        && ((world.planet.sea_level_m - prev_sea_lvl).abs() > 1e-3
+            || (world.planet.min_dry_land_m - prev_min_dry).abs() > 1e-3)
+        && world.planet.has_surface_liquid()
+        && !world.terrain.two_tone_mode
+    {
+        world.terrain.classify_ocean_and_dry_depressions(
+            &world.mesh,
+            world.planet.sea_level_m as f32,
+            world.planet.min_dry_land_m as f32,
+        );
+        world.resegment_and_mark_dirty();
+    }
     if dirty {
         if let Some(ref mut sys) = world.star_system {
             let aid = sys.active_body_id;
@@ -7418,6 +7442,7 @@ fn draw_import_export_tab(
                         world.live_awx_runtime = Some(Arc::new(rt));
                         world.live_awx_path = Some(path.clone());
                         world.live_awx_sim_day = start_d;
+                        world.reset_live_storm_cache();
                         world.overlay = MapOverlay::LiveWeatherAwx;
                         world.mark_dirty();
                         *action = WorkbenchAction::SetStatus(
@@ -7432,6 +7457,7 @@ fn draw_import_export_tab(
         if world.live_awx_runtime.is_some() && ui.button("Unload File").clicked() {
             world.live_awx_runtime = None;
             world.live_awx_path = None;
+            world.reset_live_storm_cache();
             world.mark_dirty();
             *action = WorkbenchAction::SetStatus("Switched Live Weather Sandbox back to active simulation".to_owned(), false);
         }
@@ -7873,8 +7899,16 @@ fn draw_bottom_bar(ui: &mut egui::Ui, world: &mut WorldState, status_msg: &str, 
                 }
             } else if has_weather {
                 world.weather_playing = !world.weather_playing;
+                if world.weather_playing {
+                    world.orbit_playing = false;
+                    world.live_awx_playing = false;
+                }
             } else {
                 world.orbit_playing = !world.orbit_playing;
+                if world.orbit_playing {
+                    world.weather_playing = false;
+                    world.live_awx_playing = false;
+                }
             }
         }
 
@@ -7922,7 +7956,7 @@ fn draw_bottom_bar(ui: &mut egui::Ui, world: &mut WorldState, status_msg: &str, 
                 let resp = ui.add(
                     egui::Slider::new(&mut cur_day, s0..=s1).show_value(false),
                 );
-                if resp.dragged() || resp.drag_started() || (resp.changed() && resp.has_focus()) {
+                if resp.changed() {
                     world.weather_playing = false;
                     world.preview_year_frac = ((cur_day - s0) / span).clamp(0.0, 1.0);
                     if clim.config.interval.is_subdaily() {
@@ -7948,7 +7982,7 @@ fn draw_bottom_bar(ui: &mut egui::Ui, world: &mut WorldState, status_msg: &str, 
                     let hr_resp = ui.add(
                         egui::Slider::new(&mut hr_val, 0.0..=day_len_h).show_value(false),
                     );
-                    if hr_resp.dragged() || (hr_resp.changed() && hr_resp.has_focus()) {
+                    if hr_resp.changed() {
                         world.preview_day_frac = (hr_val / day_len_h).clamp(0.0, 1.0);
                         time_changed = true;
                     }
@@ -7960,7 +7994,7 @@ fn draw_bottom_bar(ui: &mut egui::Ui, world: &mut WorldState, status_msg: &str, 
                 let d_resp = ui.add(
                     egui::Slider::new(&mut cur_d, 0.0..=yr_days).show_value(false),
                 );
-                if d_resp.dragged() || d_resp.drag_started() || (d_resp.changed() && d_resp.has_focus()) {
+                if d_resp.changed() {
                     world.weather_playing = false;
                     world.preview_year_frac = (cur_d / yr_days).clamp(0.0, 1.0);
                     time_changed = true;
@@ -7971,7 +8005,7 @@ fn draw_bottom_bar(ui: &mut egui::Ui, world: &mut WorldState, status_msg: &str, 
                 let hr_resp = ui.add(
                     egui::Slider::new(&mut hr_val, 0.0..=day_len_h).show_value(false),
                 );
-                if hr_resp.dragged() || (hr_resp.changed() && hr_resp.has_focus()) {
+                if hr_resp.changed() {
                     world.preview_day_frac = (hr_val / day_len_h).clamp(0.0, 1.0);
                     time_changed = true;
                 }
@@ -7985,7 +8019,7 @@ fn draw_bottom_bar(ui: &mut egui::Ui, world: &mut WorldState, status_msg: &str, 
             let d_resp = ui.add(
                 egui::Slider::new(&mut cur_d, 0.0..=yr_days).show_value(false),
             );
-            if d_resp.dragged() || (d_resp.changed() && d_resp.has_focus()) {
+            if d_resp.changed() {
                 world.preview_year_frac = (cur_d / yr_days).clamp(0.0, 1.0);
                 time_changed = true;
             }
@@ -7995,7 +8029,7 @@ fn draw_bottom_bar(ui: &mut egui::Ui, world: &mut WorldState, status_msg: &str, 
             let hr_resp = ui.add(
                 egui::Slider::new(&mut hr_val, 0.0..=day_len_h).show_value(false),
             );
-            if hr_resp.dragged() || (hr_resp.changed() && hr_resp.has_focus()) {
+            if hr_resp.changed() {
                 world.preview_day_frac = (hr_val / day_len_h).clamp(0.0, 1.0);
                 time_changed = true;
             }
@@ -8064,7 +8098,14 @@ fn draw_bottom_bar(ui: &mut egui::Ui, world: &mut WorldState, status_msg: &str, 
                 } else {
                     world.live_awx_sim_day
                 };
-                let local_hr = (world.preview_day_frac * awx_day_h + (lon_d / 360.0) * awx_day_h)
+                let is_retro = world
+                    .live_awx_runtime
+                    .as_ref()
+                    .map(|r| r.manifest.retrograde)
+                    .unwrap_or(world.planet.retrograde);
+                let spin_dir = if is_retro { -1.0 } else { 1.0 };
+                let local_hr = (world.preview_day_frac * awx_day_h
+                    + spin_dir * (lon_d / 360.0) * awx_day_h)
                     .rem_euclid(awx_day_h);
                 let lw = if let Some(ref rt) = world.live_awx_runtime {
                     rt.sample_live_weather_with_storms(

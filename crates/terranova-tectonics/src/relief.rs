@@ -249,17 +249,17 @@ pub fn synthesize_nontectonic_terrain_from_masks(
                 }
                 if cfg.preserve_coastlines {
                     if kind == TerrainRegionKind::RiftValley && signed_dist[i] > 80.0 {
-                        el = el.clamp(min_dry, max_el);
+                        el = el.clamp(min_dry.min(max_el), max_el);
                     } else {
-                        el = el.clamp(sea + 8.0, max_el);
+                        el = el.clamp((sea + 8.0).min(max_el), max_el);
                     }
                 } else {
-                    el = el.clamp(min_bath, max_el);
+                    el = el.clamp(min_bath.min(max_el), max_el);
                 }
             } else if cfg.preserve_coastlines {
-                el = el.clamp(min_bath, sea - 12.0);
+                el = el.clamp(min_bath, (sea - 12.0).max(min_bath));
             } else {
-                el = el.clamp(min_bath, max_el);
+                el = el.clamp(min_bath.min(max_el), max_el);
             }
             el
         })
@@ -446,9 +446,10 @@ pub fn infer_tectonics_from_relief_masks(
         })
         .collect();
 
-    // 5. Backward Kinematics Inference: accumulate convergent pushes across painted Mountain/Cliff/Trench
-    //    boundaries and divergent pulls across painted RiftValley/OceanRidge boundaries!
-    let mut vel_accum = vec![DVec3::ZERO; plate_count];
+    // 5. Backward Kinematics Inference: accumulate exact spherical Euler pole torques `p_i × cross_dir * d`
+    //    across painted Mountain/Cliff/Trench (convergent) and RiftValley/OceanRidge (divergent) boundaries!
+    //    Accumulating Euler poles directly stays exact at all distances (never vanishes or inverts past 90°).
+    let mut pole_accum = vec![DVec3::ZERO; plate_count];
     let mut vel_weight = vec![0.0_f64; plate_count];
 
     for i in 0..n {
@@ -476,8 +477,8 @@ pub fn infer_tectonics_from_relief_masks(
                 // Vector pointing from plate i toward plate j across the boundary
                 let p_j = mesh.pos_dvec3(nbi);
                 let cross_dir = (p_j - p_i).normalize_or_zero();
-                // Convergent (d > 0): plate i moves toward plate j; Divergent (d < 0): moves away!
-                vel_accum[pi] += cross_dir * d;
+                // Convergent (d > 0): plate i moves toward plate j -> Euler pole contribution `p_i × cross_dir * d`
+                pole_accum[pi] += p_i.cross(cross_dir) * d;
                 vel_weight[pi] += d.abs();
             }
         }
@@ -508,24 +509,18 @@ pub fn infer_tectonics_from_relief_masks(
             PlateKind::Oceanic
         };
 
-        // Project desired tangent velocity onto tangent plane at centroid `c`
-        let raw_v = if vel_weight[pi] > 0.5 {
-            let v = vel_accum[pi] / vel_weight[pi];
-            v - c * c.dot(v)
+        let euler_pole = if vel_weight[pi] > 0.5 && pole_accum[pi].length_squared() > 1e-8 {
+            pole_accum[pi].normalize()
         } else {
             // Fallback smooth deterministic drift direction for unconstrained plates
             let rand_v = DVec3::new(next_f() - 0.5, next_f() - 0.5, next_f() - 0.5);
-            rand_v - c * c.dot(rand_v)
+            let tang_dir = (rand_v - c * c.dot(rand_v)).normalize_or_zero();
+            if tang_dir.length_squared() > 1e-8 {
+                c.cross(tang_dir).normalize_or_zero()
+            } else {
+                c.cross(c.any_orthonormal_vector()).normalize_or_zero()
+            }
         };
-        let tang_dir = if raw_v.length_squared() > 1e-8 {
-            raw_v.normalize()
-        } else {
-            c.any_orthonormal_vector()
-        };
-
-        // Convert tangent drift direction at centroid `c` into Euler rotation axis `axis = c × tang_dir`
-        // since `v = omega * (axis × c) = omega * ((c × tang_dir) × c) = omega * tang_dir`!
-        let euler_pole = c.cross(tang_dir).normalize_or_zero();
         let speed_cm_yr = (2.5 + 4.5 * (vel_weight[pi] / 40.0).min(1.0))
             * gen_cfg.drift_speed_scale as f64;
         // 1 cm/yr = 10 km/Ma -> angular speed rad/Ma = (speed_cm_yr * 10) / r_km

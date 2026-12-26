@@ -100,6 +100,7 @@ pub struct SystemBody {
     /// Semi-major axis around `parent_id` in AU (`0.0` for central star).
     pub orbit_distance_au: f64,
     /// Preferred UI display/edit unit for orbital distance (`km`, `miles`, or `AU`).
+    #[serde(default)]
     pub distance_unit: DistanceUnit,
     /// Orbital period around `parent_id` in Earth days.
     pub orbit_period_days: f64,
@@ -210,7 +211,7 @@ impl Default for StarSystem {
 impl StarSystem {
     /// Kepler's 3rd Law period (Earth days) for an orbit of radius `dist_au` around `parent_mass_solar`.
     pub fn kepler_period_days(parent_mass_solar: f64, dist_au: f64) -> f64 {
-        let m = parent_mass_solar.max(1e-8);
+        let m = parent_mass_solar.max(1e-12);
         let a = dist_au.max(1e-6);
         365.25636 * (a.powi(3) / m).sqrt()
     }
@@ -858,7 +859,7 @@ impl StarSystem {
                             id: 3,
                             name: "Helios Prime".to_owned(),
                             kind: SystemBodyKind::TerrestrialPlanet,
-                            parent_id: Some(1),
+                            parent_id: None,
                             simulable: true,
                             radius_km: 6_600.0,
                             mass_ref: 1.12,
@@ -1029,7 +1030,7 @@ impl StarSystem {
             return DVec3::ZERO;
         };
 
-        // Handle Trojan L4/L5 co-orbitals locked ±60° relative to host!
+        // Handle Trojan L4/L5 co-orbitals locked ±60° relative to host in the host's orbital plane!
         match b.co_orbital {
             CoOrbitalKind::TrojanL4 { host_id } | CoOrbitalKind::TrojanL5 { host_id } => {
                 if let Some(host) = self.body(host_id) {
@@ -1045,12 +1046,14 @@ impl StarSystem {
                         -1.0
                     };
                     let ang = sign * 60.0_f64.to_radians();
+                    let inc = host.inclination_deg.to_radians();
+                    // Host orbital plane normal for (cos θ, sin θ sin i, sin θ cos i) is (0, cos i, -sin i)
+                    let axis = DVec3::new(0.0, inc.cos(), -inc.sin()).normalize();
                     let (c, s) = (ang.cos(), ang.sin());
-                    let rot = DVec3::new(
-                        host_rel.x * c - host_rel.z * s,
-                        host_rel.y,
-                        host_rel.x * s + host_rel.z * c,
-                    );
+                    // Rodrigues rotation of `host_rel` around `axis` by `ang`
+                    let rot = host_rel * c
+                        + axis.cross(host_rel) * s
+                        + axis * (axis.dot(host_rel) * (1.0 - c));
                     return parent_pos + rot;
                 }
             }
@@ -1066,9 +1069,10 @@ impl StarSystem {
         let rel = if a <= 1e-9 || b.orbit_period_days <= 1e-6 {
             DVec3::ZERO
         } else {
-            let phase =
+            let mean_phase =
                 b.initial_phase_deg.to_radians() + (t_days / b.orbit_period_days) * TAU;
             let e = b.eccentricity.clamp(0.0, 0.75);
+            let phase = crate::orbit::solve_true_anomaly(mean_phase, e, 0.0);
             let r = a * (1.0 - e * e) / (1.0 + e * phase.cos()).max(0.15);
             let inc = b.inclination_deg.to_radians();
             DVec3::new(
@@ -1109,7 +1113,8 @@ impl StarSystem {
             return OrbitalSystem::default();
         };
 
-        // Determine nominal distance from the central star for target (if target is a moon, use parent planet's star distance!)
+        // Determine nominal distance from the central star/barycenter for target:
+        // Moons use their parent planet's distance; Trojans with 0 AU inherit their host's distance!
         let star_dist_au = match target.kind {
             SystemBodyKind::Moon => target
                 .parent_id
@@ -1117,11 +1122,34 @@ impl StarSystem {
                 .map(|p| p.orbit_distance_au)
                 .unwrap_or(1.0)
                 .max(0.05),
-            _ => target.orbit_distance_au.max(0.05),
+            _ => {
+                let raw = if target.orbit_distance_au <= 1e-6 {
+                    match target.co_orbital {
+                        CoOrbitalKind::TrojanL4 { host_id }
+                        | CoOrbitalKind::TrojanL5 { host_id } => self
+                            .body(host_id)
+                            .map(|h| h.orbit_distance_au)
+                            .unwrap_or(1.0),
+                        _ => target.orbit_distance_au,
+                    }
+                } else {
+                    target.orbit_distance_au
+                };
+                raw.max(0.05)
+            }
         };
 
         let mut lights = Vec::new();
         for s in self.bodies.iter().filter(|b| b.kind == SystemBodyKind::Star) {
+            // For close circumbinary stars (orbiting shared barycenter inside the planet's orbit),
+            // project their small physical separation into a realistic sky angular offset (few degrees)
+            // instead of placing twin suns 180° apart with zero night!
+            let sky_phase_deg = if s.orbit_distance_au > 1e-6 && s.orbit_distance_au < star_dist_au * 0.5 {
+                let proj = s.orbit_distance_au * s.initial_phase_deg.to_radians().cos();
+                (proj / star_dist_au).atan().to_degrees()
+            } else {
+                s.initial_phase_deg
+            };
             lights.push(LightSource {
                 name: s.name.clone(),
                 enabled: true,
@@ -1129,7 +1157,7 @@ impl StarSystem {
                 color_temp_k: s.color_temp_k.clamp(1800.0, 30_000.0),
                 distance_au: star_dist_au,
                 distance_unit: DistanceUnit::Au,
-                phase_offset_deg: s.initial_phase_deg,
+                phase_offset_deg: sky_phase_deg,
                 inclination_deg: s.inclination_deg,
             });
         }
@@ -1139,10 +1167,12 @@ impl StarSystem {
 
         let mut occluders = Vec::new();
         // 1. Target body's own planetary ring system
+        let ring_inner = target.ring_inner_alt_km.max(200.0);
+        let ring_outer = target.ring_outer_alt_km.max(ring_inner + 500.0);
         let mut ring = PlanetaryRing {
             enabled: target.has_rings,
-            inner_altitude_km: target.ring_inner_alt_km.max(200.0),
-            outer_altitude_km: target.ring_outer_alt_km.max(target.ring_inner_alt_km + 500.0),
+            inner_altitude_km: ring_inner,
+            outer_altitude_km: ring_outer,
             profile: RingBandProfile::generate(target.ring_preset, 128, target.id as u64 + 7),
             ..Default::default()
         };

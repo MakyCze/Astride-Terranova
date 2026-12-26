@@ -4,7 +4,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+
+/// Globally unique, strictly monotonic texture revision counter shared across all worlds,
+/// 3D globe GPU caches, and Creator Map Editor canvases so loading a new project or resetting
+/// a canvas can never collide (`1 == 1`) with an old GPU texture cache.
+pub fn next_global_tex_rev() -> u64 {
+    static NEXT_REV: AtomicU64 = AtomicU64::new(1);
+    NEXT_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 use crate::pixel_canvas::PixelMapCanvas;
 
@@ -623,6 +632,8 @@ pub struct PendingClimateJob {
     pub rx: Receiver<ClimateBuildOutput>,
     pub progress: Arc<ClimateProgressTracker>,
     pub started_at: std::time::Instant,
+    pub world_epoch: u64,
+    pub expected_cells: usize,
 }
 
 /// Result returned asynchronously when building a new world or switching mesh level (L5–L10).
@@ -872,6 +883,27 @@ impl WorldState {
             ..Default::default()
         };
         let empty_rgba = vec![0u8; PREVIEW_TEX_W * PREVIEW_TEX_H * 4];
+        let stations_init = if let Some(saved_st) = out.loaded_stations.filter(|v| !v.is_empty()) {
+            saved_st
+        } else if is_earth {
+            WeatherStation::earth_reference_stations()
+        } else {
+            vec![
+                WeatherStation {
+                    id: 1,
+                    name: "Northern Mid-Lat".to_owned(),
+                    pos_unit: unit_from_lat_lon(38.0_f64.to_radians(), 12.0_f64.to_radians()),
+                    color_rgb: [255, 210, 82],
+                },
+                WeatherStation {
+                    id: 2,
+                    name: "Subtropical Ring-Zone".to_owned(),
+                    pos_unit: unit_from_lat_lon(22.0_f64.to_radians(), -45.0_f64.to_radians()),
+                    color_rgb: [98, 224, 245],
+                },
+            ]
+        };
+        let first_station_id = stations_init.first().map(|s| s.id);
         let mut world = Self {
             simulation_mode: out.simulation_mode,
             mesh: out.mesh,
@@ -940,7 +972,7 @@ impl WorldState {
             cached_climograph: None,
             climograph_dirty: true,
             shared_weather_cloud_rgba: Arc::new(vec![0u8; CLOUD_TEX_W * CLOUD_TEX_H * 4]),
-            weather_cloud_rev: 0,
+            weather_cloud_rev: next_global_tex_rev(),
             scratch_cfg: out.scratch_cfg,
             brush,
             coastline_opts: out.coastline_opts,
@@ -954,27 +986,8 @@ impl WorldState {
             standalone_erosion_cfg: ErosionConfig::default(),
             gif_opts: GifExportOptions::default(),
             sunset_gif_cfg: SunsetGifConfig::default(),
-            stations: if let Some(saved_st) = out.loaded_stations.filter(|v| !v.is_empty()) {
-                saved_st
-            } else if is_earth {
-                WeatherStation::earth_reference_stations()
-            } else {
-                vec![
-                    WeatherStation {
-                        id: 1,
-                        name: "Northern Mid-Lat".to_owned(),
-                        pos_unit: unit_from_lat_lon(38.0_f64.to_radians(), 12.0_f64.to_radians()),
-                        color_rgb: [255, 210, 82],
-                    },
-                    WeatherStation {
-                        id: 2,
-                        name: "Subtropical Ring-Zone".to_owned(),
-                        pos_unit: unit_from_lat_lon(22.0_f64.to_radians(), -45.0_f64.to_radians()),
-                        color_rgb: [98, 224, 245],
-                    },
-                ]
-            },
-            selected_station_id: Some(1),
+            stations: stations_init,
+            selected_station_id: first_station_id,
             show_stations: true,
             cached_station_profile: None,
             solar_profile_dirty: true,
@@ -1030,7 +1043,7 @@ impl WorldState {
             shared_equirect_rgba: Arc::new(empty_rgba),
             mollweide_rgba: vec![0u8; PREVIEW_TEX_W * PREVIEW_TEX_H * 4],
             texture_dirty: true,
-            texture_revision: 0,
+            texture_revision: next_global_tex_rev(),
             ring_dirty: true,
             detail_tile_rgba: Vec::new(),
             detail_tile_uv: [0.0, 0.0, 1.0, 1.0],
@@ -1104,6 +1117,7 @@ impl WorldState {
         clim: AnnualClimate,
         lut: EquirectLut,
     ) -> (bool, Option<String>) {
+        self.reset_live_storm_cache();
         let yr_days = self.planet.year_length_earth_days.max(1.0);
         if clim.is_periodic_full_year {
             self.annual_climate = Some(clim);
@@ -1327,6 +1341,13 @@ impl WorldState {
         Some(name)
     }
 
+    /// Clears the cached Lagrangian storm state so the next Live Weather frame rebuilds cleanly
+    /// for a newly loaded `.awx` archive, newly simulated climate, or switched planet.
+    pub fn reset_live_storm_cache(&mut self) {
+        self.live_storm_cache.invalidate();
+        self.live_storm_snapshot.storms.clear();
+    }
+
     /// Updates the cached 60 FPS Lagrangian merging-cyclone & storm snapshot to the current live clock.
     pub fn refresh_live_storm_snapshot(&mut self) {
         let sim_day = if self.live_awx_playing || self.live_awx_runtime.is_some() {
@@ -1453,10 +1474,25 @@ impl WorldState {
     /// Switches cleanly to another body marked `simulable` in the active Star System, preserving
     /// the current world (including its weather state!) and initializing the target body on demand.
     pub fn switch_active_system_body(&mut self, target_id: u32) -> Result<String, String> {
+        self.switch_active_system_body_inner(target_id, false)
+    }
+
+    /// Replaces the attached Star System with a fresh preset, clearing stale cached secondary worlds
+    /// and reloading the active world even when `active_body_id` matches the previous numeric ID.
+    pub fn reload_star_system_active_body(&mut self, target_id: u32) -> Result<String, String> {
+        self.secondary_worlds.clear();
+        self.switch_active_system_body_inner(target_id, true)
+    }
+
+    fn switch_active_system_body_inner(
+        &mut self,
+        target_id: u32,
+        force_reload: bool,
+    ) -> Result<String, String> {
         let Some(mut sys) = self.star_system.take() else {
             return Err("No Star System attached to this project".to_owned());
         };
-        if sys.active_body_id == target_id {
+        if !force_reload && sys.active_body_id == target_id {
             self.star_system = Some(sys);
             return Ok("Already viewing that world".to_owned());
         }
@@ -1469,39 +1505,41 @@ impl WorldState {
             return Err(format!("'{}' is not marked as Simulable", target_body.name));
         }
 
-        // 1. Stash the outgoing active world into `secondary_worlds`
-        let old_id = sys.active_body_id;
-        if let Some(ob) = sys.body_mut(old_id) {
-            ob.planet_params = self.planet.clone();
-            ob.sync_body_from_planet_params();
-        }
-        let save_clim = self.annual_climate.as_ref().or(self.partial_climate.as_ref());
-        let (old_weather, old_stream_link) = if let Some(clim) = save_clim {
-            if clim.is_disk_streamed() {
-                (
-                    None,
-                    clim.stream_file_path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
-                )
-            } else {
-                (clim.to_archive_bytes().ok(), None)
+        // 1. Stash the outgoing active world into `secondary_worlds` (unless reloading a brand-new preset)
+        if !force_reload {
+            let old_id = sys.active_body_id;
+            if let Some(ob) = sys.body_mut(old_id) {
+                ob.planet_params = self.planet.clone();
+                ob.sync_body_from_planet_params();
             }
-        } else {
-            (None, None)
-        };
-        self.secondary_worlds.insert(
-            old_id,
-            SavedSecondaryWorld {
-                body_id: old_id,
-                simulation_mode: self.simulation_mode,
-                planet: self.planet.clone(),
-                orbit: self.orbit.clone(),
-                terrain: self.terrain.clone(),
-                weather_checkpoint_bytes: old_weather,
-                linked_weather_stream_path: old_stream_link,
-            },
-        );
+            let save_clim = self.annual_climate.as_ref().or(self.partial_climate.as_ref());
+            let (old_weather, old_stream_link) = if let Some(clim) = save_clim {
+                if clim.is_disk_streamed() {
+                    (
+                        None,
+                        clim.stream_file_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned()),
+                    )
+                } else {
+                    (clim.to_archive_bytes().ok(), None)
+                }
+            } else {
+                (None, None)
+            };
+            self.secondary_worlds.insert(
+                old_id,
+                SavedSecondaryWorld {
+                    body_id: old_id,
+                    simulation_mode: self.simulation_mode,
+                    planet: self.planet.clone(),
+                    orbit: self.orbit.clone(),
+                    terrain: self.terrain.clone(),
+                    weather_checkpoint_bytes: old_weather,
+                    linked_weather_stream_path: old_stream_link,
+                },
+            );
+        }
 
         // 2. Load stashed target world OR initialize it on-demand on first visit!
         let (new_planet, new_orbit, mut new_terrain, saved_wx, saved_stream_link) =
@@ -1566,6 +1604,10 @@ impl WorldState {
         self.climograph_dirty = true;
         self.weather_playing = false;
         self.orbit_playing = false;
+        self.live_awx_playing = false;
+        self.live_awx_runtime = None;
+        self.live_awx_path = None;
+        self.reset_live_storm_cache();
 
         // Restore linked .tnwxs weather stream OR embedded weather archive for this planet
         let restored_clim = saved_stream_link
@@ -1884,6 +1926,9 @@ pub struct AppModel {
     pub stellar_speed_days_per_s: f64,
     pub pending_job: Option<PendingJob>,
     pub pending_climate_job: Option<PendingClimateJob>,
+    /// Monotonic epoch incremented on world replacement/planet switch/level change so stale
+    /// background climate jobs can never overwrite a newly opened or switched world!
+    pub world_epoch: u64,
     pub status_message: String,
     pub status_is_error: bool,
     /// Keeps a steady VSync cadence to prevent Windows DWM MPO / VRR black-frame flashes.
@@ -1911,6 +1956,7 @@ impl AppModel {
             stellar_speed_days_per_s: 14.0,
             pending_job: None,
             pending_climate_job: None,
+            world_epoch: 1,
             status_message: "Welcome to Astride-Terranova — Create or open a world project."
                 .to_owned(),
             status_is_error: false,
@@ -2251,6 +2297,8 @@ impl AppModel {
             planned_n
         );
 
+        let expected_cells = mesh.cell_count();
+        let job_epoch = self.world_epoch;
         let (tx, rx) = mpsc::channel();
         let progress = ClimateProgressTracker::new();
         let worker_progress = progress.clone();
@@ -2345,6 +2393,8 @@ impl AppModel {
             rx,
             progress,
             started_at: std::time::Instant::now(),
+            world_epoch: job_epoch,
+            expected_cells,
         });
     }
 
@@ -2424,6 +2474,8 @@ impl AppModel {
             "Solving Weather Backwards from {painted_count} Painted Biome Cells [{mode_lbl}]..."
         );
 
+        let expected_cells = mesh.cell_count();
+        let job_epoch = self.world_epoch;
         let (tx, rx) = mpsc::channel();
         let progress = ClimateProgressTracker::new();
         let worker_progress = progress.clone();
@@ -2471,6 +2523,8 @@ impl AppModel {
             rx,
             progress,
             started_at: std::time::Instant::now(),
+            world_epoch: job_epoch,
+            expected_cells,
         });
     }
 
@@ -2478,10 +2532,17 @@ impl AppModel {
         let Some(ref job) = self.pending_climate_job else {
             return false;
         };
+        let job_epoch = job.world_epoch;
+        let job_expected_cells = job.expected_cells;
         match job.rx.try_recv() {
             Ok(out) => {
                 let mut final_status = out.status;
-                if !out.cancelled && out.climate.frame_count() > 0 {
+                let world_matches = job_epoch == self.world_epoch
+                    && self
+                        .world
+                        .as_ref()
+                        .is_some_and(|w| w.mesh.cell_count() == job_expected_cells);
+                if world_matches && !out.cancelled && out.climate.frame_count() > 0 {
                     if let Some(ref mut world) = self.world {
                         let was_inverse = out.inverse_report.is_some();
                         let was_full = out.hydrology.is_some() && out.cryosphere.is_some();
@@ -2494,12 +2555,18 @@ impl AppModel {
                             if let Some(hy) = out.hydrology {
                                 world.hydrology = Some(hy);
                                 world.show_rivers_and_lakes = true;
+                            } else {
+                                world.hydrology = None;
                             }
                             if let Some(cr) = out.cryosphere {
                                 world.cryosphere = Some(cr);
+                            } else {
+                                world.cryosphere = None;
                             }
                             if let Some(rep) = out.inverse_report {
                                 world.inverse_report = Some(rep);
+                            } else {
+                                world.inverse_report = None;
                             }
                             if let Some(bm) = out.biome_map {
                                 world.biome_map = Some(bm);
@@ -2527,6 +2594,9 @@ impl AppModel {
                         }
                         world.mark_dirty();
                     }
+                } else if !world_matches && !out.cancelled {
+                    final_status =
+                        "Discarded finished climate job from previous world/mesh.".to_owned();
                 }
                 self.pending_climate_job = None;
                 self.set_status(final_status, out.cancelled);
@@ -2706,6 +2776,12 @@ impl AppModel {
             world.secondary_worlds.values().cloned().collect();
         let scratch_cfg = world.scratch_cfg.clone();
         let coastline_opts = world.coastline_opts.clone();
+        let preserved_climate_cfg = world.climate_cfg.clone();
+        let preserved_stations = world.stations.clone();
+        let preserved_climate = world
+            .annual_climate
+            .clone()
+            .or_else(|| world.partial_climate.clone());
 
         let label = format!(
             "Resampling world to Geodesic L{} ({} cells)...",
@@ -2722,6 +2798,12 @@ impl AppModel {
                 .map(|tec| tec.resample_to_mesh(&old_mesh, &new_mesh, &planet, &mut new_terrain));
             segment_landmasses(&new_mesh, &planet, &mut new_terrain);
             let lut = new_mesh.build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+            let loaded_climate = preserved_climate.map(|clim| {
+                let clut = clim
+                    .sim_mesh
+                    .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
+                (clim, clut)
+            });
             let sim_mode = if new_level >= 7 {
                 SimulationMode::HighResBake
             } else {
@@ -2742,9 +2824,9 @@ impl AppModel {
                 orbit,
                 star_system,
                 secondary_worlds,
-                loaded_climate: None,
-                loaded_climate_cfg: None,
-                loaded_stations: None,
+                loaded_climate,
+                loaded_climate_cfg: Some(preserved_climate_cfg),
+                loaded_stations: Some(preserved_stations),
                 simulation_mode: sim_mode,
                 scratch_cfg,
                 coastline_opts,
@@ -2763,6 +2845,11 @@ impl AppModel {
         };
         match job.rx.try_recv() {
             Ok(Ok(out)) => {
+                // Invalidate any stale in-flight climate worker belonging to the outgoing world!
+                self.world_epoch = self.world_epoch.wrapping_add(1);
+                if let Some(ref cjob) = self.pending_climate_job {
+                    cjob.progress.request_cancel();
+                }
                 let status = out.status.clone();
                 // Preserve existing viewport preferences if upgrading an already-open world
                 let prev_view = self.world.as_ref().map(|w| {

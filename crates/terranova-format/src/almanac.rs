@@ -304,11 +304,14 @@ pub fn export_planetary_almanac_json(
             .iter()
             .map(|d| d.daylight_hours)
             .fold(0.0_f64, f64::max);
-        let ring_days = solar
+        let ring_samples = solar
             .days
             .iter()
             .filter(|d| d.ring_shadow_loss_frac > 0.05)
             .count();
+        let ring_days = ((ring_samples as f64 / solar.days.len().max(1) as f64)
+            * params.year_length_earth_days.max(1.0))
+        .round() as usize;
 
         let biome_name = biome_map
             .and_then(|bm| bm.biome_id.get(cell).copied())
@@ -484,13 +487,19 @@ pub fn export_weather_stations_csv(
                 if min_dl.is_finite() { min_dl } else { 0.0 },
                 max_dl,
             ));
+            let yr_days = params.year_length_earth_days.max(1.0) as f32;
+            let month_days = yr_days / 12.0;
             for m_idx in 0..12 {
-                if !cg.bins.is_empty() {
-                    let b = &cg.bins[(m_idx * cg.bins.len()) / 12];
-                    csv.push_str(&format!(",{:.2},{:.1}", b.air_temp_c, b.precip_mm));
-                } else {
-                    csv.push_str(",,");
+                // Integrate 2 evenly spaced samples per 1/12-year month so sum(m01..m12) matches annual_precip_mm!
+                let mut t_sum = 0.0_f32;
+                let mut p_day_sum = 0.0_f32;
+                for sub in 0..2 {
+                    let yf = ((m_idx as f64) + (sub as f64 + 0.5) * 0.5) / 12.0;
+                    let s = clim.sample_unit(st.pos_unit, yf);
+                    t_sum += s.air_temp_c;
+                    p_day_sum += s.precip_mm_day;
                 }
+                csv.push_str(&format!(",{:.2},{:.1}", t_sum * 0.5, (p_day_sum * 0.5) * month_days));
             }
             csv.push('\n');
         } else {

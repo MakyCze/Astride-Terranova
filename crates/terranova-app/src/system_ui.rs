@@ -67,10 +67,16 @@ pub fn draw_topdown_orrery(
         }
     }
 
-    // 2. Compute screen positions for all bodies (magnifying binary & moon offsets visually so they're legible!)
+    // 2. Compute screen positions in 2 passes (Stars & Planets first, then Moons) so a moon
+    //    listed before its parent planet still resolves its parent's exact screen coordinates!
     let mut screen_pos: Vec<(u32, Pos2, f32)> = Vec::with_capacity(sys.bodies.len());
-    for b in &sys.bodies {
-        let pos = match b.kind {
+    for pass in 0..2 {
+        for b in &sys.bodies {
+            let is_moon = b.kind == SystemBodyKind::Moon;
+            if (pass == 0 && is_moon) || (pass == 1 && !is_moon) {
+                continue;
+            }
+            let pos = match b.kind {
             SystemBodyKind::Star => {
                 if b.orbit_distance_au > 1e-4 && b.orbit_period_days > 1e-4 {
                     let ang = (b.initial_phase_deg.to_radians()
@@ -150,7 +156,8 @@ pub fn draw_topdown_orrery(
             SystemBodyKind::TerrestrialPlanet => 4.8,
             SystemBodyKind::Moon => 3.2,
         };
-        screen_pos.push((b.id, pos, dot_r));
+            screen_pos.push((b.id, pos, dot_r));
+        }
     }
 
     // 3. Render bodies, rings, simulable badges & labels
@@ -409,7 +416,22 @@ pub fn draw_star_system_editor(
         }
         if ui.small_button("+ Moon").clicked() {
             let id = sys.next_body_id();
-            let host = sys.active_body_id;
+            // Never parent a moon to a Star — prefer active body if non-star, else first non-star planet/giant
+            let host = sys
+                .body(sys.active_body_id)
+                .filter(|b| matches!(b.kind, SystemBodyKind::TerrestrialPlanet | SystemBodyKind::GasGiant))
+                .map(|b| b.id)
+                .or_else(|| {
+                    sys.bodies
+                        .iter()
+                        .find(|b| {
+                            matches!(
+                                b.kind,
+                                SystemBodyKind::TerrestrialPlanet | SystemBodyKind::GasGiant
+                            )
+                        })
+                        .map(|b| b.id)
+                });
             let mut pp = PlanetParams::default();
             pp.name = format!("Moon {id}");
             pp.diameter_km = 3_400.0;
@@ -417,7 +439,7 @@ pub fn draw_star_system_editor(
                 id,
                 name: format!("Moon {id}"),
                 kind: SystemBodyKind::Moon,
-                parent_id: Some(host),
+                parent_id: host,
                 simulable: false,
                 radius_km: 1_700.0,
                 mass_ref: 0.015,
@@ -808,6 +830,36 @@ pub fn draw_star_system_editor(
 
     if let Some(rm_id) = del_id {
         sys.bodies.retain(|b| b.id != rm_id);
+        let fallback_star = sys
+            .bodies
+            .iter()
+            .find(|b| b.kind == SystemBodyKind::Star)
+            .map(|b| b.id);
+        for b in &mut sys.bodies {
+            if b.parent_id == Some(rm_id) {
+                b.parent_id = if b.kind == SystemBodyKind::Moon {
+                    None
+                } else {
+                    fallback_star
+                };
+            }
+            match b.co_orbital {
+                CoOrbitalKind::BinaryBarycenter { partner_id, .. } if partner_id == rm_id => {
+                    b.co_orbital = CoOrbitalKind::None;
+                }
+                CoOrbitalKind::TrojanL4 { host_id } | CoOrbitalKind::TrojanL5 { host_id }
+                    if host_id == rm_id =>
+                {
+                    b.co_orbital = CoOrbitalKind::None;
+                }
+                _ => {}
+            }
+        }
+        if sys.active_body_id == rm_id {
+            if let Some(next_sim) = sys.bodies.iter().find(|b| b.simulable).map(|b| b.id) {
+                sys.active_body_id = next_sim;
+            }
+        }
         changed = true;
     }
     if changed {

@@ -273,7 +273,7 @@ fn step_ocean_ml(@builtin(global_invocation_id) gid: vec3<u32>) {
     let surf_albedo = water_albedo * (1.0 - ice_frac) + 0.76 * ice_frac;
 
     let sw_abs = max(sol.y, 0.0) * clamp(r_i.q4_flux.z, 0.22, 1.0) * (1.0 - surf_albedo);
-    let lw_down = max(r_i.q4_flux.y, 20.0);
+    let lw_down = max(r_i.q4_flux.y, 0.1);
 
     let w0u = s0.u03.x * 0.85;
     let w0v = s0.v03.x * 0.85;
@@ -297,7 +297,7 @@ fn step_ocean_ml(@builtin(global_invocation_id) gid: vec3<u32>) {
             let lw_up = 0.97 * SIGMA_SB * ts2 * ts2;
             let f_res = sw_abs + lw_down + offset_rad - lw_up - c_sh * (ts_k - t_air_k) + k_cond * (sea_freeze_k - ts_k);
             let df_dt = -4.0 * 0.97 * SIGMA_SB * ts2 * ts_k - c_sh - k_cond;
-            ts_k = clamp(ts_k - f_res / min(df_dt, -1.0), 60.0, sea_freeze_k + 40.0);
+            ts_k = clamp(ts_k - f_res / min(df_dt, -1.0), min(60.0, sea_freeze_k + 40.0), sea_freeze_k + 40.0);
         }
         let q_basal = max(t_adv - sea_freeze_c, 0.0) * (c_ml / (14.0 * 86400.0)) + 3.5;
         var dh_m: f32 = 0.0;
@@ -333,7 +333,7 @@ fn step_ocean_ml(@builtin(global_invocation_id) gid: vec3<u32>) {
         new_sst_c = t_out_c;
         new_ice_m = clamp(h_new, 0.0, 5.0);
     } else {
-        let ts_k = clamp(t_adv + 273.15, sea_freeze_k, 420.0);
+        let ts_k = clamp(t_adv + 273.15, sea_freeze_k, max(sea_freeze_k, 420.0));
         let ts2 = ts_k * ts_k;
         let lw_up = 0.97 * SIGMA_SB * ts2 * ts2;
         sh_w = rho_air * cp_air * 0.90e-3 * wspd * (ts_k - t_air_k);
@@ -544,7 +544,7 @@ fn step_land_moist(@builtin(global_invocation_id) gid: vec3<u32>) {
         if k == 0u { q_w = q_w + sh_w; }
         if has_vf && (k == 1u || k == 2u) { q_w = q_w + wf_z * 42.0; }
         var t_new = tk[k] + (q_w * inv_cp / layer_mass) * dt_p;
-        if k == 4u { t_new = clamp(t_new, 155.0, 320.0); }
+        if k == 4u { t_new = clamp(t_new, u.ocean1.y, u.ocean1.z); }
         tk[k] = clamp(t_new, 45.0, 560.0);
     }
 

@@ -320,11 +320,11 @@ pub fn classify_biomes_with_smoothing(
         .liquid_cycle
         .properties
         .freezing_point_c(params.effective_pressure_bar()) as f32;
-    let yr_days = params.year_length_earth_days.max(1.0) as f32;
+    const EARTH_YEAR_DAYS: f32 = 365.25;
 
-    // Sample ALL keyframes (up to 24 evenly spaced across the year) into 4 seasonal quarter means
+    // Sample ALL keyframes (4..=24 evenly spaced across the year) into 4 seasonal quarter means
     // so traveling baroclinic storms never produce random single-frame desert/rainforest artifacts!
-    let n_kf = climate.frame_count().clamp(1, 24);
+    let n_kf = climate.frame_count().clamp(4, 24);
     let sample_frames: Vec<(usize, _)> = (0..n_kf)
         .map(|k| {
             let yf = k as f64 / n_kf as f64;
@@ -356,7 +356,8 @@ pub fn classify_biomes_with_smoothing(
                     climate.sample_pair_unit(kf0, kf1, *ft, p_unit)
                 };
                 q_t[*q] += s.air_temp_c;
-                q_p[*q] += s.precip_mm_day * yr_days;
+                // Normalize precipitation to 365.25-day Earth-year mm/yr to match PET & Whittaker/Köppen thresholds
+                q_p[*q] += s.precip_mm_day * EARTH_YEAR_DAYS;
                 ins_sum += s.insolation_net_w_m2 / n_kf as f32;
                 max_sea_ice = max_sea_ice.max(s.sea_ice_m);
                 min_snow = min_snow.min(s.snow_depth_m);

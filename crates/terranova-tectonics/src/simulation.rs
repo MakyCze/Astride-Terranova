@@ -205,8 +205,9 @@ impl TectonicState {
                 if terrain.two_tone_mode {
                     crust_thickness_km[i] = (32.5 + 3.0 * nv).clamp(27.0, 42.0);
                 } else {
-                    // Invert Airy isostasy from existing elevation so pre-imported mountains keep deep roots!
-                    let rel_km = ((terrain.elevation_m[i] - sea) / 1000.0).clamp(-2.0, 18.0);
+                    // Invert Airy isostasy using the same `el_scale` as `relax_airy_isostasy` so pre-imported mountains keep deep roots!
+                    let el_scale = (params.max_elevation_m as f32 / 9_000.0).clamp(0.35, 3.0);
+                    let rel_km = ((terrain.elevation_m[i] - sea) / (1000.0 * el_scale)).clamp(-2.0, 18.0);
                     let buoy = 1.0 - (RHO_CONTINENTAL / RHO_MANTLE); // ~0.1818
                     crust_thickness_km[i] = (31.0 + rel_km / buoy).clamp(24.0, 78.0);
                 }
@@ -287,8 +288,11 @@ impl TectonicState {
         let drift_factor = 1.0 - lock;
         let preserve_coast = lock >= 0.85;
 
-        // 1. Semi-Lagrangian Spherical Plate Advection (active when coastline_lock < 1.0)
-        if drift_factor > 0.02 {
+        // 1. Hybrid Forward-Precedence + Same-Plate Semi-Lagrangian Spherical Plate Advection
+        //    - Forward push resolves convergent collisions (buoyant continents override oceanic plates!)
+        //    - Unclaimed divergent gaps keep their local plate ID and spawn fresh seafloor (age = 0, 7.5 km),
+        //      preventing opposing plates from swapping IDs across mid-ocean ridges!
+        if !preserve_coast && drift_factor > 0.02 {
             let adv_dt = (dt_ma * drift_factor) as f64;
             let plates_ref = &self.plates;
             let old_pid = &terrain.plate_id;
@@ -296,57 +300,102 @@ impl TectonicState {
             let old_thick = &self.crust_thickness_km;
             let old_age = &self.crust_age_ma;
             let old_el = &terrain.elevation_m;
+            let sea = params.sea_level_m as f32;
 
-            let advected: Vec<(u16, bool, f32, f32, f32)> = (0..n)
+            // Step 1a: Forward-project every cell along its plate's Euler rotation (parallel)
+            let forward_targets: Vec<usize> = (0..n)
                 .into_par_iter()
                 .map(|i| {
                     let pid = old_pid[i];
                     if pid == 0 || (pid as usize) > plates_ref.len() {
-                        return (pid, old_cont[i], old_thick[i], old_age[i], old_el[i]);
+                        return i;
                     }
                     let pl = &plates_ref[(pid - 1) as usize];
+                    let angle_rad = pl.angular_speed_deg_per_ma.to_radians() * adv_dt;
+                    let dst_p = rodrigues_rotate(
+                        mesh.pos_dvec3(i),
+                        pl.euler_pole.normalize_or_zero(),
+                        angle_rad,
+                    );
+                    mesh.locate_cell(dst_p)
+                })
+                .collect();
+
+            // Step 1b: Resolve collisions at each destination cell via buoyancy precedence
+            //          (Continental overrides Oceanic; thicker / younger buoyant crust wins ties)
+            let mut winner_src = vec![u32::MAX; n];
+            let mut winner_score = vec![f32::NEG_INFINITY; n];
+            for (src, &dst) in forward_targets.iter().enumerate() {
+                let pid = old_pid[src];
+                if pid == 0 || (pid as usize) > plates_ref.len() {
+                    continue;
+                }
+                let score = if old_cont[src] {
+                    1_000_000.0 + old_thick[src] * 100.0
+                } else {
+                    10_000.0 - old_age[src] * 10.0 + old_thick[src] * 50.0
+                };
+                if score > winner_score[dst] {
+                    winner_score[dst] = score;
+                    winner_src[dst] = src as u32;
+                }
+            }
+
+            // Step 1c: Smooth same-plate barycentric gather for claimed cells, seafloor spreading for gaps
+            let advected: Vec<(u16, bool, f32, f32, f32)> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let w_src = winner_src[i];
+                    if w_src == u32::MAX {
+                        // Divergent gap opening between separating plates -> keep local plate ID &
+                        // spawn fresh young mid-ocean ridge crust (NEVER swap across the ridge!)
+                        let pid = old_pid[i];
+                        return (pid, false, 7.5_f32, 0.0_f32, (sea - 2_450.0).max(params.min_bathymetry_m as f32));
+                    }
+                    let src_idx = w_src as usize;
+                    let win_pid = old_pid[src_idx];
+                    let pl = &plates_ref[(win_pid - 1) as usize];
                     let angle_rad = -pl.angular_speed_deg_per_ma.to_radians() * adv_dt;
                     let p = mesh.pos_dvec3(i);
                     let src_p = rodrigues_rotate(p, pl.euler_pole.normalize_or_zero(), angle_rad);
                     let ([i0, i1, i2], [w0, w1, w2]) = mesh.locate_barycentric(src_p);
-                    let nearest = if w0 >= w1 && w0 >= w2 {
-                        i0
-                    } else if w1 >= w2 {
-                        i1
+
+                    // Blend only vertices belonging to `win_pid` so boundaries stay razor-sharp
+                    let mut w_sum = 0.0_f64;
+                    let mut thick_acc = 0.0_f64;
+                    let mut age_acc = 0.0_f64;
+                    let mut el_acc = 0.0_f64;
+                    let mut cont_acc = 0.0_f64;
+                    for (vi, wi) in [(i0, w0), (i1, w1), (i2, w2)] {
+                        if old_pid[vi] == win_pid {
+                            w_sum += wi;
+                            thick_acc += old_thick[vi] as f64 * wi;
+                            age_acc += old_age[vi] as f64 * wi;
+                            el_acc += old_el[vi] as f64 * wi;
+                            if old_cont[vi] {
+                                cont_acc += wi;
+                            }
+                        }
+                    }
+
+                    let (thick, age, el, new_cont) = if w_sum > 0.25 {
+                        let inv = 1.0 / w_sum;
+                        (
+                            (thick_acc * inv) as f32,
+                            (age_acc * inv) as f32 + dt_ma,
+                            (el_acc * inv) as f32,
+                            old_cont[src_idx] || (cont_acc * inv) > 0.5,
+                        )
                     } else {
-                        i2
+                        (
+                            old_thick[src_idx],
+                            old_age[src_idx] + dt_ma,
+                            old_el[src_idx],
+                            old_cont[src_idx],
+                        )
                     };
 
-                    // Sample crustal properties smoothly; continental crust resists subduction (stays buoyant)
-                    let thick = (old_thick[i0] as f64 * w0
-                        + old_thick[i1] as f64 * w1
-                        + old_thick[i2] as f64 * w2) as f32;
-                    let age = (old_age[i0] as f64 * w0
-                        + old_age[i1] as f64 * w1
-                        + old_age[i2] as f64 * w2) as f32
-                        + dt_ma;
-                    let el = (old_el[i0] as f64 * w0
-                        + old_el[i1] as f64 * w1
-                        + old_el[i2] as f64 * w2) as f32;
-
-                    // Continents accrete rather than vanishing under oceanic plates
-                    let new_cont = if old_cont[nearest] {
-                        true
-                    } else {
-                        old_cont[i] && (w0 * (old_cont[i0] as u8 as f64)
-                            + w1 * (old_cont[i1] as u8 as f64)
-                            + w2 * (old_cont[i2] as u8 as f64))
-                            > 0.45
-                    };
-
-                    // Plate ID advects softly so continents carry their plate identity cleanly
-                    let new_pid = if old_pid[nearest] != 0 {
-                        old_pid[nearest]
-                    } else {
-                        pid
-                    };
-
-                    (new_pid, new_cont, thick, age.min(3500.0), el)
+                    (win_pid, new_cont, thick, age.min(3500.0), el)
                 })
                 .collect();
 
@@ -397,7 +446,13 @@ impl TectonicState {
                 self.crust_age_ma[i] = (self.crust_age_ma[i] * 0.15).min(2.0);
             }
             let min_t = if self.is_continental[i] { 20.0 } else { 5.0 };
-            let max_t = if self.is_continental[i] { 76.0 } else { 18.0 };
+            // Preserve volcanic island / seamount crust built by mantle hotspots (up to 68 km)
+            // instead of truncating oceanic crust back to 18 km on the next step!
+            let max_t = if self.is_continental[i] {
+                76.0
+            } else {
+                self.crust_thickness_km[i].max(20.0).min(68.0)
+            };
             self.crust_thickness_km[i] =
                 (self.crust_thickness_km[i] + belt_thick_delta_km[i]).clamp(min_t, max_t);
 
@@ -420,7 +475,8 @@ impl TectonicState {
                 if !hs.enabled {
                     continue;
                 }
-                let arc_r = (hs.radius_km / r_km).clamp(mesh.mean_arc_rad * 0.9, 0.35);
+                let arc_lo = (mesh.mean_arc_rad * 0.9).min(0.35);
+                let arc_r = (hs.radius_km / r_km).clamp(arc_lo, 0.35);
                 let cells = mesh.cells_within_arc(hs.pos_unit, arc_r);
                 for (ci, arc) in cells {
                     let u = (1.0 - (arc / arc_r) as f32).clamp(0.0, 1.0);
@@ -537,13 +593,35 @@ impl TectonicState {
                     }
                 }
                 BoundaryKind::OceanOceanSubduction => {
-                    // Deep trench + volcanic island arc
-                    thick_delta[i] = 1.4 * s * scale;
-                    elev_bias[i] = if self.boundary_stress[i] > 0.8 {
-                        1_400.0 * self.sim_cfg.uplift_scale
+                    // Older, denser oceanic slab subducts into deep trench; younger overriding slab builds volcanic island arc!
+                    let my_age = self.crust_age_ma[i];
+                    let my_pid = self.plates
+                        .iter()
+                        .find(|_| false)
+                        .map(|_| 0u16)
+                        .unwrap_or(0);
+                    let _ = my_pid;
+                    let mut opp_age_sum = 0.0_f32;
+                    let mut opp_cnt = 0.0_f32;
+                    for &nb in mesh.cell_neighbors(i) {
+                        let nbi = nb as usize;
+                        if (self.crust_age_ma[nbi] - my_age).abs() > 0.5 {
+                            opp_age_sum += self.crust_age_ma[nbi];
+                            opp_cnt += 1.0;
+                        }
+                    }
+                    let is_overriding = if opp_cnt > 0.5 {
+                        my_age < opp_age_sum / opp_cnt
                     } else {
-                        -2_400.0 * s * self.sim_cfg.uplift_scale
+                        (i & 1) == 0
                     };
+                    if is_overriding {
+                        thick_delta[i] = 1.8 * s * scale;
+                        elev_bias[i] = 1_450.0 * s * self.sim_cfg.uplift_scale;
+                    } else {
+                        thick_delta[i] = 0.4 * s * scale;
+                        elev_bias[i] = -2_600.0 * s * self.sim_cfg.uplift_scale;
+                    }
                 }
                 BoundaryKind::OceanOceanDivergent => {
                     // Mid-ocean spreading ridge: thermally buoyant elevated axial ridge
@@ -634,8 +712,9 @@ impl TectonicState {
                     let thermal_sub_m = -2_450.0 - 310.0 * age.sqrt();
                     let thick_boost_m = ((h_km - 7.0) * buoy_ocean * 1000.0).max(-1200.0);
                     let abyss_tex = (r_fac - 0.5) * 380.0;
+                    let oc_hi = (max_el * 0.45).max(min_bath - sea);
                     sea + (thermal_sub_m + thick_boost_m + dynamic_bias_m[i] + abyss_tex)
-                        .clamp(min_bath - sea, max_el * 0.45)
+                        .clamp((min_bath - sea).min(oc_hi), oc_hi)
                 };
 
                 let mut blended = terrain.elevation_m[i] * (1.0 - relax) + iso_m * relax;

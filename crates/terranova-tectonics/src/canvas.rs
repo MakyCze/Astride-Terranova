@@ -568,21 +568,25 @@ pub fn apply_brush(
         }
         BrushKind::RaiseTerrain => {
             terrain.two_tone_mode = false;
+            let has_liq = params.has_surface_liquid();
             let delta_scale = (max_el * 0.08).max(180.0) * strength;
             for &(idx, w) in &weighted {
                 terrain.elevation_m[idx] =
                     (terrain.elevation_m[idx] + delta_scale * w).clamp(min_bath, max_el);
-                terrain.land_mask[idx] = terrain.elevation_m[idx] >= sea_lvl;
+                terrain.land_mask[idx] = !has_liq || terrain.elevation_m[idx] >= sea_lvl;
             }
         }
         BrushKind::LowerTerrain => {
             terrain.two_tone_mode = false;
+            let has_liq = params.has_surface_liquid();
             let delta_scale = (max_el * 0.08).max(180.0) * strength;
             for &(idx, w) in &weighted {
                 let new_el = (terrain.elevation_m[idx] - delta_scale * w).clamp(min_bath, max_el);
                 terrain.elevation_m[idx] = new_el;
-                // Keep landlocked dry basins dry down to `min_dry_land_m`; below that or touching ocean becomes sea
-                if terrain.land_mask[idx] {
+                if !has_liq {
+                    terrain.land_mask[idx] = true;
+                } else if terrain.land_mask[idx] {
+                    // Keep landlocked dry basins dry down to `min_dry_land_m`; below that or touching ocean becomes sea
                     let touches_sea = mesh
                         .cell_neighbors(idx)
                         .iter()
@@ -595,14 +599,16 @@ pub fn apply_brush(
         }
         BrushKind::Flatten => {
             terrain.two_tone_mode = false;
+            let has_liq = params.has_surface_liquid();
             let target = brush.target_elevation_m.clamp(min_bath, max_el);
             for &(idx, w) in &weighted {
                 let ww = (w * strength).clamp(0.0, 1.0);
                 terrain.elevation_m[idx] = terrain.elevation_m[idx] * (1.0 - ww) + target * ww;
-                terrain.land_mask[idx] = terrain.elevation_m[idx] >= sea_lvl;
+                terrain.land_mask[idx] = !has_liq || terrain.elevation_m[idx] >= sea_lvl;
             }
         }
         BrushKind::Smooth => {
+            let has_liq = params.has_surface_liquid();
             let mut updates = Vec::with_capacity(weighted.len());
             for &(idx, w) in &weighted {
                 let ww = (w * strength * 0.65).clamp(0.0, 0.85);
@@ -618,12 +624,14 @@ pub fn apply_brush(
             for (idx, val) in updates {
                 terrain.elevation_m[idx] = val;
                 if !terrain.two_tone_mode {
-                    terrain.land_mask[idx] = val >= sea_lvl;
+                    terrain.land_mask[idx] = !has_liq || val >= sea_lvl;
                 }
             }
         }
         BrushKind::PaintBathymetry => {
             let target = brush.bathymetry_value.clamp(-1.0, 1.0);
+            let max_depth = (min_bath - sea_lvl).min(-200.0);
+            let mid_depth = (max_depth * 0.30).clamp(max_depth, -140.0);
             for &(idx, w) in &weighted {
                 let ww = (w * strength).clamp(0.0, 1.0);
                 if ww <= 0.01 {
@@ -632,15 +640,16 @@ pub fn apply_brush(
                 terrain.bathymetry_hint[idx] =
                     terrain.bathymetry_hint[idx] * (1.0 - ww) + target * ww;
                 if !terrain.land_mask[idx] {
-                    // Also nudge ocean floor depth immediately so the change is visible
+                    // Also nudge ocean floor depth immediately relative to `sea_lvl` without double-counting
                     let h = terrain.bathymetry_hint[idx];
                     let goal_depth = if h >= 0.0 {
-                        -2800.0 * (1.0 - h) + (-140.0) * h
+                        mid_depth * (1.0 - h) + (-140.0_f32.max(max_depth)) * h
                     } else {
-                        -2800.0 * (1.0 + h) + (min_bath * 0.88) * (-h)
+                        mid_depth * (1.0 + h) + (max_depth * 0.88) * (-h)
                     };
-                    terrain.elevation_m[idx] = terrain.elevation_m[idx] * (1.0 - ww * 0.6)
-                        + (sea_lvl + goal_depth) * (ww * 0.6);
+                    terrain.elevation_m[idx] = (terrain.elevation_m[idx] * (1.0 - ww * 0.6)
+                        + (sea_lvl + goal_depth) * (ww * 0.6))
+                        .clamp(min_bath, sea_lvl - 5.0);
                 }
             }
         }

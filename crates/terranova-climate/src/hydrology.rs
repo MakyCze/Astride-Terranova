@@ -140,7 +140,7 @@ impl HydrologyState {
 
 #[derive(Clone, Copy)]
 struct HeapCell {
-    elev: f32,
+    elev: f64,
     idx: usize,
 }
 
@@ -239,16 +239,18 @@ pub fn solve_hydrology(
 
     let r_m = params.radius_m();
     let r2_m2 = r_m * r_m;
-    let sec_per_year = (params.year_length_earth_days.max(1.0) * 86_400.0) as f64;
-    let yr_days_f = params.year_length_earth_days.max(1.0) as f32;
+    // Use 365.25-day Earth-year basis for mm/yr <-> m³/s so PET, Budyko-Turc AET, and lake evaporation
+    // stay physically exact on any planet regardless of orbital period (15d TidallyLocked to 1200d Titan)!
+    const EARTH_YEAR_DAYS: f32 = 365.25;
+    const EARTH_SEC_PER_YEAR: f64 = 365.25 * 86_400.0;
     let freeze_c = params
         .liquid_cycle
         .properties
         .freezing_point_c(params.effective_pressure_bar()) as f32;
 
-    // 1. Sample ALL keyframes (up to 24 evenly spaced across the year) binned into 4 seasonal
+    // 1. Sample ALL keyframes (4..=24 evenly spaced across the year) binned into 4 seasonal
     //    quarters so traveling baroclinic storms and monsoons average accurately without dry gaps!
-    let n_kf = climate.frame_count().clamp(1, 24);
+    let n_kf = climate.frame_count().clamp(4, 24);
     let sample_frames: Vec<(usize, _)> = (0..n_kf)
         .map(|k| {
             let yf = k as f64 / n_kf as f64;
@@ -280,7 +282,7 @@ pub fn solve_hydrology(
                 } else {
                     climate.sample_pair_unit(kf0, kf1, *ft, p_unit)
                 };
-                let pr_yr = smp.precip_mm_day * yr_days_f;
+                let pr_yr = smp.precip_mm_day * EARTH_YEAR_DAYS;
                 s_rain[*q] += pr_yr * (1.0 - smp.snow_frac);
                 s_snow[*q] += pr_yr * smp.snow_frac;
                 s_temp[*q] += smp.air_temp_c;
@@ -332,7 +334,7 @@ pub fn solve_hydrology(
                 raw_q_sum += rq;
             }
             // Normalize seasonal runoff so mean(q_local) == ann_runoff_mm exactly!
-            let mm_yr_to_m3s = (area_m2 * 0.001 / sec_per_year) as f32;
+            let mm_yr_to_m3s = (area_m2 * 0.001 / EARTH_SEC_PER_YEAR) as f32;
             if raw_q_sum > 1e-4 {
                 let scale = (ann_runoff_mm * 4.0 / raw_q_sum) * mm_yr_to_m3s;
                 for v in &mut q_local {
@@ -358,9 +360,10 @@ pub fn solve_hydrology(
     }
 
     // 2. Exact Priority-Flood (Barnes et al. 2014) from ocean cells inward!
-    // Computes depression-filled elevation `filled_elev`, exact spill paths, and identifies every depression.
+    // Uses f64 elevation with a fixed tiny per-hop epsilon (1e-6 m) so high plateaus (>2048 m)
+    // never lose f32 ULP precision and high-res L8–L10 meshes never accumulate phantom lakes.
     let mut visited = vec![false; n];
-    let mut filled_elev = terrain.elevation_m.clone();
+    let mut filled_elev: Vec<f64> = terrain.elevation_m.iter().map(|&e| e as f64).collect();
     let mut pf_receiver = vec![u32::MAX; n];
     let mut heap = BinaryHeap::with_capacity(n / 2 + 64);
 
@@ -368,7 +371,7 @@ pub fn solve_hydrology(
         if !terrain.land_mask[i] {
             visited[i] = true;
             heap.push(HeapCell {
-                elev: terrain.elevation_m[i],
+                elev: terrain.elevation_m[i] as f64,
                 idx: i,
             });
         }
@@ -383,12 +386,11 @@ pub fn solve_hydrology(
         }
         visited[min_i] = true;
         heap.push(HeapCell {
-            elev: terrain.elevation_m[min_i],
+            elev: terrain.elevation_m[min_i] as f64,
             idx: min_i,
         });
     }
 
-    let mut flat_eps_step = 0u32;
     while let Some(HeapCell { elev: cur_e, idx: u }) = heap.pop() {
         for &nb in mesh.cell_neighbors(u) {
             let v = nb as usize;
@@ -399,11 +401,10 @@ pub fn solve_hydrology(
             if !terrain.land_mask[v] {
                 continue;
             }
-            let ev = terrain.elevation_m[v];
+            let ev = terrain.elevation_m[v] as f64;
             if ev <= cur_e {
                 // Cell `v` sits inside a topological depression spilling out through `u`!
-                flat_eps_step = flat_eps_step.saturating_add(1);
-                let fill_e = cur_e + 1e-4 + (flat_eps_step as f32) * 1e-7;
+                let fill_e = cur_e + 1e-6_f64;
                 filled_elev[v] = fill_e;
                 pf_receiver[v] = u as u32;
                 heap.push(HeapCell {
@@ -452,7 +453,7 @@ pub fn solve_hydrology(
         if !terrain.land_mask[i] || dep_id[i] != 0 {
             continue;
         }
-        if filled_elev[i] - terrain.elevation_m[i] <= 1.5 {
+        if filled_elev[i] - (terrain.elevation_m[i] as f64) <= 1.5 {
             continue;
         }
         let id = (dep_cells.len() + 1) as u32;
@@ -469,7 +470,7 @@ pub fn solve_hydrology(
                 let v = nb as usize;
                 if terrain.land_mask[v]
                     && dep_id[v] == 0
-                    && filled_elev[v] - terrain.elevation_m[v] > 1.5
+                    && filled_elev[v] - (terrain.elevation_m[v] as f64) > 1.5
                 {
                     dep_id[v] = id;
                     queue.push_back(v);
@@ -477,7 +478,7 @@ pub fn solve_hydrology(
             }
         }
         dep_cells.push(cells);
-        dep_spill_elev.push(spill_e);
+        dep_spill_elev.push(spill_e as f32);
     }
 
     // Topological sort of all land cells from highest `filled_elev` to lowest
@@ -489,7 +490,7 @@ pub fn solve_hydrology(
     let mut q_pass1 = local_q_m3s.clone();
     let mut dep_inflow_m3s = vec![0.0_f32; dep_cells.len()];
     let mut dep_outlet_cell = vec![u32::MAX; dep_cells.len()];
-    let mut dep_outlet_elev = vec![f32::INFINITY; dep_cells.len()];
+    let mut dep_outlet_elev = vec![f64::INFINITY; dep_cells.len()];
     for &i in &land_order {
         let di = dep_id[i];
         let r = flow_receiver[i];
@@ -542,8 +543,8 @@ pub fn solve_hydrology(
         let mut cell_areas_km2: Vec<f64> = Vec::with_capacity(sorted.len());
         for &c in &sorted {
             let area_m2 = (mesh.cell_steradians[c] as f64) * r2_m2;
-            // Open-water lake evaporation ≈ 1.10 * PET
-            let evap_m3s = (pet_mm_yr[c] as f64 * 1.10 * 0.001 * area_m2) / sec_per_year;
+            // Open-water lake evaporation ≈ 1.10 * PET (mm per 365.25-day Earth year -> m³/s)
+            let evap_m3s = (pet_mm_yr[c] as f64 * 1.10 * 0.001 * area_m2) / EARTH_SEC_PER_YEAR;
             cell_evaps.push(evap_m3s);
             cell_areas_km2.push(area_m2 * 1e-6);
             total_spill_evap_m3s += evap_m3s;
@@ -600,25 +601,29 @@ pub fn solve_hydrology(
                 center_unit: center.normalize_or_zero(),
             });
         } else {
-            // CLOSED ENDORHEIC BASIN! Reroute depression cells inward to lowest pit (sink = u32::MAX)!
+            // CLOSED ENDORHEIC BASIN! Reroute depression cells inward to lowest pit (sink = u32::MAX)
+            // using a local Priority-Flood restricted to this connected depression so every receiver
+            // is strictly an adjacent neighbor along a cycle-free downhill spanning tree!
             endorheic_dep[d_idx] = true;
-            // Re-direct every cell inside this closed depression downhill toward `min_pit`
+            let target_dep = d_idx as u32 + 1;
             for &c in &sorted {
-                if c == min_pit {
-                    flow_receiver[c] = u32::MAX;
-                    continue;
-                }
-                let ec = terrain.elevation_m[c];
-                let mut best = min_pit as u32;
-                let mut best_e = ec;
-                for &nb in mesh.cell_neighbors(c) {
-                    let nbi = nb as usize;
-                    if dep_id[nbi] == (d_idx as u32 + 1) && terrain.elevation_m[nbi] < best_e {
-                        best_e = terrain.elevation_m[nbi];
-                        best = nb;
+                flow_receiver[c] = u32::MAX;
+            }
+            let mut local_heap = BinaryHeap::with_capacity(sorted.len());
+            local_heap.push(HeapCell {
+                elev: terrain.elevation_m[min_pit] as f64,
+                idx: min_pit,
+            });
+            while let Some(HeapCell { elev: ce, idx: u }) = local_heap.pop() {
+                for &nb in mesh.cell_neighbors(u) {
+                    let v = nb as usize;
+                    if v == min_pit || dep_id[v] != target_dep || flow_receiver[v] != u32::MAX {
+                        continue;
                     }
+                    flow_receiver[v] = u as u32;
+                    let ev = (terrain.elevation_m[v] as f64).max(ce + 1e-6_f64);
+                    local_heap.push(HeapCell { elev: ev, idx: v });
                 }
-                flow_receiver[c] = best;
             }
 
             // Solve exact equilibrium water surface where cumulative lake evaporation == q_in!
@@ -734,7 +739,8 @@ pub fn solve_hydrology(
     for i in 0..n {
         if lake_kind[i] == LakeKind::FreshwaterExorheic {
             let area_m2 = (mesh.cell_steradians[i] as f64) * r2_m2;
-            let evap_c = ((pet_mm_yr[i] as f64 * 1.15 * 0.001 * area_m2) / sec_per_year) as f32;
+            let evap_c =
+                ((pet_mm_yr[i] as f64 * 1.15 * 0.001 * area_m2) / EARTH_SEC_PER_YEAR) as f32;
             discharge_m3s[i] = (discharge_m3s[i] - evap_c * 0.5).max(0.0);
         }
     }
@@ -954,9 +960,9 @@ pub fn carve_river_valleys(
         let mut next = (terrain.elevation_m[i] - final_cut[i]).clamp(min_bath, max_el);
         if cfg.preserve_coastline {
             let floor = if terrain.elevation_m[i] < sea_lvl {
-                min_dry
+                min_dry.min(terrain.elevation_m[i])
             } else {
-                sea_lvl + 4.0
+                (sea_lvl + 4.0).min(terrain.elevation_m[i])
             };
             next = next.max(floor);
         }

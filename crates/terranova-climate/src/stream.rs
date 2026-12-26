@@ -314,9 +314,10 @@ impl StreamedClimateWriter {
         if kf.air_temp_q.len() != n {
             return Err("Streamed frame cell count mismatch".to_owned());
         }
-        // Avoid duplicating boundary frame if identical timestamp to last frame
+        // Enforce strict monotonic timestamps (skip duplicate boundary frames & out-of-order writes
+        // so O(log N) binary search in `keyframe_blend_at_day` always stays valid!)
         if let Some(last) = self.frame_index.last() {
-            if (last.sim_time_days - kf.sim_time_days).abs() < 1e-4 && self.frame_index.len() > 1 {
+            if kf.sim_time_days <= last.sim_time_days + 1e-5 {
                 return Ok(());
             }
         }
@@ -379,6 +380,9 @@ impl StreamedClimateWriter {
         sublimation_warning: bool,
         hadley_cells: u8,
     ) -> Result<AnnualClimate, String> {
+        if self.frame_index.is_empty() {
+            return Err("Cannot finish streamed weather archive with zero keyframes".to_owned());
+        }
         let n = self.cell_count;
         let nf = self.frame_index.len().max(1) as f64;
         let yr_days = params.year_length_earth_days.max(1.0);
@@ -528,7 +532,7 @@ impl StreamedClimateWriter {
 }
 
 struct StreamReaderInner {
-    file: File,
+    file: Option<File>,
     lru: VecDeque<(usize, Arc<ClimateKeyframe>)>,
     max_cached: usize,
 }
@@ -564,11 +568,19 @@ impl StreamedClimateReader {
             path,
             frame_index,
             inner: Mutex::new(StreamReaderInner {
-                file,
+                file: Some(file),
                 lru: VecDeque::with_capacity(max_cached.max(4)),
                 max_cached: max_cached.clamp(4, 256),
             }),
         })
+    }
+
+    /// Drops the underlying OS file handle (lazily reopened on next cache miss) so Windows can
+    /// replace the `.tnwxs` file in-place during checkpoint continuation.
+    pub fn release_file_handle(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.file = None;
+        }
     }
 
     pub fn frame_count(&self) -> usize {
@@ -581,7 +593,10 @@ impl StreamedClimateReader {
 
     /// Loads frame `idx` from the bounded LRU cache or pulls it directly from disk in O(1) seek time.
     pub fn get_frame(&self, idx: usize) -> Result<Arc<ClimateKeyframe>, String> {
-        let idx = idx.min(self.frame_index.len().saturating_sub(1));
+        if self.frame_index.is_empty() {
+            return Err("Streamed weather archive contains no frames".to_owned());
+        }
+        let idx = idx.min(self.frame_index.len() - 1);
         let mut guard = self
             .inner
             .lock()
@@ -594,15 +609,22 @@ impl StreamedClimateReader {
             return Ok(arc);
         }
 
+        if guard.file.is_none() {
+            let reopened = OpenOptions::new()
+                .read(true)
+                .open(&self.path)
+                .map_err(|e| format!("Failed to reopen streamed weather '{}': {e}", self.path.display()))?;
+            guard.file = Some(reopened);
+        }
         let meta = self.frame_index[idx];
-        guard
+        let file = guard
             .file
-            .seek(SeekFrom::Start(meta.offset))
+            .as_mut()
+            .ok_or_else(|| "Streamed weather file handle unavailable".to_owned())?;
+        file.seek(SeekFrom::Start(meta.offset))
             .map_err(|e| format!("Failed to seek frame {idx}: {e}"))?;
         let mut buf = vec![0u8; meta.compressed_len as usize];
-        guard
-            .file
-            .read_exact(&mut buf)
+        file.read_exact(&mut buf)
             .map_err(|e| format!("Failed to read frame {idx}: {e}"))?;
         let kf = Arc::new(decode_keyframe_compressed(&buf)?);
 

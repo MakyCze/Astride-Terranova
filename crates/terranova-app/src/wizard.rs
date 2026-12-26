@@ -526,6 +526,18 @@ fn draw_wizard_planet_column(ui: &mut egui::Ui, app: &mut AppModel) {
             });
         }
 
+        if app.draft.use_star_system {
+            let aid = app.draft.star_system.active_body_id;
+            if let Some(r) = app.draft.orbit.primary_ring().cloned() {
+                if let Some(b) = app.draft.star_system.body_mut(aid) {
+                    b.has_rings = r.enabled;
+                    b.ring_inner_alt_km = r.inner_altitude_km;
+                    b.ring_outer_alt_km = r.outer_altitude_km;
+                    b.ring_preset = app.draft.ring_preset;
+                }
+            }
+        }
+
         if !app.draft.use_star_system {
             ui.add_space(8.0);
             ui.separator();

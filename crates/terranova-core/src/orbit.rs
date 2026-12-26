@@ -309,21 +309,24 @@ impl PlanetaryRing {
                 DVec3::new(inc.sin() * node.sin(), inc.cos(), -inc.sin() * node.cos()).normalize()
             }
             RingReferenceFrame::InertialLocked => {
-                // Fixed in orbital ecliptic frame, rotated into the tilted planet equatorial frame.
+                // Fixed in orbital ecliptic frame, rotated into the tilted planet equatorial frame
+                // FIRST (around X by -axial_tilt), then precessed in longitude by `year_frac * TAU`
+                // so even 0°-inclination ecliptic rings sweep realistically across seasons!
                 let n_orb = DVec3::new(inc.sin() * node.sin(), inc.cos(), -inc.sin() * node.cos());
-                // Planet spin axis tilted by `axial_tilt_rad` around Z; as planet orbits, the inertial normal
-                // rotates relative to the subsolar meridian by `year_frac * TAU`.
-                let phi = year_frac * TAU;
-                let n_rot = DVec3::new(
-                    n_orb.x * phi.cos() + n_orb.z * phi.sin(),
-                    n_orb.y,
-                    -n_orb.x * phi.sin() + n_orb.z * phi.cos(),
-                );
-                // Rotate by -axial_tilt around X to bring orbital +Y into planet equatorial +Y
                 let ca = axial_tilt_rad.cos();
                 let sa = axial_tilt_rad.sin();
-                DVec3::new(n_rot.x, n_rot.y * ca + n_rot.z * sa, -n_rot.y * sa + n_rot.z * ca)
-                    .normalize()
+                let n_eq = DVec3::new(
+                    n_orb.x,
+                    n_orb.y * ca + n_orb.z * sa,
+                    -n_orb.y * sa + n_orb.z * ca,
+                );
+                let phi = year_frac * TAU;
+                DVec3::new(
+                    n_eq.x * phi.cos() + n_eq.z * phi.sin(),
+                    n_eq.y,
+                    -n_eq.x * phi.sin() + n_eq.z * phi.cos(),
+                )
+                .normalize()
             }
         }
     }
@@ -482,23 +485,26 @@ impl CompanionOccluder {
         let inc = self.inclination_deg.to_radians();
         let r_norm = self.orbital_distance_km / params.radius_km().max(1.0);
 
-        // Orbit in inertial equatorial plane rotated into planet-fixed frame by planetary spin
+        // Orbit in an orthonormal tilted inertial plane (remains a true circle even at 90° polar
+        // inclination, and declination depends only on orbital phase, never daily spin!), then
+        // rotate around +Y by -spin_angle into the planet-fixed equatorial frame.
+        let x_in = r_norm * orb_phase.cos();
+        let y_in = r_norm * orb_phase.sin() * inc.sin();
+        let z_in = r_norm * orb_phase.sin() * inc.cos();
+
         let spin_angle = if params.tidally_locked {
             0.0
         } else {
             let dir = if params.retrograde { -1.0 } else { 1.0 };
             dir * day_frac * TAU
         };
-        let phi = orb_phase - spin_angle;
-        DVec3::new(
-            r_norm * phi.cos() * inc.cos(),
-            r_norm * phi.sin() * inc.sin(),
-            r_norm * phi.sin() * inc.cos(),
-        )
+        let cs = spin_angle.cos();
+        let sn = spin_angle.sin();
+        DVec3::new(x_in * cs + z_in * sn, y_in, -x_in * sn + z_in * cs)
     }
 
     /// Computes eclipse transmittance `T in [0, 1]` cast by this companion body onto `surface_unit`
-    /// for star direction `sun_dir` (including realistic penumbral edge softening).
+    /// for star direction `sun_dir` (including realistic penumbral softening & annular transit depth).
     pub fn eclipse_transmittance(
         &self,
         surface_unit: DVec3,
@@ -518,17 +524,20 @@ impl CompanionOccluder {
         }
         let perp_dist = (to_comp - sun_dir * proj).length();
         let r_comp = self.radius_km / params.radius_km().max(1.0);
-        // Penumbra width from approximate solar angular half-angle (~0.27° = 0.0047 rad)
-        let penumbra = (proj * 0.0047).max(r_comp * 0.06);
-        let umbra_r = (r_comp - penumbra).max(0.0);
-        let outer_r = r_comp + penumbra;
+        // Projected solar disk radius at companion distance (solar angular half-angle ~0.27° = 0.0047 rad)
+        let r_sun = (proj * 0.0047).max(r_comp * 0.06);
+        let umbra_r = (r_comp - r_sun).max(0.0);
+        let outer_r = r_comp + r_sun;
+        // Maximum fractional solar disk blockage (total eclipse -> 0.98; tiny moon / annular transit -> (r_comp/r_sun)^2)
+        let max_block = ((r_comp / r_sun.max(1e-6)).powi(2)).min(0.98);
+        let min_t = 1.0 - max_block;
         if perp_dist >= outer_r {
             1.0
         } else if perp_dist <= umbra_r {
-            0.02
+            min_t
         } else {
             let t = ((perp_dist - umbra_r) / (outer_r - umbra_r).max(1e-6)).clamp(0.0, 1.0);
-            0.02 + 0.98 * (t * t * (3.0 - 2.0 * t))
+            min_t + max_block * (t * t * (3.0 - 2.0 * t))
         }
     }
 }
@@ -572,7 +581,9 @@ impl OrbitalSystem {
             0.0
         } else {
             let dir = if params.retrograde { 1.0 } else { -1.0 };
-            (dir * (day_frac - 0.5) * TAU).rem_euclid(TAU) - PI
+            // Maps day_frac = 0.5 (12:00 UTC) -> subsolar_base = 0.0 (local noon at lon = 0°),
+            // day_frac = 0.0 (00:00 UTC) -> subsolar_base = -PI (local midnight at lon = 0°).
+            (dir * (day_frac - 0.5) * TAU + PI).rem_euclid(TAU) - PI
         };
 
         for light in &self.lights {

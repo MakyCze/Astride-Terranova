@@ -1,4 +1,4 @@
-# Astride-Terranova v1.0.0
+# Astride-Terranova v1.0.1
 
 **Astride-Terranova** is a standalone Rust planetary geology, spherical plate tectonics, orbital insolation, hydrology, cryosphere, biome, and GPU-accelerated 5-layer climate studio built for **Project Astride** and fictional worldbuilding.
 

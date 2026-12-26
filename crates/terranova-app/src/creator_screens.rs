@@ -400,11 +400,13 @@ pub fn draw_altitude_bounds_editor(ui: &mut egui::Ui, p: &mut PlanetParams) -> b
                 .text("Highest Land Peak (m)"),
         )
         .changed();
+    let sea_lo = (p.min_bathymetry_m + 100.0).max(-2000.0).min(p.max_elevation_m - 100.0);
+    let sea_hi = (p.max_elevation_m - 100.0).min(2000.0).max(sea_lo);
     changed |= ui
-        .add(egui::Slider::new(&mut p.sea_level_m, -2000.0..=2000.0).text("Sea Level Datum (m)"))
+        .add(egui::Slider::new(&mut p.sea_level_m, sea_lo..=sea_hi).text("Sea Level Datum (m)"))
         .changed();
 
-    let dry_min_lim = p.min_bathymetry_m.max(-6000.0);
+    let dry_min_lim = p.min_bathymetry_m.max(-6000.0).min(p.sea_level_m);
     changed |= ui
         .add(
             egui::Slider::new(&mut p.min_dry_land_m, dry_min_lim..=p.sea_level_m)
@@ -454,14 +456,16 @@ pub fn draw_fullscreen_creator_map_editor(
         return None;
     };
 
-    // Keyboard Undo / Redo inside full-screen editor
-    ui.ctx().input(|i| {
-        if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
-            world.undo();
-        } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
-            world.redo();
-        }
-    });
+    // Keyboard Undo / Redo inside full-screen editor (disabled while typing inside a TextEdit)
+    if !ui.ctx().egui_wants_keyboard_input() {
+        ui.ctx().input(|i| {
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
+                world.undo();
+            } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
+                world.redo();
+            }
+        });
+    }
 
     // 1. Top Studio Header Bar
     egui::Panel::top("creator_ed_top")
@@ -1761,7 +1765,27 @@ pub fn draw_fullscreen_stellar_creator(ui: &mut egui::Ui, app: &mut AppModel) {
                     }
                     if ui.small_button("+ Moon").clicked() {
                         let id = sys.next_body_id();
-                        let host = app.stellar_selected_body_id;
+                        let host = sys
+                            .body(app.stellar_selected_body_id)
+                            .filter(|b| {
+                                matches!(
+                                    b.kind,
+                                    SystemBodyKind::TerrestrialPlanet | SystemBodyKind::GasGiant
+                                )
+                            })
+                            .map(|b| b.id)
+                            .or_else(|| {
+                                sys.bodies
+                                    .iter()
+                                    .find(|b| {
+                                        matches!(
+                                            b.kind,
+                                            SystemBodyKind::TerrestrialPlanet
+                                                | SystemBodyKind::GasGiant
+                                        )
+                                    })
+                                    .map(|b| b.id)
+                            });
                         let mut pp = PlanetParams::default();
                         pp.name = format!("Moon {id}");
                         pp.composition = PlanetComposition::LightRocky;
@@ -1771,7 +1795,7 @@ pub fn draw_fullscreen_stellar_creator(ui: &mut egui::Ui, app: &mut AppModel) {
                             id,
                             name: pp.name.clone(),
                             kind: SystemBodyKind::Moon,
-                            parent_id: Some(host),
+                            parent_id: host,
                             simulable: false,
                             radius_km: pp.radius_km(),
                             mass_ref: pp.mass_earth(),

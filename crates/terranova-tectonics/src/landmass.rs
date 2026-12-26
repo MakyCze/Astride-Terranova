@@ -189,7 +189,16 @@ pub fn apply_shoreline_to_landmass(
         if near_sea {
             coast_band.push(i);
             for &nb in mesh.cell_neighbors(i) {
-                coast_band.push(nb as usize);
+                let nbi = nb as usize;
+                coast_band.push(nbi);
+                // Expand 1 additional hop offshore so shelf modifiers like CoralReef tag nearshore reefs
+                if !terrain.land_mask[nbi] {
+                    for &nb2 in mesh.cell_neighbors(nbi) {
+                        if !terrain.land_mask[nb2 as usize] {
+                            coast_band.push(nb2 as usize);
+                        }
+                    }
+                }
             }
         }
     }

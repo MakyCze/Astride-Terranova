@@ -3286,7 +3286,7 @@ dependencies = [
 
 [[package]]
 name = "terranova-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "terranova-climate"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "flate2",
@@ -3318,7 +3318,7 @@ dependencies = [
 
 [[package]]
 name = "terranova-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flate2",
  "glam",
@@ -3329,7 +3329,7 @@ dependencies = [
 
 [[package]]
 name = "terranova-format"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flate2",
  "glam",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "terranova-tectonics"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "fastnoise-lite",
  "glam",

@@ -468,8 +468,9 @@ pub fn rebuild_preview_textures(state: &mut WorldState) {
 
                 let cell_l = lut.entries[y * w + xm].nearest as usize;
                 let cell_u = lut.entries[ym * w + x].nearest as usize;
-                let crossed_coast = is_land != terrain.land_mask[cell_l]
-                    || is_land != terrain.land_mask[cell_u];
+                let crossed_coast = has_liquid
+                    && (is_land != terrain.land_mask[cell_l]
+                        || is_land != terrain.land_mask[cell_u]);
                 if crossed_coast {
                     rgb = [
                         (rgb[0] as f32 * 0.55) as u8,
@@ -578,7 +579,7 @@ pub fn rebuild_preview_textures(state: &mut WorldState) {
             })
             .collect();
         state.shared_weather_cloud_rgba = Arc::new(cbuf);
-        state.weather_cloud_rev = state.weather_cloud_rev.wrapping_add(1);
+        state.weather_cloud_rev = crate::state::next_global_tex_rev();
     }
 
     if state.projection_2d == Projection2D::Mollweide {
@@ -608,7 +609,7 @@ pub fn rebuild_preview_textures(state: &mut WorldState) {
     }
 
     state.texture_dirty = false;
-    state.texture_revision = state.texture_revision.wrapping_add(1);
+    state.texture_revision = crate::state::next_global_tex_rev();
     state.detail_tile_rev = u64::MAX;
 }
 
@@ -1807,7 +1808,10 @@ pub fn show_2d_viewport(
         }
     }
 
-    // Left-click / drag to paint or select landmass
+    // Left-click / drag to paint, draw freehand jets, or select/inspect (non-painting clicks never wipe landmass names!)
+    let is_freehand_jet = state.brush.kind == terranova_tectonics::BrushKind::PlaceJetStream
+        && state.jet_draw_mode == crate::state::JetDrawMode::FreehandRibbon;
+    let is_stroke_tool = state.brush.kind.modifies_terrain() || is_freehand_jet;
     if !shift_held {
         let primary_down = response.dragged_by(egui::PointerButton::Primary)
             || response.clicked_by(egui::PointerButton::Primary);
@@ -1815,14 +1819,18 @@ pub fn show_2d_viewport(
             if let Some(pos) = response.interact_pointer_pos() {
                 if let Some(unit) = screen_to_unit_2d(pos, map_rect, state.projection_2d) {
                     let is_start = !state.stroke_in_progress;
-                    state.stroke_in_progress = true;
+                    if is_stroke_tool {
+                        state.stroke_in_progress = true;
+                    }
                     on_stroke(state, unit, is_start);
                 }
             }
-        } else if state.stroke_in_progress && !ui.input(|i| i.pointer.primary_down()) {
-            state.stroke_in_progress = false;
-            state.resegment_and_mark_dirty();
         }
+    }
+    // Always terminate an active stroke on pointer release even if Shift was pressed mid-stroke!
+    if state.stroke_in_progress && !ui.input(|i| i.pointer.primary_down()) {
+        state.stroke_in_progress = false;
+        state.resegment_and_mark_dirty();
     }
 
     let detail_badge = if state.detail_tile_active {
@@ -4176,7 +4184,7 @@ fn draw_live_storms_2d(painter: &egui::Painter, map_rect: Rect, state: &WorldSta
                     for j in 0..7 {
                         let t = j as f32 / 6.0;
                         let rad = r_eye + t * 8.5;
-                        let ang = a0 - st.spin_sign * t * 1.45;
+                        let ang = a0 + st.spin_sign * t * 1.45;
                         pts.push(pos + Vec2::new(ang.cos() * rad, -ang.sin() * rad));
                     }
                     painter.add(egui::Shape::line(pts, Stroke::new(1.8, base_col)));

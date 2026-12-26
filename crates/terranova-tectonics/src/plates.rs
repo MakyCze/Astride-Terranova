@@ -2,7 +2,6 @@
 //! domain-warped plate partitioning (from-scratch AND fitted onto pre-based terrain),
 //! and boundary kinematic classification.
 
-use std::collections::VecDeque;
 use std::f64::consts::TAU;
 
 use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
@@ -112,8 +111,8 @@ impl TectonicPlate {
     pub fn set_drift_azimuth_deg(&mut self, azimuth_deg: f64) {
         let p = self.seed_unit.normalize();
         let ref_up = if p.y.abs() < 0.95 { DVec3::Y } else { DVec3::X };
-        let east = ref_up.cross(p).normalize();
-        let north = p.cross(east).normalize();
+        let east = p.cross(ref_up).normalize();
+        let north = east.cross(p).normalize();
         let az = azimuth_deg.to_radians();
         let vel_dir = (north * az.cos() + east * az.sin()).normalize();
         // Since v = omega x p, choosing pole = p x v gives omega x p = (p x v) x p = v!
@@ -124,8 +123,8 @@ impl TectonicPlate {
     pub fn drift_azimuth_deg(&self) -> f64 {
         let p = self.seed_unit.normalize();
         let ref_up = if p.y.abs() < 0.95 { DVec3::Y } else { DVec3::X };
-        let east = ref_up.cross(p).normalize();
-        let north = p.cross(east).normalize();
+        let east = p.cross(ref_up).normalize();
+        let north = east.cross(p).normalize();
         let v = self.omega_rad_per_ma().cross(p);
         if v.length_squared() < 1e-18 {
             return 0.0;
@@ -313,17 +312,15 @@ pub fn partition_plates_on_prebased_terrain(
         }
     }
 
-    // 2. Seed oceanic plates using farthest-point sampling across ocean cells
+    // 2. Seed remaining plates via farthest-point sampling across ocean cells (or all cells on dry/all-land worlds!)
     let ocean_cells: Vec<usize> = (0..n).filter(|&i| !terrain.land_mask[i]).collect();
-    while plate_seeds.len() < target_count {
-        let sample_pool = if !ocean_cells.is_empty() {
-            &ocean_cells
-        } else {
-            break;
-        };
+    let all_cells: Vec<usize> = (0..n).collect();
+    let has_ocean = !ocean_cells.is_empty();
+    let sample_pool = if has_ocean { &ocean_cells } else { &all_cells };
+    while plate_seeds.len() < target_count && !sample_pool.is_empty() {
         let mut best_u = rng.next_unit_vec();
         let mut best_min_dist = -1.0_f64;
-        // Sample 64 random ocean candidates and pick the farthest from all existing seeds
+        // Sample 64 random candidates and pick the farthest from all existing seeds
         for _ in 0..64 {
             let ci = sample_pool[(rng.next_u64() as usize) % sample_pool.len()];
             let u = mesh.pos_dvec3(ci);
@@ -337,7 +334,15 @@ pub fn partition_plates_on_prebased_terrain(
             }
         }
         let idx = plate_seeds.len() + 1;
-        plate_seeds.push((best_u, PlateKind::Oceanic, format!("Oceanic Plate {idx}")));
+        if has_ocean {
+            plate_seeds.push((best_u, PlateKind::Oceanic, format!("Oceanic Plate {idx}")));
+        } else {
+            plate_seeds.push((
+                best_u,
+                PlateKind::Continental,
+                format!("Continental Plate {idx}"),
+            ));
+        }
     }
 
     // 3. Build plate structs with realistic Euler velocities
@@ -363,17 +368,28 @@ pub fn partition_plates_on_prebased_terrain(
         })
         .collect();
 
-    // 4. Grow plates outward via terrain-aware multi-source BFS (prefers keeping each landmass
-    //    unified while letting high mountain ridges / deep trenches act as natural boundary barriers!)
+    // 4. Grow plates outward via terrain-aware Dial's bucketed Dijkstra (mark on pop so mountain
+    //    ridges and deep trenches genuinely slow propagation and capture plate boundaries!)
     let mut plate_ids = vec![0u16; n];
-    let mut frontier: VecDeque<(usize, u16)> = VecDeque::with_capacity(n / 2);
+    let mut seeded = vec![false; n];
+    let mut buckets: Vec<Vec<(usize, u16)>> = vec![Vec::new(); 16];
 
-    // Seed each plate at its nearest cell
+    // Seed each plate at its nearest unclaimed cell (preventing empty ghost plates on seed collisions!)
     for pl in &plates {
-        let c = mesh.locate_cell(pl.seed_unit);
-        if plate_ids[c] == 0 {
-            plate_ids[c] = pl.id;
-            frontier.push_back((c, pl.id));
+        let mut c = mesh.locate_cell(pl.seed_unit);
+        if seeded[c] {
+            if let Some(alt) = mesh
+                .cell_neighbors(c)
+                .iter()
+                .map(|&nb| nb as usize)
+                .find(|&nbi| !seeded[nbi])
+            {
+                c = alt;
+            }
+        }
+        if !seeded[c] {
+            seeded[c] = true;
+            buckets[0].push((c, pl.id));
         }
     }
 
@@ -388,16 +404,10 @@ pub fn partition_plates_on_prebased_terrain(
     let max_el = params.max_elevation_m.max(1000.0) as f32;
     let use_ridge_barrier = !terrain.two_tone_mode;
 
-    // Multi-queue bucketed BFS (0..15 cost buckets) so boundaries bend along mountains/coasts
-    let mut buckets: Vec<Vec<(usize, u16)>> = vec![Vec::new(); 16];
-    while let Some((c, pid)) = frontier.pop_front() {
-        buckets[0].push((c, pid));
-    }
-
     let mut remaining = n;
     let mut cur_bucket = 0usize;
     let mut guard = 0usize;
-    while remaining > 0 && guard < n * 20 {
+    while remaining > 0 && guard < n * 24 {
         guard += 1;
         if buckets[cur_bucket].is_empty() {
             cur_bucket = (cur_bucket + 1) % 16;
@@ -408,6 +418,11 @@ pub fn partition_plates_on_prebased_terrain(
         }
         let batch = std::mem::take(&mut buckets[cur_bucket]);
         for (c, pid) in batch {
+            if plate_ids[c] != 0 {
+                continue;
+            }
+            plate_ids[c] = pid;
+            remaining = remaining.saturating_sub(1);
             let pl_is_cont = plates[(pid - 1) as usize].kind == PlateKind::Continental;
             for &nb in mesh.cell_neighbors(c) {
                 let nbi = nb as usize;
@@ -432,8 +447,6 @@ pub fn partition_plates_on_prebased_terrain(
                     }
                 }
 
-                plate_ids[nbi] = pid;
-                remaining = remaining.saturating_sub(1);
                 let dst = (cur_bucket + (step_cost.round() as usize).clamp(1, 14)) % 16;
                 buckets[dst].push((nbi, pid));
             }

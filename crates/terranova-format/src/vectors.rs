@@ -139,20 +139,39 @@ fn chain_segments(segs: &[(DVec3, DVec3)]) -> Vec<Vec<DVec3>> {
     lines
 }
 
-/// Splits a spherical polyline into antimeridian-safe `(lon_deg, lat_deg)` runs (no wraparound spikes!).
+/// Splits a spherical polyline into antimeridian-safe `(lon_deg, lat_deg)` runs,
+/// clipping and interpolating cleanly at `±180°` so coastlines, rivers, and plates have zero gaps!
 fn split_lon_lat_runs(pts: &[DVec3]) -> Vec<Vec<(f64, f64)>> {
     let mut runs = Vec::new();
     let mut cur: Vec<(f64, f64)> = Vec::new();
     for &p in pts {
         let (lat, lon) = lat_lon_from_unit(p);
         let ll = (lon.to_degrees(), lat.to_degrees());
-        if let Some(&(prev_lon, _)) = cur.last() {
-            if (ll.0 - prev_lon).abs() > 120.0 {
+        if let Some(&(prev_lon, prev_lat)) = cur.last() {
+            let dlon = ll.0 - prev_lon;
+            if dlon.abs() > 180.0 {
+                // Unwrap across the ±180° antimeridian and linearly interpolate crossing latitude
+                let (edge_out, edge_in, unwrapped_lon) = if dlon > 180.0 {
+                    // Crossed westward: prev_lon near -180°, ll.0 near +180°
+                    (-180.0_f64, 180.0_f64, ll.0 - 360.0)
+                } else {
+                    // Crossed eastward: prev_lon near +180°, ll.0 near -180°
+                    (180.0_f64, -180.0_f64, ll.0 + 360.0)
+                };
+                let denom = unwrapped_lon - prev_lon;
+                let t = if denom.abs() > 1e-9 {
+                    ((edge_out - prev_lon) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let lat_cross = prev_lat + (ll.1 - prev_lat) * t;
+                cur.push((edge_out, lat_cross));
                 if cur.len() >= 2 {
                     runs.push(std::mem::take(&mut cur));
                 } else {
                     cur.clear();
                 }
+                cur.push((edge_in, lat_cross));
             }
         }
         cur.push(ll);
@@ -203,13 +222,14 @@ fn extract_river_chains(
                 continue;
             }
             let mut pts = vec![mesh.pos_dvec3(start)];
-            let mut max_ord = hydro.strahler_order[start];
+            let cur_ord = hydro.strahler_order[start];
             let mut max_q = hydro.discharge_m3s[start];
             let endo = hydro.basin_is_endorheic[start];
 
             let mut cur = start;
             let mut guard = 0usize;
-            while guard < 2048 {
+            let max_hops = n.max(2048);
+            while guard < max_hops {
                 guard += 1;
                 visited[cur] = true;
                 let nxt = hydro.flow_receiver[cur];
@@ -218,17 +238,18 @@ fn extract_river_chains(
                 }
                 let ni = nxt as usize;
                 pts.push(mesh.pos_dvec3(ni));
-                max_ord = max_ord.max(hydro.strahler_order[ni]);
-                max_q = max_q.max(hydro.discharge_m3s[ni]);
-                if visited[ni] || hydro.strahler_order[ni] < min_strahler {
+                // Break cleanly at Strahler order confluences (sharing the junction vertex so
+                // geometry stays connected while small tributaries keep their true order/width!)
+                if visited[ni] || hydro.strahler_order[ni] != cur_ord {
                     break;
                 }
+                max_q = max_q.max(hydro.discharge_m3s[ni]);
                 cur = ni;
             }
             if pts.len() >= 2 {
                 chains.push(RiverChain {
                     pts,
-                    strahler: max_ord,
+                    strahler: cur_ord,
                     discharge_m3s: max_q,
                     endorheic: endo,
                 });

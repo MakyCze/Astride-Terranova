@@ -780,19 +780,21 @@ pub fn show_3d_viewport(
         }
     }
 
-    // Orbit with Right-drag, Middle-drag, Shift+Left-drag, OR Left-drag when in Select tool
+    // Orbit with Right-drag, Middle-drag, Shift+Left-drag, OR Left-drag when not using a paint/freehand-jet tool
+    let is_freehand_jet = state.brush.kind == terranova_tectonics::BrushKind::PlaceJetStream
+        && state.jet_draw_mode == crate::state::JetDrawMode::FreehandRibbon;
+    let is_drag_tool = state.brush.kind.modifies_terrain() || is_freehand_jet;
     let orbit_drag = response.dragged_by(egui::PointerButton::Secondary)
         || response.dragged_by(egui::PointerButton::Middle)
         || (shift_held && response.dragged_by(egui::PointerButton::Primary))
-        || (!state.brush.kind.modifies_terrain()
-            && response.dragged_by(egui::PointerButton::Primary));
+        || (!is_drag_tool && response.dragged_by(egui::PointerButton::Primary));
     if orbit_drag {
         let d = response.drag_delta();
         state.globe_yaw += d.x * 0.008;
         state.globe_pitch = (state.globe_pitch + d.y * 0.008).clamp(-1.50, 1.50);
     }
 
-    // Hover & direct 3D painting
+    // Hover & direct 3D painting / freehand jet sketching
     if let Some(pos) = response.hover_pos() {
         if let Some(unit) = screen_to_unit_3d(
             pos,
@@ -807,11 +809,10 @@ pub fn show_3d_viewport(
     }
 
     if !shift_held {
-        let paint_drag = state.brush.kind.modifies_terrain()
+        let paint_drag = is_drag_tool
             && (response.dragged_by(egui::PointerButton::Primary)
                 || response.clicked_by(egui::PointerButton::Primary));
-        let select_click = !state.brush.kind.modifies_terrain()
-            && response.clicked_by(egui::PointerButton::Primary);
+        let select_click = !is_drag_tool && response.clicked_by(egui::PointerButton::Primary);
         if paint_drag || select_click {
             if let Some(pos) = response.interact_pointer_pos() {
                 if let Some(unit) = screen_to_unit_3d(
@@ -826,10 +827,11 @@ pub fn show_3d_viewport(
                     on_stroke(state, unit, is_start);
                 }
             }
-        } else if state.stroke_in_progress && !ui.input(|i| i.pointer.primary_down()) {
-            state.stroke_in_progress = false;
-            state.resegment_and_mark_dirty();
         }
+    }
+    if state.stroke_in_progress && !ui.input(|i| i.pointer.primary_down()) {
+        state.stroke_in_progress = false;
+        state.resegment_and_mark_dirty();
     }
 
     // Assemble uniforms & optional ring texture update

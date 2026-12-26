@@ -399,8 +399,10 @@ impl PlanetTerrain {
                 let is_land = if self.two_tone_mode {
                     self.land_mask[nearest]
                 } else {
-                    // Preserve below-sea-level dry depressions via nearest mask if elevation < sea_level
-                    el >= sea_level_m || self.land_mask[nearest]
+                    // Preserve enclosed below-sea-level dry basins (all 3 enclosing coarse cells are land)
+                    // without turning underwater coastal slopes into blocky land staircases!
+                    el >= sea_level_m
+                        || (self.land_mask[i0] && self.land_mask[i1] && self.land_mask[i2])
                 };
                 (el, bath, lock, sm, pid, bio, rel, is_land)
             })

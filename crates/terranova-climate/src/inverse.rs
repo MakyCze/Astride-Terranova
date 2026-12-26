@@ -116,7 +116,9 @@ fn extract_painted_patches(
             area_sr += mesh.cell_steradians[c] as f64;
         }
         let area_km2 = area_sr * r_km * r_km;
-        let radius_km = ((area_km2 / std::f64::consts::PI).sqrt() * 1.15).clamp(180.0, r_km * 0.75);
+        let max_patch_r = (r_km * 0.75).max(20.0);
+        let radius_km = ((area_km2 / std::f64::consts::PI).sqrt() * 1.15)
+            .clamp(180.0_f64.min(max_patch_r), max_patch_r);
         patches.push(PaintedPatch {
             override_code: ov,
             name,
@@ -129,11 +131,12 @@ fn extract_painted_patches(
     patches
 }
 
-/// Evaluates mean `(air_temp_c, annual_precip_mm)` over a slice of world-mesh cells.
+/// Evaluates mean `(air_temp_c, annual_precip_mm_earth_yr)` over a slice of world-mesh cells.
 fn evaluate_patch_climate(
     mesh: &GeodesicMesh,
     climate: &AnnualClimate,
     cells: &[usize],
+    yr_norm: f32,
 ) -> (f32, f32) {
     if cells.is_empty() {
         return (15.0, 800.0);
@@ -147,7 +150,7 @@ fn evaluate_patch_climate(
             climate.sim_mesh.locate_cell(mesh.pos_dvec3(c))
         };
         sum_t += climate.mean_air_temp_c[sc] as f64;
-        sum_p += climate.annual_precip_mm[sc] as f64;
+        sum_p += (climate.annual_precip_mm[sc] * yr_norm) as f64;
     }
     let inv = 1.0 / cells.len() as f64;
     ((sum_t * inv) as f32, (sum_p * inv) as f32)
@@ -239,8 +242,9 @@ pub fn solve_backward_biome_climate(
     let mut sum_dp_rel = 0.0_f64;
     let mut patch_res: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(patches.len());
 
+    let yr_norm = (365.25 / params.year_length_earth_days.max(1.0)) as f32;
     for p in &patches {
-        let (act_t, act_p) = evaluate_patch_climate(world_mesh, &baseline, &p.cells);
+        let (act_t, act_p) = evaluate_patch_climate(world_mesh, &baseline, &p.cells, yr_norm);
         let dt = p.env.temp_residual_c(act_t);
         let dp = p.env.precip_residual_mm(act_p);
         let w = p.cells.len() as f64;
@@ -300,12 +304,13 @@ pub fn solve_backward_biome_climate(
             }
             if let Some(oc_unit) = best_oc {
                 let sst_delta = rem_dt.clamp(-5.5, 5.5);
-                tuned_forcing.temp_sources.push(ForcedTemperatureSource {
+                    let max_r = (r_km * 0.55).max(20.0);
+                    tuned_forcing.temp_sources.push(ForcedTemperatureSource {
                     name: format!("InvSST_{}_{}", p.override_code, pi),
                     enabled: true,
                     layer: TempSourceLayer::Sea,
                     center_unit: oc_unit,
-                    radius_km: (p.radius_km * 1.15).clamp(250.0, r_km * 0.55),
+                    radius_km: (p.radius_km * 1.15).clamp(250.0_f64.min(max_r), max_r),
                     mode: TempSourceMode::Static {
                         target_temp_c: (act_t + sst_delta).clamp(-2.0, 34.0),
                     },
@@ -318,12 +323,14 @@ pub fn solve_backward_biome_climate(
         if enforcement > 0.02 {
             if rem_dt.abs() > 1.8 {
                 let target_t = act_t + rem_dt * enforcement;
+                let max_r = (r_km * 0.65).max(20.0);
+                let eff_r = (p.radius_km * 1.05).clamp(200.0_f64.min(max_r), max_r);
                 tuned_forcing.temp_sources.push(ForcedTemperatureSource {
                     name: format!("InvAir_{}_{}", p.override_code, pi),
                     enabled: true,
                     layer: TempSourceLayer::Air,
                     center_unit: p.center_unit,
-                    radius_km: (p.radius_km * 1.05).clamp(200.0, r_km * 0.65),
+                    radius_km: eff_r,
                     mode: TempSourceMode::Static {
                         target_temp_c: target_t.clamp(-65.0, 52.0),
                     },
@@ -333,7 +340,7 @@ pub fn solve_backward_biome_climate(
                     enabled: true,
                     layer: TempSourceLayer::Surface,
                     center_unit: p.center_unit,
-                    radius_km: (p.radius_km * 1.05).clamp(200.0, r_km * 0.65),
+                    radius_km: eff_r,
                     mode: TempSourceMode::Static {
                         target_temp_c: target_t.clamp(-65.0, 52.0),
                     },
@@ -347,12 +354,13 @@ pub fn solve_backward_biome_climate(
                     VerticalForcingDir::Downdraft
                 };
                 let str_mag = ((rem_dp.abs() / 700.0).clamp(0.4, 3.2) * enforcement).clamp(0.2, 3.2);
+                let max_r = (r_km * 0.65).max(20.0);
                 tuned_forcing.vertical_zones.push(ForcedVerticalAirZone {
                     name: format!("InvVert_{}_{}", p.override_code, pi),
                     enabled: true,
                     direction: dir,
                     center_unit: p.center_unit,
-                    radius_km: (p.radius_km * 1.10).clamp(220.0, r_km * 0.65),
+                    radius_km: (p.radius_km * 1.10).clamp(220.0_f64.min(max_r), max_r),
                     strength: str_mag,
                     swirl_override_rad_s: None,
                 });
@@ -400,6 +408,7 @@ pub fn solve_backward_biome_climate(
         let mut pinned_painted = vec![false; sn];
         let mut sim_seen: HashMap<usize, (f32, f32, f32, u32)> = HashMap::new();
         let yr_days_f = params.year_length_earth_days.max(1.0) as f32;
+        const EARTH_YEAR_DAYS: f32 = 365.25;
 
         for p in &patches {
             for &c in &p.cells {
@@ -409,7 +418,7 @@ pub fn solve_backward_biome_climate(
                     final_clim.sim_mesh.locate_cell(world_mesh.pos_dvec3(c))
                 };
                 let cur_t = final_clim.mean_air_temp_c[sc];
-                let cur_p = final_clim.annual_precip_mm[sc];
+                let cur_p = final_clim.annual_precip_mm[sc] * yr_norm;
 
                 let dt_raw = p.env.temp_residual_c(cur_t);
                 // Aim slightly inside the envelope interior so rounding stays safely inside target!
@@ -429,7 +438,7 @@ pub fn solve_backward_biome_climate(
                         (1.0 + (m_raw - 1.0) * enforcement, 0.0)
                     } else {
                         let add_yr = (target_p - cur_p).max(0.0) * enforcement;
-                        (1.0, add_yr / yr_days_f)
+                        (1.0, add_yr / EARTH_YEAR_DAYS)
                     }
                 } else if dp < 0.0 {
                     let target_p = (p.env.precip_max_mm * 0.65).max(12.0);
@@ -502,23 +511,41 @@ pub fn solve_backward_biome_climate(
         }
         final_clim.keyframes = updated_kfs;
 
-        // Refresh annual summary caches (`mean_air_temp_c`, `annual_precip_mm`, etc.)
+        // Refresh annual summary caches (`mean/min/max_air_temp_c`, `annual_precip_mm`, global means)
         let kf_n = final_clim.keyframes.len().max(1) as f32;
         final_clim.mean_air_temp_c.fill(0.0);
+        final_clim.min_air_temp_c.fill(f32::INFINITY);
+        final_clim.max_air_temp_c.fill(f32::NEG_INFINITY);
         final_clim.annual_precip_mm.fill(0.0);
         for kf in &final_clim.keyframes {
             for i in 0..sn {
-                final_clim.mean_air_temp_c[i] += kf.air_temp_c(i) / kf_n;
+                let tc = kf.air_temp_c(i);
+                final_clim.mean_air_temp_c[i] += tc / kf_n;
+                if tc < final_clim.min_air_temp_c[i] {
+                    final_clim.min_air_temp_c[i] = tc;
+                }
+                if tc > final_clim.max_air_temp_c[i] {
+                    final_clim.max_air_temp_c[i] = tc;
+                }
                 final_clim.annual_precip_mm[i] += (kf.precip_mm_day(i) / kf_n) * yr_days_f;
             }
         }
+        let mut t_sum = 0.0_f64;
+        let mut p_sum = 0.0_f64;
+        for i in 0..sn {
+            t_sum += final_clim.mean_air_temp_c[i] as f64;
+            p_sum += final_clim.annual_precip_mm[i] as f64;
+        }
+        let inv_sn = 1.0 / sn.max(1) as f64;
+        final_clim.global_mean_temp_c = (t_sum * inv_sn) as f32;
+        final_clim.global_mean_precip_mm_yr = (p_sum * inv_sn) as f32;
     }
 
     // Stage 5: Compute Final Satisfaction Fraction, Naturalness Map & Physical Conflict Diagnostics!
     let mut satisfied_cells = 0usize;
     let mut conflicts = Vec::new();
     for p in &patches {
-        let (fin_t, fin_p) = evaluate_patch_climate(world_mesh, &final_clim, &p.cells);
+        let (fin_t, fin_p) = evaluate_patch_climate(world_mesh, &final_clim, &p.cells, yr_norm);
         let dt_rem = p.env.temp_residual_c(fin_t);
         let dp_rem = p.env.precip_residual_mm(fin_p);
         let mut ok_in_patch = 0usize;
@@ -529,7 +556,7 @@ pub fn solve_backward_biome_climate(
                 final_clim.sim_mesh.locate_cell(world_mesh.pos_dvec3(c))
             };
             let ct = final_clim.mean_air_temp_c[sc];
-            let cp = final_clim.annual_precip_mm[sc];
+            let cp = final_clim.annual_precip_mm[sc] * yr_norm;
             if p.env.is_satisfied(ct, cp) {
                 ok_in_patch += 1;
             }
@@ -539,9 +566,10 @@ pub fn solve_backward_biome_climate(
             } else {
                 baseline.sim_mesh.locate_cell(world_mesh.pos_dvec3(c))
             };
-            if p.env
-                .is_satisfied(baseline.mean_air_temp_c[base_sc], baseline.annual_precip_mm[base_sc])
-            {
+            if p.env.is_satisfied(
+                baseline.mean_air_temp_c[base_sc],
+                baseline.annual_precip_mm[base_sc] * yr_norm,
+            ) {
                 anomaly_score[c] = 0.0;
                 temp_anomaly_c[c] = 0.0;
                 precip_anomaly_mm[c] = 0.0;
@@ -667,8 +695,9 @@ mod tests {
             None,
         );
 
-        let (_, p_des) = evaluate_patch_climate(&mesh, &clim, &desert_cells);
-        let (t_for, p_for) = evaluate_patch_climate(&mesh, &clim, &forest_cells);
+        let yr_norm = (365.25 / params.year_length_earth_days.max(1.0)) as f32;
+        let (_, p_des) = evaluate_patch_climate(&mesh, &clim, &desert_cells, yr_norm);
+        let (t_for, p_for) = evaluate_patch_climate(&mesh, &clim, &forest_cells, yr_norm);
         assert!(
             p_for > p_des * 2.5,
             "Enforced rainforest ({p_for:.0} mm/yr) must be much wetter than enforced desert ({p_des:.0} mm/yr)"

@@ -863,7 +863,7 @@ pub fn run_gpu_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         };
         let dt_phys_f = dt_phys_s as f32;
         let n_gw = if n_phys > 0 {
-            (dt_phys_s / inp.dt_gw_max_s).ceil().clamp(1.0, 24.0) as usize
+            (dt_phys_s / inp.dt_gw_max_s).ceil().clamp(1.0, 64.0) as usize
         } else {
             0
         };
@@ -872,9 +872,9 @@ pub fn run_gpu_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         } else {
             0.0
         };
-        // CFL-safe adaptive RK3 substep count matched to CPU (n_rk = 1 on L4–L8 normal jets, <= 1.05 CFL < 1.73 RK3 limit!)
+        // CFL-safe adaptive RK3 substep count sized for peak ~90 m/s subtropical & forced jets (<= 1.05 CFL < 1.73 RK3 limit!)
         let n_rk = if n_phys > 0 {
-            ((dt_phys_f * 52.0) / (1.05 * inp.dx_m))
+            ((dt_phys_f * 90.0) / (1.05 * inp.dx_m))
                 .ceil()
                 .clamp(1.0, 4.0) as usize
         } else {
@@ -1278,6 +1278,19 @@ pub fn run_gpu_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         let yf = (target_day / yr_days).rem_euclid(1.0);
         let df = (target_day / day_len_earth_days).rem_euclid(1.0);
         if use_diurnal_instant && !inp.params.tidally_locked {
+            if n_phys == 0 {
+                diurnal_host.par_iter_mut().enumerate().for_each(|(i, out)| {
+                    let u = inp.sim_mesh.pos_dvec3(i);
+                    let inst = evaluate_instant_solar(u, inp.params, inp.orbit, yf, df);
+                    let cz = inst.primary_elevation_deg.to_radians().sin().max(0.0) as f32;
+                    out.v = [
+                        inst.net_flux_w_m2 as f32,
+                        inst.surface_sw_flux_w_m2 as f32,
+                        cz,
+                        0.0,
+                    ];
+                });
+            }
             for i in 0..n {
                 sw_toa_cur[i] = diurnal_host[i].v[0];
             }
@@ -1314,7 +1327,7 @@ pub fn run_gpu_gcm_streaming<F: FnMut(ClimateKeyframe)>(
             sst_c.push(sf.s0[0]);
             pressure_hpa.push(
                 (inp.p_hpa_base * a.uv4_ps_fup[2].exp() + inp.v_forcing_p_delta[i])
-                    .clamp(50.0, 3200.0),
+                    .clamp(0.1, 3200.0),
             );
             wind_lower_out.push([a.u03[0] * 0.85, a.v03[0] * 0.85]);
             wind_upper_out.push([a.u03[3], a.v03[3]]);
@@ -1408,7 +1421,7 @@ pub fn run_gpu_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         cloud_cover.push([a.cld_pr[0], a.cld_pr[1], a.cld_pr[2]]);
         wind_lower.push([a.u03[0] * 0.85, a.v03[0] * 0.85]);
         wind_upper.push([a.u03[3], a.v03[3]]);
-        ocean_vel.push([sf.s2[0], sf.s2[1]]);
+        ocean_vel.push([sf.s1[2], sf.s1[3]]);
         upwelling_cool.push(sf.s2[2]);
         precip_prev.push(a.cld_pr[3]);
         sea_ice_m.push(sf.s0[1]);
@@ -1416,7 +1429,7 @@ pub fn run_gpu_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         sigma_u.push([a.u03[0], a.u03[1], a.u03[2], a.u03[3], a.uv4_ps_fup[0]]);
         sigma_v.push([a.v03[0], a.v03[1], a.v03[2], a.v03[3], a.uv4_ps_fup[1]]);
         sigma_t_k.push([a.t03[0], a.t03[1], a.t03[2], a.t03[3], a.t4_q02[0]]);
-        ps_msl_hpa.push((inp.p_hpa_base * a.uv4_ps_fup[2].exp()).clamp(50.0, 3200.0));
+        ps_msl_hpa.push((inp.p_hpa_base * a.uv4_ps_fup[2].exp()).max(1e-3));
         sigma_q.push([a.t4_q02[1], a.t4_q02[2], a.t4_q02[3]]);
         ocean_eta.push(sf.s1[1]);
     }

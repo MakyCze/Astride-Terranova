@@ -238,13 +238,15 @@ impl eframe::App for TerranovaApp {
         let mut animating_orbit = false;
         if self.app.screen == AppScreen::Workbench {
             if let Some(ref mut world) = self.app.world {
-                ctx.input(|i| {
-                    if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
-                        world.undo();
-                    } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
-                        world.redo();
-                    }
-                });
+                if !ctx.egui_wants_keyboard_input() {
+                    ctx.input(|i| {
+                        if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
+                            world.undo();
+                        } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
+                            world.redo();
+                        }
+                    });
+                }
 
                 if world.orbit_playing {
                     let d_days = world.orbit_speed_days_per_sec * dt;
@@ -311,8 +313,7 @@ impl eframe::App for TerranovaApp {
                         animating_orbit = true;
                     }
                     if time_running && world.show_animated_clouds {
-                        world.cloud_drift_phase = (world.cloud_drift_phase + dt as f32 * 0.14)
-                            % std::f32::consts::TAU;
+                        world.cloud_drift_phase += dt as f32 * 0.14;
                     }
                     if world.weather_playing {
                         let is_periodic = world

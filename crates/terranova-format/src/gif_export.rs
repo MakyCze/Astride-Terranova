@@ -290,10 +290,11 @@ pub fn export_sunset_gif(
                     pitch,
                     distance,
                 } => {
-                    let cp = (pitch as f64).cos();
+                    let pitch_r = (pitch as f64).clamp(-1.45, 1.45);
+                    let cp = pitch_r.cos();
                     let cam_pos = DVec3::new(
                         cp * (yaw as f64).cos(),
-                        (pitch as f64).sin(),
+                        pitch_r.sin(),
                         -cp * (yaw as f64).sin(),
                     ) * (distance as f64).clamp(1.4, 12.0);
                     let fwd = (-cam_pos).normalize();
@@ -869,6 +870,9 @@ pub fn export_weather_gif(
     climate: &AnnualClimate,
     cfg: &WeatherGifConfig,
 ) -> Result<(), String> {
+    if climate.frame_count() == 0 {
+        return Err("Cannot export Weather GIF: climate archive has zero keyframes".to_owned());
+    }
     let n_frames = cfg.frame_count.clamp(8, 120);
     let w = cfg.gif.width as usize;
     let h = cfg.gif.height as usize;
@@ -1047,7 +1051,22 @@ pub fn export_weather_gif(
                     let up = fwd.cross(right).normalize();
                     let aspect = w as f64 / h.max(1) as f64;
                     let fov_tan = (36.0_f64.to_radians() * 0.5).tan();
-                    let sun_dir = orbit.primary_sun_dir(params, yf, 0.35);
+                    let (solar_yf, solar_df) = if climate.is_periodic_full_year {
+                        (yf, 0.35)
+                    } else {
+                        let sim_day = climate.day_at_phase(yf);
+                        let yr_len = params.year_length_earth_days.max(1.0);
+                        let day_len_earth = (params.day_length_hours.max(0.5) / 24.0).max(1.0 / 24.0);
+                        (
+                            (sim_day / yr_len).rem_euclid(1.0),
+                            if climate.config.interval.is_subdaily() {
+                                (sim_day / day_len_earth).rem_euclid(1.0)
+                            } else {
+                                0.35
+                            },
+                        )
+                    };
+                    let sun_dir = orbit.primary_sun_dir(params, solar_yf, solar_df);
                     let tilt_rad = params.axial_tilt_deg.to_radians();
 
                     for y in 0..h {
@@ -1079,14 +1098,14 @@ pub fn export_weather_gif(
                                     base[2] as f64 * ndotl + rim * 1.15,
                                 ];
                                 if let Some((rc, ra)) = eval_cpu_ring_hit(
-                                    cam_pos, rd, tp, sun_dir, orbit, params, tilt_rad, yf,
+                                    cam_pos, rd, tp, sun_dir, orbit, params, tilt_rad, solar_yf,
                                 ) {
                                     for ch in 0..3 {
                                         col[ch] = col[ch] * (1.0 - ra) + rc[ch] * ra;
                                     }
                                 }
                             } else if let Some((rc, ra)) = eval_cpu_ring_hit(
-                                cam_pos, rd, 1e8, sun_dir, orbit, params, tilt_rad, yf,
+                                cam_pos, rd, 1e8, sun_dir, orbit, params, tilt_rad, solar_yf,
                             ) {
                                 for ch in 0..3 {
                                     col[ch] = col[ch] * (1.0 - ra) + rc[ch] * ra;

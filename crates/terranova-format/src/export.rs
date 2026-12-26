@@ -119,7 +119,12 @@ pub fn export_heightmap(
                 .collect();
             let img: ImageBuffer<Luma<u16>, Vec<u16>> = ImageBuffer::from_raw(w, h, raw)
                 .ok_or_else(|| "Failed to build 16-bit heightmap buffer".to_owned())?;
-            img.save(path)
+            let fmt = if opts.format == HeightmapFormat::Tiff16 {
+                image::ImageFormat::Tiff
+            } else {
+                image::ImageFormat::Png
+            };
+            img.save_with_format(path, fmt)
                 .map_err(|e| format!("Failed to save heightmap '{}': {e}", path.display()))
         }
         HeightmapFormat::Png8 => {
@@ -129,7 +134,7 @@ pub fn export_heightmap(
                 .collect();
             let img: ImageBuffer<Luma<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, raw)
                 .ok_or_else(|| "Failed to build 8-bit heightmap buffer".to_owned())?;
-            img.save(path)
+            img.save_with_format(path, image::ImageFormat::Png)
                 .map_err(|e| format!("Failed to save 8-bit heightmap '{}': {e}", path.display()))
         }
         HeightmapFormat::RawR16 => {

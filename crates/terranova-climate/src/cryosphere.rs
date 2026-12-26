@@ -160,7 +160,7 @@ pub fn solve_cryosphere(
     // 1. Compute base annual Surface Mass Balance (SMB) + seasonal sea-ice / snow envelopes!
     // PDD (Positive Degree-Day) + absorbed shortwave melt (directly reduced inside planetary ring shadows!)
     let ddf_m_per_c_day = 0.0046_f32; // 4.6 mm ice-eq / (°C * day)
-    let per_cell: Vec<(f32, f32, f32, f32, f32, f32)> = (0..n)
+    let per_cell: Vec<(f32, f32, f32, f32, f32, f32, f32)> = (0..n)
         .into_par_iter()
         .map(|i| {
             let p_unit = mesh.pos_dvec3(i);
@@ -211,7 +211,7 @@ pub fn solve_cryosphere(
             } else {
                 0.0
             };
-            (smb, mean_t, min_ice, max_ice, max_snow, warm_days_frac)
+            (smb, mean_t, min_ice, max_ice, max_snow, warm_days_frac, ablation_m)
         })
         .collect();
 
@@ -221,13 +221,15 @@ pub fn solve_cryosphere(
     let mut sea_ice_winter_m = Vec::with_capacity(n);
     let mut snow_max_m = Vec::with_capacity(n);
     let mut warm_frac = Vec::with_capacity(n);
-    for (s, mt, imin, imax, smax, wf) in per_cell {
+    let mut ablation_base = Vec::with_capacity(n);
+    for (s, mt, imin, imax, smax, wf, abl) in per_cell {
         smb_base.push(s);
         mean_temp_c.push(mt);
         sea_ice_summer_m.push(imin);
         sea_ice_winter_m.push(imax);
         snow_max_m.push(smax);
         warm_frac.push(wf);
+        ablation_base.push(abl);
     }
 
     // 2. Nonlinear Shallow Ice Approximation (SIA) with Glen's Flow Law (n = 3)!
@@ -326,17 +328,19 @@ pub fn solve_cryosphere(
                     div_q += d_face * (si - sj) * inv_d2;
                 }
 
-                // Elevation-lapse feedback: thicker ice sheets cool their own surface (reducing melt!),
-                // while high cold summits experience gentle wind-scour / precipitation starvation above 3,000 m.
+                // Elevation-lapse feedback: thicker ice sheets cool their own surface, reducing ablation
+                // (strictly capped at the cell's base ablation so lapse cooling can never invent phantom snowfall!),
+                // while high cold summits experience gentle wind-scour / precipitation starvation above 2,000 m.
                 let cool_c = hi * lapse_c_per_m;
-                let melt_saved = (cool_c * warm_frac[i] * yr_days * ddf_m_per_c_day).min(3.5);
+                let melt_saved = (cool_c * warm_frac[i] * yr_days * ddf_m_per_c_day * 0.55)
+                    .min(ablation_base[i])
+                    .min(3.5);
                 let elev_starve = if hi > 2_000.0 {
                     ((hi - 2_000.0) / 2_000.0).clamp(0.0, 1.0) * 0.45
                 } else {
                     0.0
                 };
-                let smb_i = (smb_base[i] + if hi > 20.0 { melt_saved * 0.55 } else { 0.0 }
-                    - elev_starve)
+                let smb_i = (smb_base[i] + if hi > 20.0 { melt_saved } else { 0.0 } - elev_starve)
                     .clamp(-12.0, 5.0);
                 *smb_o = smb_i;
 

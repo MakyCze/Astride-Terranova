@@ -822,21 +822,83 @@ impl AwxWeatherRuntime {
             bytes[cur..cur + f_len].to_vec()
         };
 
-        let static_data = decode_f16_vec(&static_raw)?;
-        let frame_data = decode_f16_vec(&frames_raw)?;
-        let n = manifest.grid.sample_count();
+        // Validate magic header matches manifest grid spec and bounds before allocating/decoding
+        let (n, mesh) = match (magic, manifest.grid) {
+            (AWX_MAGIC_EQUIRECT, AwxGridSpec::Equirectangular { width, height }) => {
+                if width == 0 || height == 0 || width > 16_384 || height > 8_192 {
+                    return Err(format!(
+                        "Invalid AWX1 equirectangular dimensions {width}×{height}"
+                    ));
+                }
+                let n = (width as usize)
+                    .checked_mul(height as usize)
+                    .ok_or_else(|| "AWX1 grid sample count overflow".to_owned())?;
+                (n, None)
+            }
+            (AWX_MAGIC_MESH, AwxGridSpec::GeodesicMesh { level, cell_count }) => {
+                if !(1..=10).contains(&level) {
+                    return Err(format!("Unsupported AWXM geodesic level {level} (expected 1..=10)"));
+                }
+                let expected = GeodesicMesh::expected_cell_count(level);
+                if cell_count as usize != expected {
+                    return Err(format!(
+                        "AWXM cell_count mismatch for L{level}: header has {cell_count}, expected {expected}"
+                    ));
+                }
+                (expected, Some(GeodesicMesh::build(level)))
+            }
+            _ => {
+                return Err("AWX magic header does not match manifest grid kind".to_owned());
+            }
+        };
+
         let k = manifest.keyframe_sim_days.len();
-        if static_data.len() != STATIC_CHANNEL_COUNT * n {
-            return Err("AWX static block size mismatch".to_owned());
+        if k == 0 {
+            return Err("AWX archive contains zero keyframes".to_owned());
         }
-        if frame_data.len() != k * FRAME_CHANNEL_COUNT * n {
-            return Err("AWX keyframe cube size mismatch".to_owned());
+        if manifest.keyframe_year_fracs.len() != k {
+            return Err(format!(
+                "AWX manifest keyframe_year_fracs length ({}) != keyframe_sim_days length ({k})",
+                manifest.keyframe_year_fracs.len()
+            ));
+        }
+        if manifest
+            .keyframe_sim_days
+            .iter()
+            .any(|d| !d.is_finite())
+            || manifest
+                .keyframe_sim_days
+                .windows(2)
+                .any(|w| w[1] < w[0])
+        {
+            return Err("AWX manifest keyframe_sim_days must be finite and non-decreasing".to_owned());
         }
 
-        let mesh = match manifest.grid {
-            AwxGridSpec::GeodesicMesh { level, .. } => Some(GeodesicMesh::build(level)),
-            AwxGridSpec::Equirectangular { .. } => None,
+        let static_data = decode_f16_vec(&static_raw)?;
+        let frame_data = decode_f16_vec(&frames_raw)?;
+        let has_static = (flags & 2) != 0;
+        let expected_static = if has_static {
+            STATIC_CHANNEL_COUNT
+                .checked_mul(n)
+                .ok_or_else(|| "AWX static payload size overflow".to_owned())?
+        } else {
+            0
         };
+        let expected_frames = k
+            .checked_mul(FRAME_CHANNEL_COUNT)
+            .and_then(|v| v.checked_mul(n))
+            .ok_or_else(|| "AWX keyframe cube size overflow".to_owned())?;
+        let static_data = if has_static {
+            if static_data.len() != expected_static {
+                return Err("AWX static block size mismatch".to_owned());
+            }
+            static_data
+        } else {
+            vec![0.0_f32; STATIC_CHANNEL_COUNT * n]
+        };
+        if frame_data.len() != expected_frames {
+            return Err("AWX keyframe cube size mismatch".to_owned());
+        }
 
         Ok(Self {
             manifest,
@@ -1024,6 +1086,7 @@ impl AwxWeatherRuntime {
             yr_days,
             freeze_c,
             params.radius_km(),
+            params.tidally_locked,
             forcing_cfg,
             markov,
             storms,
@@ -1097,13 +1160,13 @@ impl AwxWeatherRuntime {
                 let u = ((lon_deg / 360.0) + 0.5).rem_euclid(1.0);
                 let v = (0.5 - lat_deg / 180.0).clamp(0.0, 1.0);
                 let fx = u * w as f64 - 0.5;
-                let fy = v * h as f64 - 0.5;
+                let fy = (v * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
                 let x0 = (fx.floor() as isize).rem_euclid(w as isize) as usize;
                 let x1 = (x0 + 1) % w;
-                let y0 = (fy.floor().max(0.0) as usize).min(h - 1);
+                let y0 = (fy.floor() as usize).min(h - 1);
                 let y1 = (y0 + 1).min(h - 1);
                 let tx = (fx - fx.floor()) as f32;
-                let ty = (fy - fy.floor()).clamp(0.0, 1.0) as f32;
+                let ty = (fy - y0 as f64).clamp(0.0, 1.0) as f32;
 
                 let idx = [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1];
                 let wts = [
@@ -1112,7 +1175,9 @@ impl AwxWeatherRuntime {
                     (1.0 - tx) * ty,
                     tx * ty,
                 ];
-                let nearest = idx[0];
+                let nx = if tx >= 0.5 { x1 } else { x0 };
+                let ny = if ty >= 0.5 { y1 } else { y0 };
+                let nearest = ny * w + nx;
                 self.blend_sample(&idx, &wts, nearest, f0, f1, ft)
             }
             AwxGridSpec::GeodesicMesh { .. } => {
@@ -1179,6 +1244,7 @@ impl AwxWeatherRuntime {
             self.manifest.year_length_earth_days.max(1.0),
             self.manifest.freezing_point_c,
             self.manifest.diameter_km * 0.5,
+            self.manifest.tidally_locked,
             &self.manifest.forcing_recipes,
             &self.manifest.markov_params,
             storms,
@@ -1210,7 +1276,8 @@ impl AwxWeatherRuntime {
     ) -> AwxLiveSampleFast {
         let base = self.sample_climate(lat_deg, lon_deg, sim_day);
         let day_h = self.manifest.day_length_hours.max(1.0);
-        let local_hour = (utc_hour + (lon_deg / 360.0) * day_h).rem_euclid(day_h);
+        let spin_dir = if self.manifest.retrograde { -1.0 } else { 1.0 };
+        let local_hour = (utc_hour + spin_dir * (lon_deg / 360.0) * day_h).rem_euclid(day_h);
         synthesize_live_fast(
             base,
             lat_deg,
@@ -1219,6 +1286,7 @@ impl AwxWeatherRuntime {
             local_hour,
             day_h,
             self.manifest.freezing_point_c,
+            self.manifest.tidally_locked,
             &self.manifest.markov_params,
             storms,
             world_seed,
@@ -1288,13 +1356,24 @@ impl AwxWeatherRuntime {
             snow_depth_m: s.snow_depth_m,
         };
         let day_h = params.day_length_hours.max(1.0);
-        let local_hour = (utc_hour + (lon_deg / 360.0) * day_h).rem_euclid(day_h);
+        let spin_dir = if params.retrograde { -1.0 } else { 1.0 };
+        let local_hour = (utc_hour + spin_dir * (lon_deg / 360.0) * day_h).rem_euclid(day_h);
         let freeze_c = params
             .liquid_cycle
             .properties
             .freezing_point_c(params.effective_pressure_bar()) as f32;
         synthesize_live_fast(
-            base, lat_deg, lon_deg, sim_day, local_hour, day_h, freeze_c, markov, storms, world_seed,
+            base,
+            lat_deg,
+            lon_deg,
+            sim_day,
+            local_hour,
+            day_h,
+            freeze_c,
+            params.tidally_locked,
+            markov,
+            storms,
+            world_seed,
         )
     }
 
@@ -1344,9 +1423,8 @@ impl AwxWeatherRuntime {
             let yr = self.manifest.year_length_earth_days.max(1.0);
             let yf = (sim_day / yr).rem_euclid(1.0);
             let yfs = &self.manifest.keyframe_year_fracs;
-            let pos = yf * k as f64;
-            // If monotonically ordered year_fracs, use exact timestamp bracket
-            let mut i0 = (pos.floor() as usize) % k;
+            // Initialize to last frame so queries before `yfs[0]` wrap cleanly `(k-1) -> 0`!
+            let mut i0 = k - 1;
             for j in 0..k {
                 if yfs[j] <= yf {
                     i0 = j;
@@ -1497,6 +1575,7 @@ fn synthesize_live_fast(
     local_hour: f64,
     day_len_hours: f64,
     freeze_c: f32,
+    tidally_locked: bool,
     markov: &AwxMarkovParams,
     storms: Option<&AwxStormSnapshot>,
     world_seed: u64,
@@ -1535,7 +1614,9 @@ fn synthesize_live_fast(
     } else {
         1.0
     };
-    let diurn_swing = if base.is_land {
+    let diurn_swing = if tidally_locked {
+        0.0
+    } else if base.is_land {
         markov.diurnal_land_swing_c * clear_amp * arid_amp
     } else {
         markov.diurnal_ocean_swing_c * clear_amp
@@ -1627,6 +1708,7 @@ fn synthesize_live_weather_from_sample(
     year_len_days: f64,
     freeze_c: f32,
     radius_km: f64,
+    tidally_locked: bool,
     forcing_cfg: &ClimateForcingConfig,
     markov: &AwxMarkovParams,
     storms: Option<&AwxStormSnapshot>,
@@ -1671,7 +1753,9 @@ fn synthesize_live_weather_from_sample(
     } else {
         1.0
     };
-    let diurn_swing = if base.is_land {
+    let diurn_swing = if tidally_locked {
+        0.0
+    } else if base.is_land {
         markov.diurnal_land_swing_c * clear_amp * arid_amp
     } else {
         markov.diurnal_ocean_swing_c * clear_amp

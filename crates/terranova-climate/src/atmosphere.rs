@@ -169,7 +169,7 @@ pub fn simulate_climate_with_progress(
         };
 
         if let Some(base_lvl) = use_downscale {
-            let (target_mesh, target_terrain): (Arc<GeodesicMesh>, PlanetTerrain) =
+            let (target_mesh, mut target_terrain): (Arc<GeodesicMesh>, PlanetTerrain) =
                 if target_lvl == world_mesh.level {
                     (Arc::new(world_mesh.clone()), world_terrain.clone())
                 } else {
@@ -178,6 +178,9 @@ pub fn simulate_climate_with_progress(
                         world_terrain.resample_to_mesh(world_mesh, &m, params.sea_level_m as f32);
                     (Arc::new(m), t)
                 };
+            if !params.has_surface_liquid() {
+                target_terrain.apply_dry_surface_mode();
+            }
             let base_mesh = Arc::new(GeodesicMesh::build(base_lvl));
             let prep = prepare_downscale_geom(
                 &base_mesh,
@@ -245,6 +248,9 @@ pub fn simulate_climate_with_progress(
                     ) {
                         if same_as_prev {
                             drop(clim);
+                            if let Some(prev) = append_prev {
+                                prev.release_stream_handle();
+                            }
                             let _ = std::fs::remove_file(&final_path);
                             if std::fs::rename(&write_path, &final_path).is_ok() {
                                 if let Ok(reopened) =
@@ -257,6 +263,15 @@ pub fn simulate_climate_with_progress(
                                 {
                                     return reopened;
                                 }
+                            } else if let Ok(reopened) =
+                                StreamedClimateReader::load_streamed_climate_file(
+                                    &write_path,
+                                    world_mesh,
+                                    world_terrain,
+                                    params,
+                                )
+                            {
+                                return reopened;
                             }
                         } else {
                             return clim;
@@ -264,10 +279,26 @@ pub fn simulate_climate_with_progress(
                     }
                 } else {
                     let _ = std::fs::remove_file(&write_path);
+                    if run_meta.cancelled {
+                        return finalize_annual_climate(
+                            target_mesh,
+                            target_terrain.land_mask,
+                            base_lvl,
+                            params,
+                            sim_cfg,
+                            run_meta.sim_start_day,
+                            run_meta.sim_end_day,
+                            run_meta.is_periodic_full_year,
+                            Vec::new(),
+                            run_meta.checkpoint,
+                            run_meta.sublimation_warning,
+                            run_meta.hadley_cells,
+                        );
+                    }
                 }
             }
         } else {
-            let (target_mesh, target_terrain): (Arc<GeodesicMesh>, PlanetTerrain) =
+            let (target_mesh, mut target_terrain): (Arc<GeodesicMesh>, PlanetTerrain) =
                 if target_lvl == world_mesh.level {
                     (Arc::new(world_mesh.clone()), world_terrain.clone())
                 } else {
@@ -276,6 +307,9 @@ pub fn simulate_climate_with_progress(
                         world_terrain.resample_to_mesh(world_mesh, &m, params.sea_level_m as f32);
                     (Arc::new(m), t)
                 };
+            if !params.has_surface_liquid() {
+                target_terrain.apply_dry_surface_mode();
+            }
             if let Ok(mut writer) =
                 StreamedClimateWriter::create(&write_path, target_mesh.cell_count())
             {
@@ -322,6 +356,9 @@ pub fn simulate_climate_with_progress(
                     ) {
                         if same_as_prev {
                             drop(clim);
+                            if let Some(prev) = append_prev {
+                                prev.release_stream_handle();
+                            }
                             let _ = std::fs::remove_file(&final_path);
                             if std::fs::rename(&write_path, &final_path).is_ok() {
                                 if let Ok(reopened) =
@@ -334,6 +371,15 @@ pub fn simulate_climate_with_progress(
                                 {
                                     return reopened;
                                 }
+                            } else if let Ok(reopened) =
+                                StreamedClimateReader::load_streamed_climate_file(
+                                    &write_path,
+                                    world_mesh,
+                                    world_terrain,
+                                    params,
+                                )
+                            {
+                                return reopened;
                             }
                         } else {
                             return clim;
@@ -341,6 +387,22 @@ pub fn simulate_climate_with_progress(
                     }
                 } else {
                     let _ = std::fs::remove_file(&write_path);
+                    if run_meta.cancelled {
+                        return finalize_annual_climate(
+                            target_mesh,
+                            target_terrain.land_mask,
+                            target_lvl,
+                            params,
+                            sim_cfg,
+                            run_meta.sim_start_day,
+                            run_meta.sim_end_day,
+                            run_meta.is_periodic_full_year,
+                            Vec::new(),
+                            run_meta.checkpoint,
+                            run_meta.sublimation_warning,
+                            run_meta.hadley_cells,
+                        );
+                    }
                 }
             }
         }
@@ -1080,13 +1142,19 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
     let mut vertical_w_out = vec![0.0_f32; n];
 
     let syn_act = sim_cfg.synoptic_activity.clamp(0.0, 2.0);
+    // Planet-adaptive stratospheric bounds (preserves exact 155..=320 K on Earth while
+    // allowing cryogenic Titan-like worlds down to ~50 K and hot greenhouse worlds up to ~560 K).
+    let t_strat_min_k = (t_ref0_k * 0.54).clamp(45.0, 155.0);
+    let t_strat_max_k = (t_ref0_k * 1.10).clamp(320.0, 560.0);
 
     if let Some(cp) = resume_checkpoint.filter(|_| has_full_5l_cp) {
         u_k.clone_from(&cp.sigma_u);
         v_k.clone_from(&cp.sigma_v);
         t_k.clone_from(&cp.sigma_t_k);
         for i in 0..n {
-            ln_ps_msl[i] = (cp.ps_msl_hpa[i].max(50.0) / p_hpa_base.max(1.0)).ln();
+            ln_ps_msl[i] = (cp.ps_msl_hpa[i].max(1e-3) / p_hpa_base.max(1e-3))
+                .ln()
+                .clamp(-0.14, 0.14);
         }
         q_k.clone_from(&cp.sigma_q);
         cloud_cover.clone_from(&cp.cloud_cover);
@@ -1099,11 +1167,35 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         }
         ocean_eta.clone_from(&cp.ocean_eta);
         ocean_vel.clone_from(&cp.ocean_vel);
-        surface_ocean_vel.clone_from(&cp.ocean_vel);
+        let init_wind_lo: Vec<[f32; 2]> = (0..n).map(|i| [u_k[i][0] * 0.85, v_k[i][0] * 0.85]).collect();
+        surface_ocean_vel = compose_surface_ocean_vel(
+            &ops,
+            params,
+            &sim_terrain.land_mask,
+            &ocean_vel,
+            &init_wind_lo,
+            &sea_ice_m,
+            Some(&w_forcing),
+        );
         upwelling_cool.clone_from(&cp.upwelling_cool);
         precip_mm_day.clone_from(&cp.precip_prev);
+        if cp.air_temp.len() == n {
+            air_temp_2m_c.clone_from(&cp.air_temp);
+        } else {
+            for i in 0..n {
+                air_temp_2m_c[i] = (t_k[i][0] * inv_sigma_pow_kappa[0] - 273.15).clamp(-240.0, 260.0);
+            }
+        }
+        if cp.humidity.len() == n {
+            humidity_arr.clone_from(&cp.humidity);
+        }
         for i in 0..n {
-            t_surf_land_k[i] = (cp.air_temp[i] + 273.15).clamp(45.0, 520.0);
+            t_surf_land_k[i] = (air_temp_2m_c[i] + 273.15).clamp(45.0, 520.0);
+            snow_frac_arr[i] = if has_liquid {
+                ((freeze_c + 1.5 - air_temp_2m_c[i]) / 3.5).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
     } else {
         // Physically informed radiative-equilibrium initialization (converges cleanly in ~1 yr spinup!)
@@ -1170,6 +1262,10 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
                 t_k[i][k] = tk.clamp(45.0, 540.0);
             }
 
+            let t_2m_init =
+                (0.35 * t_surf_land_k[i] + 0.65 * (t_k[i][0] * inv_sigma_pow_kappa[0]) - 273.15)
+                    .clamp(-240.0, 260.0);
+            air_temp_2m_c[i] = t_2m_init;
             if has_liquid {
                 let p_s_loc = p_bar * (p_surf_ratio[i] as f64);
                 let rh_init = [0.72_f32, 0.48, 0.28];
@@ -1181,8 +1277,12 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
                     );
                     q_k[i][k] = qs * rh_init[k] * sim_cfg.moisture_scale.clamp(0.1, 2.0);
                 }
+                humidity_arr[i] = (rh_init[0] * sim_cfg.moisture_scale.clamp(0.1, 2.0)).clamp(0.0, 1.0);
+                snow_frac_arr[i] = ((freeze_c + 1.5 - t_2m_init) / 3.5).clamp(0.0, 1.0);
             } else {
                 cloud_cover[i] = [0.0, 0.0, 0.0];
+                humidity_arr[i] = 0.0;
+                snow_frac_arr[i] = 0.0;
             }
         }
     }
@@ -1455,7 +1555,7 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
                     diag: [
                         snow_frac_arr[i],
                         humidity_arr[i],
-                        t_surf_land_k[i] - 273.15,
+                        air_temp_2m_c[i],
                         0.0,
                     ],
                 })
@@ -1518,7 +1618,7 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
                 mix0: [0.0; 4],
                 moist0: [0.0; 4],
                 ocean0: [0.0, rho_liq as f32, cp_liq as f32, c_ml as f32],
-                ocean1: [l_fus_vol as f32, 0.0, 0.0, 0.0],
+                ocean1: [l_fus_vol as f32, t_strat_min_k, t_strat_max_k, 0.0],
                 ocean2: [0.0, oc_g_prime, oc_inv_rho_h, oc_h_layer],
                 misc0: [omega_signed, dx_m, 1.0, 0.0],
                 qsat_params: [t_boil_ref_k, lp.ref_pressure_bar as f32, h_over_r, eps_q],
@@ -1638,7 +1738,7 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         };
         let dt_phys_f = dt_phys_s as f32;
         let n_gw = if n_phys > 0 {
-            (dt_phys_s / dt_gw_max_s).ceil().clamp(1.0, 24.0) as usize
+            (dt_phys_s / dt_gw_max_s).ceil().clamp(1.0, 64.0) as usize
         } else {
             0
         };
@@ -2845,7 +2945,7 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
                     let d_tk = (q_w * inv_cp / layer_mass.max(15.0)) * dt_phys_s;
                     let mut tk = tk_i[k] as f64 + d_tk;
                     if k == 4 {
-                        tk = tk.clamp(155.0, 320.0);
+                        tk = tk.clamp(t_strat_min_k as f64, t_strat_max_k as f64);
                     }
                     tk_i[k] = tk.clamp(45.0, 560.0) as f32;
                 }
@@ -3238,10 +3338,35 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         // Emit recorded ClimateKeyframe!
         let yf = (target_day / yr_days).rem_euclid(1.0);
         let df = (target_day / day_len_earth_days).rem_euclid(1.0);
+        // When `n_phys == 0` (e.g., Frame 0 with zero spin-up or zero continuation settle),
+        // evaluate solar forcing directly at `target_day` so Frame 0 never records 0 W/m² insolation!
+        if n_phys == 0 {
+            if use_diurnal_instant && !params.tidally_locked {
+                let rows: Vec<f32> = (0..n)
+                    .into_par_iter()
+                    .map(|i| {
+                        let u = sim_mesh.pos_dvec3(i);
+                        evaluate_instant_solar(u, params, orbit, yf, df).net_flux_w_m2 as f32
+                    })
+                    .collect();
+                sw_toa_cur.copy_from_slice(&rows);
+            } else {
+                let pos = yf * SOLAR_BINS as f64;
+                let b0 = (pos.floor() as usize) % SOLAR_BINS;
+                let b1 = (b0 + 1) % SOLAR_BINS;
+                let ft = (pos - pos.floor()) as f32;
+                let omt = 1.0 - ft;
+                let bin0 = &solar_bins[b0];
+                let bin1 = &solar_bins[b1];
+                for i in 0..n {
+                    sw_toa_cur[i] = bin0.sw_toa_net[i] * omt + bin1.sw_toa_net[i] * ft;
+                }
+            }
+        }
         let pressure_hpa: Vec<f32> = (0..n)
             .map(|i| {
                 (p_hpa_base * ln_ps_msl[i].exp() + v_forcing.pressure_delta_hpa[i])
-                    .clamp(50.0, 3200.0)
+                    .clamp(0.1, 3200.0)
             })
             .collect();
         let wind_lower_out: Vec<[f32; 2]> = (0..n)
@@ -3289,7 +3414,7 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
 
     let ps_msl_hpa: Vec<f32> = ln_ps_msl
         .iter()
-        .map(|&l| (p_hpa_base * l.exp()).clamp(50.0, 3200.0))
+        .map(|&l| (p_hpa_base * l.exp()).max(1e-3))
         .collect();
     let wind_lower_cp: Vec<[f32; 2]> = (0..n).map(|i| [u_k[i][0] * 0.85, v_k[i][0] * 0.85]).collect();
     let wind_upper_cp: Vec<[f32; 2]> = (0..n).map(|i| [u_k[i][3], v_k[i][3]]).collect();
@@ -3307,7 +3432,7 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
         cloud_cover,
         wind_lower: wind_lower_cp,
         wind_upper: wind_upper_cp,
-        ocean_vel: surface_ocean_vel,
+        ocean_vel,
         upwelling_cool,
         ocean_psi: ocean_eta.clone(),
         precip_prev: precip_mm_day,
@@ -3336,6 +3461,7 @@ fn simulate_native_gcm_streaming<F: FnMut(ClimateKeyframe)>(
 
 struct PreparedDownscale {
     target_geom: Vec<([u32; 3], [f32; 3], f32, [f32; 2])>,
+    base_land_mask: Vec<bool>,
     lapse_c_per_km: f32,
     freeze_c: f32,
     oro_s: f32,
@@ -3448,6 +3574,7 @@ fn prepare_downscale_geom(
 
     PreparedDownscale {
         target_geom,
+        base_land_mask: base_terrain.land_mask,
         lapse_c_per_km,
         freeze_c,
         oro_s,
@@ -3506,7 +3633,25 @@ fn downscale_single_keyframe(
 
             let is_land = !has_liquid || target_terrain.land_mask[i];
             let mut air_t = mix(kf.air_temp_c(i0), kf.air_temp_c(i1), kf.air_temp_c(i2));
-            let sea_t = mix(kf.sea_temp_c(i0), kf.sea_temp_c(i1), kf.sea_temp_c(i2));
+            // For coastal ocean cells, interpolate SST strictly from ocean coarse vertices so hot/cold
+            // neighboring land skin temperatures never leak into coastal sea surface temperature!
+            let sea_t = if !is_land {
+                let mut sw = 0.0_f32;
+                let mut st = 0.0_f32;
+                for (bi, bw) in [(i0, w0), (i1, w1), (i2, w2)] {
+                    if !prep.base_land_mask[bi] {
+                        sw += bw;
+                        st += kf.sea_temp_c(bi) * bw;
+                    }
+                }
+                if sw > 1e-4 {
+                    st / sw
+                } else {
+                    mix(kf.sea_temp_c(i0), kf.sea_temp_c(i1), kf.sea_temp_c(i2))
+                }
+            } else {
+                mix(kf.sea_temp_c(i0), kf.sea_temp_c(i1), kf.sea_temp_c(i2))
+            };
             let pres = if has_atmo {
                 mix(kf.pressure_hpa(i0), kf.pressure_hpa(i1), kf.pressure_hpa(i2))
             } else {
@@ -3830,6 +3975,12 @@ pub fn finalize_annual_climate(
     let mut sst_cnt = 0usize;
     let mut sum_pr = 0.0_f64;
     for i in 0..n {
+        if !min_air_temp_c[i].is_finite() {
+            min_air_temp_c[i] = 0.0;
+        }
+        if !max_air_temp_c[i].is_finite() {
+            max_air_temp_c[i] = 0.0;
+        }
         sum_t += mean_air_temp_c[i] as f64;
         sum_pr += annual_precip_mm[i] as f64;
         if !sim_land_mask[i] {

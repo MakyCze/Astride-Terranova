@@ -46,8 +46,8 @@ use crate::creator_screens::{draw_altitude_bounds_editor, draw_planet_physics_ed
 use crate::render_2d::show_2d_viewport;
 use crate::render_3d::show_3d_viewport;
 use crate::state::{
-    ActiveWeatherView, AppModel, AppScreen, InspectorTab, JetDrawMode, LiveAwxMapMode, MapOverlay,
-    OrbitPlayMode, PREVIEW_TEX_H, PREVIEW_TEX_W, Projection2D, ViewMode, WorldState,
+    ActiveWeatherView, AppModel, AppScreen, InspectorTab, IoJobResult, JetDrawMode, LiveAwxMapMode,
+    MapOverlay, OrbitPlayMode, PREVIEW_TEX_H, PREVIEW_TEX_W, Projection2D, ViewMode, WorldState,
     mesh_level_description,
 };
 use crate::system_ui::draw_star_system_editor;
@@ -62,6 +62,7 @@ pub enum WorkbenchAction {
     FinishYearClimate,
     SimulateFullWorld,
     SolveBackwardBiomes,
+    RunIoJob(String, Box<dyn FnOnce() -> Result<IoJobResult, String> + Send>),
     SetStatus(String, bool),
 }
 
@@ -823,6 +824,7 @@ pub fn draw_workbench(
                             if let Some(existing) = near {
                                 st.selected_station_id = Some(existing.id);
                                 st.solar_profile_dirty = true;
+                                st.climograph_dirty = true;
                                 stroke_status = Some(format!("Selected station '{}'", existing.name));
                             } else {
                                 let new_id = st.add_station_at(unit);
@@ -834,8 +836,13 @@ pub fn draw_workbench(
                                     .unwrap_or_default();
                                 stroke_status = Some(format!("Pinned weather station: {name}"));
                             }
-                            if st.active_tab != InspectorTab::Climate {
-                                st.active_tab = InspectorTab::Insolation;
+                            if !matches!(
+                                st.active_tab,
+                                InspectorTab::WeatherStations
+                                    | InspectorTab::Climate
+                                    | InspectorTab::Insolation
+                            ) {
+                                st.active_tab = InspectorTab::WeatherStations;
                             }
                         }
                     } else if st.brush.kind == BrushKind::PlaceVerticalZone {
@@ -1110,6 +1117,9 @@ pub fn draw_workbench(
         WorkbenchAction::SolveBackwardBiomes => {
             app.start_solve_backward_biomes();
         }
+        WorkbenchAction::RunIoJob(label, work) => {
+            app.start_io_job(label, work);
+        }
         WorkbenchAction::SetStatus(msg, is_err) => {
             app.set_status(msg, is_err);
         }
@@ -1146,22 +1156,14 @@ fn draw_top_toolbar(
                 *action = WorkbenchAction::OpenProjectFile(path);
             }
         }
-        if ui.button("Save").clicked() {
+        if ui.add_enabled(!busy, egui::Button::new("Save")).clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .set_file_name("planet.terranova")
                 .add_filter("Terranova Project", &["terranova"])
                 .save_file()
             {
-                match world.to_project().save_to_file(&path) {
-                    Ok(()) => {
-                        world.has_unsaved_changes = false;
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Saved project '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let task = world.build_async_project_save_task(path, false);
+                *action = WorkbenchAction::RunIoJob("Saving Project (.terranova)...".to_owned(), task);
             }
         }
 
@@ -1776,6 +1778,7 @@ fn draw_right_inspector(
             InspectorTab::Tectonics,
             InspectorTab::Insolation,
             InspectorTab::Climate,
+            InspectorTab::WeatherStations,
             InspectorTab::HydrologyAndBiomes,
             InspectorTab::PlanetAndRings,
             InspectorTab::Landmasses,
@@ -1803,11 +1806,419 @@ fn draw_right_inspector(
                 InspectorTab::Tectonics => draw_tectonics_tab(ui, world, action),
                 InspectorTab::Insolation => draw_insolation_tab(ui, world, action),
                 InspectorTab::Climate => draw_climate_tab(ui, world, action),
+                InspectorTab::WeatherStations => draw_weather_stations_tab(ui, world),
                 InspectorTab::HydrologyAndBiomes => draw_hydrology_biomes_tab(ui, world, action),
                 InspectorTab::Landmasses => draw_landmasses_tab(ui, world),
                 InspectorTab::ImportExport => draw_import_export_tab(ui, world, action),
             }
         });
+}
+
+fn draw_weather_stations_tab(ui: &mut egui::Ui, world: &mut WorldState) {
+    let full_w = ui.available_width().max(180.0);
+
+    ui.label(RichText::new("Weather Stations Hub").strong().size(14.0));
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut world.show_stations, "Show Pins");
+        if ui
+            .small_button("📍 Pin on Map")
+            .on_hover_text("Click anywhere on the 2D/3D map to place or select a weather station")
+            .clicked()
+        {
+            world.brush.kind = BrushKind::PlaceStation;
+            world.show_stations = true;
+        }
+        if ui
+            .small_button("+ Add Station")
+            .on_hover_text("Add a new station at the currently inspected point (or 0°, 0°)")
+            .clicked()
+        {
+            let pos = world
+                .inspected_unit
+                .unwrap_or_else(|| terranova_core::unit_from_lat_lon(0.0, 0.0));
+            world.add_station_at(pos);
+            world.show_stations = true;
+        }
+    });
+
+    ui.add_space(4.0);
+
+    // 1. All Stations List
+    let mut click_st = None;
+    let mut del_st = None;
+    info_section(ui, &format!("STATIONS ({})", world.stations.len()), |ui| {
+        if world.stations.is_empty() {
+            ui.label(
+                RichText::new("No weather stations yet. Click 'Pin on Map' or '+ Add Station'.")
+                    .size(11.5)
+                    .color(Color32::from_rgb(156, 176, 206)),
+            );
+        }
+        for st in &world.stations {
+            let is_sel = world.selected_station_id == Some(st.id);
+            let (lat, lon) = st.lat_lon_deg();
+            ui.horizontal(|ui| {
+                let (sw, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                ui.painter().rect_filled(
+                    sw,
+                    CornerRadius::same(5),
+                    Color32::from_rgb(st.color_rgb[0], st.color_rgb[1], st.color_rgb[2]),
+                );
+                if ui
+                    .selectable_label(is_sel, format!("{} ({:+.1}°, {:+.1}°)", st.name, lat, lon))
+                    .clicked()
+                {
+                    click_st = Some(st.id);
+                }
+                if world.stations.len() > 1 && ui.small_button("×").clicked() {
+                    del_st = Some(st.id);
+                }
+            });
+        }
+    });
+
+    if let Some(id) = click_st {
+        world.selected_station_id = Some(id);
+        world.solar_profile_dirty = true;
+        world.climograph_dirty = true;
+    }
+    if let Some(id) = del_st {
+        world.stations.retain(|s| s.id != id);
+        if world.selected_station_id == Some(id) {
+            world.selected_station_id = world.stations.first().map(|s| s.id);
+        }
+        world.solar_profile_dirty = true;
+        world.climograph_dirty = true;
+        world.has_unsaved_changes = true;
+    }
+
+    let Some(sel_id) = world.selected_station_id else {
+        return;
+    };
+
+    // 2. Selected Station Properties (Name, Color, Coordinates)
+    let mut edited_station_pos = false;
+    let mut edited_station_meta = false;
+    let mut station_unit = None;
+    let mut station_lat_lon = (0.0_f64, 0.0_f64);
+    if let Some(st) = world.stations.iter_mut().find(|s| s.id == sel_id) {
+        info_section(ui, "STATION SETTINGS", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                let te = egui::TextEdit::singleline(&mut st.name)
+                    .desired_width((ui.available_width() - 4.0).max(80.0));
+                if ui.add(te).changed() {
+                    edited_station_meta = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Pin Color:");
+                if ui.color_edit_button_srgb(&mut st.color_rgb).changed() {
+                    edited_station_meta = true;
+                }
+                const QUICK_COLORS: [[u8; 3]; 7] = [
+                    [255, 210, 82],
+                    [98, 224, 245],
+                    [245, 118, 148],
+                    [132, 238, 148],
+                    [202, 152, 255],
+                    [255, 158, 92],
+                    [240, 246, 255],
+                ];
+                for c in QUICK_COLORS {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+                    let selected_col = st.color_rgb == c;
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::same(3),
+                        Color32::from_rgb(c[0], c[1], c[2]),
+                    );
+                    if selected_col {
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.5, Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if resp.clicked() {
+                        st.color_rgb = c;
+                        edited_station_meta = true;
+                    }
+                }
+            });
+
+            let (mut lat_deg, mut lon_deg) = st.lat_lon_deg();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Lat:");
+                let c1 = ui
+                    .add(
+                        egui::DragValue::new(&mut lat_deg)
+                            .speed(0.25)
+                            .range(-89.9..=89.9)
+                            .suffix("°"),
+                    )
+                    .changed();
+                ui.label("Lon:");
+                let c2 = ui
+                    .add(
+                        egui::DragValue::new(&mut lon_deg)
+                            .speed(0.25)
+                            .range(-180.0..=180.0)
+                            .suffix("°"),
+                    )
+                    .changed();
+                if c1 || c2 {
+                    st.pos_unit = terranova_core::unit_from_lat_lon(
+                        lat_deg.to_radians(),
+                        lon_deg.to_radians(),
+                    );
+                    edited_station_pos = true;
+                }
+            });
+        });
+        station_unit = Some(st.pos_unit);
+        station_lat_lon = st.lat_lon_deg();
+    }
+    if edited_station_pos {
+        world.solar_profile_dirty = true;
+        world.climograph_dirty = true;
+        world.has_unsaved_changes = true;
+    } else if edited_station_meta {
+        world.has_unsaved_changes = true;
+    }
+
+    let Some(unit) = station_unit else {
+        return;
+    };
+
+    // 3. Location, Terrain, Biome, Hydrology & Cryosphere Summary
+    let cell = world.mesh.locate_cell(unit);
+    let elev_m = world.terrain.elevation_m[cell];
+    let sea_m = world.planet.sea_level_m as f32;
+    let is_land = world.terrain.land_mask[cell];
+    info_section(ui, "TERRAIN, BIOME & HYDROLOGY", |ui| {
+        stat_row(
+            ui,
+            "Coordinates:",
+            format!("{:+.2}° Lat, {:+.2}° Lon", station_lat_lon.0, station_lat_lon.1),
+        );
+        stat_row(
+            ui,
+            "Elevation:",
+            format!(
+                "{:+.0} m ({})",
+                elev_m,
+                if !is_land {
+                    "Ocean / Sea"
+                } else if elev_m < sea_m {
+                    "Dry Below-Sea Basin"
+                } else {
+                    "Land"
+                }
+            ),
+        );
+        if let Some(ref bm) = world.biome_map {
+            if cell < bm.biome_id.len() {
+                let (_, bname) =
+                    biome_color_and_name(bm.biome_id[cell], &world.climate_cfg.custom_biomes);
+                stat_row(ui, "Biome:", bname);
+            }
+        }
+        if let Some(ref hydro) = world.hydrology {
+            if let Some(&q) = hydro.discharge_m3s.get(cell) {
+                if q > 1.0 {
+                    stat_row(ui, "River Discharge:", format!("{q:.1} m³/s"));
+                }
+            }
+            if let Some(&lk) = hydro.lake_kind.get(cell) {
+                if lk != LakeKind::None {
+                    stat_row(
+                        ui,
+                        "Lake / Basin:",
+                        format!("{} ({:.1} m)", lk.label(), hydro.lake_depth_m[cell]),
+                    );
+                }
+            }
+        }
+        if let Some(ref cryo) = world.cryosphere {
+            if cell < cryo.cryo_class.len() {
+                stat_row(ui, "Cryosphere Zone:", cryo.cryo_class[cell].label());
+            }
+            let ice_m = cryo.ice_thickness_m.get(cell).copied().unwrap_or(0.0);
+            if ice_m > 0.5 {
+                stat_row(ui, "Glacier Ice:", format!("{ice_m:.0} m thick"));
+            }
+        }
+    });
+
+    // 4. Climate, Current Weather, Climograph & Wind Rose
+    let cur_yf = world.preview_year_frac;
+    info_section(ui, "CLIMATE, CLIMOGRAPH & WIND ROSE", |ui| {
+        if let Some(ref clim) = world.climate {
+            let s = clim.sample_unit(unit, cur_yf);
+            let wl_spd = s.wind_speed_lower();
+            let wl_to = (s.wind_lower[0].atan2(s.wind_lower[1]).to_degrees()).rem_euclid(360.0);
+            let wl_from = (wl_to + 180.0).rem_euclid(360.0);
+            stat_row(
+                ui,
+                "Now (Air / Surface):",
+                format!("{:+.1}°C  /  {:+.1}°C", s.air_temp_c, s.sea_temp_c),
+            );
+            stat_row(
+                ui,
+                "Now (Press / Wind):",
+                format!(
+                    "{:.0} hPa  •  {:.1} m/s from {}",
+                    s.pressure_hpa,
+                    wl_spd,
+                    compass_label(wl_from)
+                ),
+            );
+            stat_row(
+                ui,
+                "Now (Cloud / Rain):",
+                format!(
+                    "{:.0}% cloud  •  {:.1} mm/d  •  RH {:.0}%",
+                    s.total_cloud() * 100.0,
+                    s.precip_mm_day,
+                    s.humidity * 100.0
+                ),
+            );
+            ui.add_space(4.0);
+        }
+
+        if let Some(cg) = world.ensure_selected_station_climograph().cloned() {
+            let chart_w = ui.available_width().max(160.0);
+            ui.label(
+                RichText::new(format!("Köppen-Geiger: {} — {}", cg.koppen_code, cg.koppen_name))
+                    .strong()
+                    .size(12.0)
+                    .color(Color32::from_rgb(138, 226, 178)),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Temp {:+.1}°C ({:+.1}..{:+.1}°C)  |  Precip {:.0} mm/yr (Snow {:.0})  |  Wind {:.1} m/s",
+                    cg.mean_temp_c,
+                    cg.min_temp_c,
+                    cg.max_temp_c,
+                    cg.annual_precip_mm,
+                    cg.annual_snow_mm,
+                    cg.mean_wind_ms
+                ))
+                .size(11.0)
+                .color(Color32::from_rgb(172, 208, 238)),
+            );
+            draw_station_climograph(ui, chart_w, 120.0, &cg, cur_yf);
+            draw_chart_legend_row(
+                ui,
+                &[
+                    (Color32::from_rgb(66, 148, 228), "Rain (mm)"),
+                    (Color32::from_rgb(186, 232, 252), "Snow (mm)"),
+                    (Color32::from_rgb(246, 98, 82), "Air Temp (°C)"),
+                    (Color32::WHITE, "Current Date"),
+                ],
+            );
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Annual Surface Wind Rose (Prevailing Direction Blowing FROM):")
+                    .size(11.5)
+                    .color(Color32::from_rgb(198, 218, 242)),
+            );
+            draw_wind_rose(ui, chart_w, 114.0, &cg);
+        } else {
+            ui.label(
+                RichText::new(
+                    "Full-year climate simulation needed for Köppen-Geiger, Climograph, and Wind Rose.",
+                )
+                .size(11.5)
+                .color(Color32::from_rgb(164, 184, 212)),
+            );
+            if ui.small_button("Open Climate & Weather Tab →").clicked() {
+                world.active_tab = InspectorTab::Climate;
+            }
+        }
+    });
+
+    // 5. Annual Solar, Sunrise/Sunset, Twilight & Ring-Eclipse Charts
+    let day_len_h = world.planet.day_length_hours;
+    let year_len_d = world.planet.year_length_earth_days;
+    if let Some(profile) = world.ensure_selected_station_profile().cloned() {
+        info_section(ui, "ANNUAL SOLAR, DAYLIGHT & RING-ECLIPSE CHARTS", |ui| {
+            let chart_w = ui.available_width().min(full_w).max(160.0);
+            ui.label(
+                RichText::new(format!(
+                    "Daylight: {:.1}h – {:.1}h  |  Mean Net: {:.0} W/m² (Clear {:.0})  |  Peak Ring Loss: {:.0}%",
+                    profile.min_daylight_hours,
+                    profile.max_daylight_hours,
+                    profile.annual_mean_net_w_m2,
+                    profile.annual_mean_clear_w_m2,
+                    profile.max_ring_loss_frac * 100.0
+                ))
+                .size(11.0)
+                .color(Color32::from_rgb(172, 212, 240)),
+            );
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Annual Sunrise, Sunset, Twilight & Ring-Eclipse Diagram (click to scrub):")
+                    .size(11.5)
+                    .color(Color32::from_rgb(198, 218, 242)),
+            );
+            if let Some(new_yf) = draw_annual_sunrise_chart(
+                ui,
+                chart_w,
+                132.0,
+                &profile,
+                day_len_h,
+                year_len_d,
+                cur_yf,
+            ) {
+                world.preview_year_frac = new_yf;
+                world.mark_dirty();
+            }
+            draw_chart_legend_row(
+                ui,
+                &[
+                    (Color32::from_rgb(242, 198, 92), "Daylight"),
+                    (Color32::from_rgb(192, 62, 58), "Ring/Eclipse"),
+                    (Color32::from_rgb(142, 82, 114), "Civil Twil."),
+                    (Color32::from_rgb(48, 66, 118), "Nautical"),
+                    (Color32::from_rgb(26, 36, 68), "Astro"),
+                    (Color32::from_rgb(14, 18, 32), "Night"),
+                    (Color32::WHITE, "Current Day"),
+                ],
+            );
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Annual Daily-Mean Insolation (W/m² — click to scrub):")
+                    .size(11.5)
+                    .color(Color32::from_rgb(198, 218, 242)),
+            );
+            if let Some(new_yf) = draw_annual_insolation_chart(
+                ui,
+                chart_w,
+                88.0,
+                &profile,
+                year_len_d,
+                cur_yf,
+            ) {
+                world.preview_year_frac = new_yf;
+                world.mark_dirty();
+            }
+            draw_chart_legend_row(
+                ui,
+                &[
+                    (Color32::from_rgb(245, 206, 98), "Clear-Sky (W/m²)"),
+                    (Color32::from_rgb(86, 212, 245), "Net w/ Rings (W/m²)"),
+                    (Color32::from_rgb(215, 76, 66), "Ring-Shadow Loss"),
+                    (Color32::WHITE, "Current Day"),
+                ],
+            );
+        });
+    }
 }
 
 fn compass_label(deg_cw_from_n: f32) -> &'static str {
@@ -3895,15 +4306,20 @@ fn draw_climate_tab(
                     .add_filter("Terranova Weather Archive", &["tnwx"])
                     .save_file()
                 {
-                    match clim.save_tnwx_file(&path) {
-                        Ok(()) => {
-                            *action = WorkbenchAction::SetStatus(
-                                format!("Saved weather checkpoint & frames to '{}'", path.display()),
-                                false,
-                            );
-                        }
-                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                    }
+                    let clim_c = clim.clone();
+                    *action = WorkbenchAction::RunIoJob(
+                        "Saving Weather Archive (.tnwx)...".to_owned(),
+                        Box::new(move || {
+                            clim_c.save_tnwx_file(&path)?;
+                            Ok(IoJobResult::Message {
+                                msg: format!(
+                                    "Saved weather checkpoint & frames to '{}'",
+                                    path.display()
+                                ),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
                 }
             }
         }
@@ -3912,13 +4328,15 @@ fn draw_climate_tab(
                 .add_filter("Terranova Weather Archive / Stream", &["tnwx", "tnwxs"])
                 .pick_file()
             {
-                match AnnualClimate::load_weather_file_auto(
-                    &path,
-                    &world.mesh,
-                    &world.terrain,
-                    &world.planet,
-                ) {
-                    Ok(loaded) => {
+                let mesh_c = world.mesh.clone();
+                let terrain_c = world.terrain.clone();
+                let planet_c = world.planet.clone();
+                *action = WorkbenchAction::RunIoJob(
+                    "Loading Weather Archive...".to_owned(),
+                    Box::new(move || {
+                        let loaded = AnnualClimate::load_weather_file_auto(
+                            &path, &mesh_c, &terrain_c, &planet_c,
+                        )?;
                         let lut = loaded
                             .sim_mesh
                             .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
@@ -3930,23 +4348,15 @@ fn draw_climate_tab(
                         } else {
                             ""
                         };
-                        world.climate_sim_cfg = loaded.config.clone();
-                        let (is_full, promo) = world.install_climate_dataset(loaded, lut);
-                        if !world.overlay.is_weather_overlay() {
-                            world.overlay = MapOverlay::WeatherComposite;
-                        }
-                        world.mark_dirty();
-                        let kind_tag = if is_full { "Full-Year" } else { "Partial Window" };
-                        let extra = promo.map(|p| format!(" • {p}")).unwrap_or_default();
-                        *action = WorkbenchAction::SetStatus(
-                            format!(
-                                "Loaded {kind_tag} weather{stream_tag} ({n_kf} frames, Days {s0:.1}–{s1:.1}){extra}"
+                        Ok(IoJobResult::LoadedWeather {
+                            climate: loaded,
+                            lut,
+                            status: format!(
+                                "Loaded weather{stream_tag} ({n_kf} frames, Days {s0:.1}–{s1:.1})"
                             ),
-                            false,
-                        );
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                        })
+                    }),
+                );
             }
         }
     });
@@ -4912,27 +5322,28 @@ fn draw_climate_tab(
                     .add_filter("Animated GIF", &["gif"])
                     .save_file()
                 {
-                    match export_weather_gif(
-                        &path,
-                        &world.mesh,
-                        &world.planet,
-                        &world.orbit,
-                        &world.terrain,
-                        clim,
-                        &world.weather_gif_cfg,
-                    ) {
-                        Ok(()) => {
-                            *action = WorkbenchAction::SetStatus(
-                                format!(
-                                    "Exported {} weather frames to '{}'",
-                                    world.weather_gif_cfg.frame_count,
+                    let mesh_c = world.mesh.clone();
+                    let planet_c = world.planet.clone();
+                    let orbit_c = world.orbit.clone();
+                    let terrain_c = world.terrain.clone();
+                    let clim_c = clim.clone();
+                    let cfg_c = world.weather_gif_cfg.clone();
+                    let frames = cfg_c.frame_count;
+                    *action = WorkbenchAction::RunIoJob(
+                        format!("Exporting Weather GIF ({frames} frames)..."),
+                        Box::new(move || {
+                            export_weather_gif(
+                                &path, &mesh_c, &planet_c, &orbit_c, &terrain_c, &clim_c, &cfg_c,
+                            )?;
+                            Ok(IoJobResult::Message {
+                                msg: format!(
+                                    "Exported {frames} weather frames to '{}'",
                                     path.display()
                                 ),
-                                false,
-                            )
-                        }
-                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                    }
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
                 }
             }
         }
@@ -5600,26 +6011,22 @@ fn draw_insolation_tab(
             .add_filter("Animated GIF", &["gif"])
             .save_file()
         {
-            match export_sunset_gif(
-                &path,
-                &world.mesh,
-                &world.planet,
-                &world.orbit,
-                &world.terrain,
-                &world.sunset_gif_cfg,
-            ) {
-                Ok(()) => {
-                    *action = WorkbenchAction::SetStatus(
-                        format!(
-                            "Exported {} frames to '{}'",
-                            world.sunset_gif_cfg.frame_count,
-                            path.display()
-                        ),
-                        false,
-                    )
-                }
-                Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-            }
+            let mesh_c = world.mesh.clone();
+            let planet_c = world.planet.clone();
+            let orbit_c = world.orbit.clone();
+            let terrain_c = world.terrain.clone();
+            let cfg_c = world.sunset_gif_cfg.clone();
+            let frames = cfg_c.frame_count;
+            *action = WorkbenchAction::RunIoJob(
+                format!("Exporting Sunset/Sundown GIF ({frames} frames)..."),
+                Box::new(move || {
+                    export_sunset_gif(&path, &mesh_c, &planet_c, &orbit_c, &terrain_c, &cfg_c)?;
+                    Ok(IoJobResult::Message {
+                        msg: format!("Exported {frames} frames to '{}'", path.display()),
+                        clear_world_unsaved: false,
+                    })
+                }),
+            );
         }
     }
 }
@@ -6151,25 +6558,26 @@ fn draw_tectonics_tab(
                         .add_filter("Animated GIF", &["gif"])
                         .save_file()
                     {
-                        match export_tectonic_drift_gif(
-                            &path,
-                            &world.mesh,
-                            &world.planet,
-                            &tec.snapshots,
-                            &world.gif_opts,
-                        ) {
-                            Ok(()) => {
-                                *action = WorkbenchAction::SetStatus(
-                                    format!(
-                                        "Exported {} frames to '{}'",
-                                        tec.snapshots.len(),
+                        let mesh_c = world.mesh.clone();
+                        let planet_c = world.planet.clone();
+                        let snaps_c = tec.snapshots.clone();
+                        let gif_c = world.gif_opts.clone();
+                        let n_frames = snaps_c.len();
+                        *action = WorkbenchAction::RunIoJob(
+                            format!("Exporting Tectonic Drift GIF ({n_frames} frames)..."),
+                            Box::new(move || {
+                                export_tectonic_drift_gif(
+                                    &path, &mesh_c, &planet_c, &snaps_c, &gif_c,
+                                )?;
+                                Ok(IoJobResult::Message {
+                                    msg: format!(
+                                        "Exported {n_frames} frames to '{}'",
                                         path.display()
                                     ),
-                                    false,
-                                )
-                            }
-                            Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                        }
+                                    clear_world_unsaved: false,
+                                })
+                            }),
+                        );
                     }
                 }
             });
@@ -7076,15 +7484,17 @@ fn draw_import_export_tab(
         .clicked()
     {
         if let Some(path) = world.import_path.clone() {
-            world.push_undo_snapshot();
-            match import_map_to_terrain(&path, &world.mesh, &world.planet, &world.import_opts) {
-                Ok((terrain, rep)) => {
-                    world.terrain = terrain;
-                    world.selected_landmass_id = None;
-                    world.clear_derived_m5_layers();
-                    world.mark_dirty();
-                    *action = WorkbenchAction::SetStatus(
-                        format!(
+            let mesh_c = world.mesh.clone();
+            let planet_c = world.planet.clone();
+            let opts_c = world.import_opts.clone();
+            *action = WorkbenchAction::RunIoJob(
+                "Importing Map onto Planet...".to_owned(),
+                Box::new(move || {
+                    let (terrain, rep) =
+                        import_map_to_terrain(&path, &mesh_c, &planet_c, &opts_c)?;
+                    Ok(IoJobResult::ImportedTerrain {
+                        terrain,
+                        status: format!(
                             "Imported {}×{} ({} mode, {} landmasses, {:.1}% land)",
                             rep.src_width,
                             rep.src_height,
@@ -7092,11 +7502,9 @@ fn draw_import_export_tab(
                             rep.landmass_count,
                             rep.land_fraction * 100.0
                         ),
-                        false,
-                    );
-                }
-                Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-            }
+                    })
+                }),
+            );
         }
     }
 
@@ -7138,21 +7546,21 @@ fn draw_import_export_tab(
             .add_filter("Heightmap", &[ext])
             .save_file()
         {
-            match export_heightmap(
-                &path,
-                &world.mesh,
-                &world.planet,
-                &world.terrain,
-                &world.export_opts,
-            ) {
-                Ok(()) => {
-                    *action = WorkbenchAction::SetStatus(
-                        format!("Exported heightmap to '{}'", path.display()),
-                        false,
-                    )
-                }
-                Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-            }
+            let mesh_c = world.mesh.clone();
+            let planet_c = world.planet.clone();
+            let terrain_c = world.terrain.clone();
+            let opts_c = world.export_opts.clone();
+            let fmt_lbl = opts_c.format.label();
+            *action = WorkbenchAction::RunIoJob(
+                format!("Exporting Heightmap ({fmt_lbl})..."),
+                Box::new(move || {
+                    export_heightmap(&path, &mesh_c, &planet_c, &terrain_c, &opts_c)?;
+                    Ok(IoJobResult::Message {
+                        msg: format!("Exported heightmap to '{}'", path.display()),
+                        clear_world_unsaved: false,
+                    })
+                }),
+            );
         }
     }
 
@@ -7174,21 +7582,20 @@ fn draw_import_export_tab(
                 .add_filter("PNG", &["png"])
                 .save_file()
             {
-                match export_shaded_color_png(
-                    &path,
-                    &world.mesh,
-                    &world.planet,
-                    &world.terrain,
-                    world.aux_export_res,
-                ) {
-                    Ok(()) => {
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Exported shaded map '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let mesh_c = world.mesh.clone();
+                let planet_c = world.planet.clone();
+                let terrain_c = world.terrain.clone();
+                let res_c = world.aux_export_res;
+                *action = WorkbenchAction::RunIoJob(
+                    "Exporting Shaded Color PNG...".to_owned(),
+                    Box::new(move || {
+                        export_shaded_color_png(&path, &mesh_c, &planet_c, &terrain_c, res_c)?;
+                        Ok(IoJobResult::Message {
+                            msg: format!("Exported shaded map '{}'", path.display()),
+                            clear_world_unsaved: false,
+                        })
+                    }),
+                );
             }
         }
         if ui.button("Landmask PNG").clicked() {
@@ -7197,15 +7604,19 @@ fn draw_import_export_tab(
                 .add_filter("PNG", &["png"])
                 .save_file()
             {
-                match export_landmask_png(&path, &world.mesh, &world.terrain, world.aux_export_res) {
-                    Ok(()) => {
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Exported landmask '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let mesh_c = world.mesh.clone();
+                let terrain_c = world.terrain.clone();
+                let res_c = world.aux_export_res;
+                *action = WorkbenchAction::RunIoJob(
+                    "Exporting Landmask PNG...".to_owned(),
+                    Box::new(move || {
+                        export_landmask_png(&path, &mesh_c, &terrain_c, res_c)?;
+                        Ok(IoJobResult::Message {
+                            msg: format!("Exported landmask '{}'", path.display()),
+                            clear_world_unsaved: false,
+                        })
+                    }),
+                );
             }
         }
         if ui.button("Normal Map PNG").clicked() {
@@ -7214,22 +7625,21 @@ fn draw_import_export_tab(
                 .add_filter("PNG", &["png"])
                 .save_file()
             {
-                match export_normal_map_png(
-                    &path,
-                    &world.mesh,
-                    &world.planet,
-                    &world.terrain,
-                    world.aux_export_res,
-                    world.normal_exaggeration,
-                ) {
-                    Ok(()) => {
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Exported normal map '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let mesh_c = world.mesh.clone();
+                let planet_c = world.planet.clone();
+                let terrain_c = world.terrain.clone();
+                let res_c = world.aux_export_res;
+                let exag = world.normal_exaggeration;
+                *action = WorkbenchAction::RunIoJob(
+                    "Exporting Normal Map PNG...".to_owned(),
+                    Box::new(move || {
+                        export_normal_map_png(&path, &mesh_c, &planet_c, &terrain_c, res_c, exag)?;
+                        Ok(IoJobResult::Message {
+                            msg: format!("Exported normal map '{}'", path.display()),
+                            clear_world_unsaved: false,
+                        })
+                    }),
+                );
             }
         }
         if ui.button("Shoreline Mask PNG").clicked() {
@@ -7238,20 +7648,19 @@ fn draw_import_export_tab(
                 .add_filter("PNG", &["png"])
                 .save_file()
             {
-                match export_shoreline_mask_png(
-                    &path,
-                    &world.mesh,
-                    &world.terrain,
-                    world.aux_export_res,
-                ) {
-                    Ok(()) => {
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Exported shoreline mask '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let mesh_c = world.mesh.clone();
+                let terrain_c = world.terrain.clone();
+                let res_c = world.aux_export_res;
+                *action = WorkbenchAction::RunIoJob(
+                    "Exporting Shoreline Mask PNG...".to_owned(),
+                    Box::new(move || {
+                        export_shoreline_mask_png(&path, &mesh_c, &terrain_c, res_c)?;
+                        Ok(IoJobResult::Message {
+                            msg: format!("Exported shoreline mask '{}'", path.display()),
+                            clear_world_unsaved: false,
+                        })
+                    }),
+                );
             }
         }
         if ui
@@ -7264,22 +7673,21 @@ fn draw_import_export_tab(
                     .add_filter("PNG", &["png"])
                     .save_file()
                 {
-                    match export_biomes_png(
-                        &path,
-                        &world.mesh,
-                        bm,
-                        &world.climate_cfg.custom_biomes,
-                        world.biome_palette,
-                        world.aux_export_res,
-                    ) {
-                        Ok(()) => {
-                            *action = WorkbenchAction::SetStatus(
-                                format!("Exported biome map '{}'", path.display()),
-                                false,
-                            )
-                        }
-                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                    }
+                    let mesh_c = world.mesh.clone();
+                    let bm_c = bm.clone();
+                    let custom_b = world.climate_cfg.custom_biomes.clone();
+                    let pal = world.biome_palette;
+                    let res_c = world.aux_export_res;
+                    *action = WorkbenchAction::RunIoJob(
+                        "Exporting Biomes PNG...".to_owned(),
+                        Box::new(move || {
+                            export_biomes_png(&path, &mesh_c, &bm_c, &custom_b, pal, res_c)?;
+                            Ok(IoJobResult::Message {
+                                msg: format!("Exported biome map '{}'", path.display()),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
                 }
             }
         }
@@ -7293,21 +7701,20 @@ fn draw_import_export_tab(
                     .add_filter("PNG", &["png"])
                     .save_file()
                 {
-                    match export_rivers_and_lakes_png(
-                        &path,
-                        &world.mesh,
-                        &world.terrain,
-                        hy,
-                        world.aux_export_res,
-                    ) {
-                        Ok(()) => {
-                            *action = WorkbenchAction::SetStatus(
-                                format!("Exported rivers & lakes '{}'", path.display()),
-                                false,
-                            )
-                        }
-                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                    }
+                    let mesh_c = world.mesh.clone();
+                    let terrain_c = world.terrain.clone();
+                    let hy_c = hy.clone();
+                    let res_c = world.aux_export_res;
+                    *action = WorkbenchAction::RunIoJob(
+                        "Exporting Rivers & Lakes PNG...".to_owned(),
+                        Box::new(move || {
+                            export_rivers_and_lakes_png(&path, &mesh_c, &terrain_c, &hy_c, res_c)?;
+                            Ok(IoJobResult::Message {
+                                msg: format!("Exported rivers & lakes '{}'", path.display()),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
                 }
             }
         }
@@ -7321,21 +7728,20 @@ fn draw_import_export_tab(
                     .add_filter("PNG", &["png"])
                     .save_file()
                 {
-                    match export_rainfall_basins_png(
-                        &path,
-                        &world.mesh,
-                        &world.terrain,
-                        hy,
-                        world.aux_export_res,
-                    ) {
-                        Ok(()) => {
-                            *action = WorkbenchAction::SetStatus(
-                                format!("Exported rainfall basins '{}'", path.display()),
-                                false,
-                            )
-                        }
-                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                    }
+                    let mesh_c = world.mesh.clone();
+                    let terrain_c = world.terrain.clone();
+                    let hy_c = hy.clone();
+                    let res_c = world.aux_export_res;
+                    *action = WorkbenchAction::RunIoJob(
+                        "Exporting Rainfall Basins PNG...".to_owned(),
+                        Box::new(move || {
+                            export_rainfall_basins_png(&path, &mesh_c, &terrain_c, &hy_c, res_c)?;
+                            Ok(IoJobResult::Message {
+                                msg: format!("Exported rainfall basins '{}'", path.display()),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
                 }
             }
         }
@@ -7349,21 +7755,20 @@ fn draw_import_export_tab(
                     .add_filter("PNG", &["png"])
                     .save_file()
                 {
-                    match export_cryosphere_png(
-                        &path,
-                        &world.mesh,
-                        &world.terrain,
-                        cr,
-                        world.aux_export_res,
-                    ) {
-                        Ok(()) => {
-                            *action = WorkbenchAction::SetStatus(
-                                format!("Exported cryosphere map '{}'", path.display()),
-                                false,
-                            )
-                        }
-                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                    }
+                    let mesh_c = world.mesh.clone();
+                    let terrain_c = world.terrain.clone();
+                    let cr_c = cr.clone();
+                    let res_c = world.aux_export_res;
+                    *action = WorkbenchAction::RunIoJob(
+                        "Exporting Cryosphere / Ice PNG...".to_owned(),
+                        Box::new(move || {
+                            export_cryosphere_png(&path, &mesh_c, &terrain_c, &cr_c, res_c)?;
+                            Ok(IoJobResult::Message {
+                                msg: format!("Exported cryosphere map '{}'", path.display()),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
                 }
             }
         }
@@ -7416,27 +7821,41 @@ fn draw_import_export_tab(
                     .add_filter("Astride Weather Exchange (.awx)", &["awx"])
                     .save_file()
                 {
-                    match export_awx_equirect(
-                        &path,
-                        &world.mesh,
-                        &world.planet,
-                        &world.orbit,
-                        &world.terrain,
-                        clim,
-                        &world.climate_cfg,
-                        world.hydrology.as_ref(),
-                        world.cryosphere.as_ref(),
-                        world.biome_map.as_ref(),
-                        &world.awx_export_opts,
-                    ) {
-                        Ok(()) => {
-                            *action = WorkbenchAction::SetStatus(
-                                format!("Exported equirectangular .awx to '{}'", path.display()),
-                                false,
-                            )
-                        }
-                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                    }
+                    let mesh_c = world.mesh.clone();
+                    let planet_c = world.planet.clone();
+                    let orbit_c = world.orbit.clone();
+                    let terrain_c = world.terrain.clone();
+                    let clim_c = clim.clone();
+                    let cfg_c = world.climate_cfg.clone();
+                    let hy_c = world.hydrology.clone();
+                    let cr_c = world.cryosphere.clone();
+                    let bm_c = world.biome_map.clone();
+                    let opts_c = world.awx_export_opts.clone();
+                    *action = WorkbenchAction::RunIoJob(
+                        "Exporting Equirectangular Weather (.awx)...".to_owned(),
+                        Box::new(move || {
+                            export_awx_equirect(
+                                &path,
+                                &mesh_c,
+                                &planet_c,
+                                &orbit_c,
+                                &terrain_c,
+                                &clim_c,
+                                &cfg_c,
+                                hy_c.as_ref(),
+                                cr_c.as_ref(),
+                                bm_c.as_ref(),
+                                &opts_c,
+                            )?;
+                            Ok(IoJobResult::Message {
+                                msg: format!(
+                                    "Exported equirectangular .awx to '{}'",
+                                    path.display()
+                                ),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
                 }
             }
         }
@@ -7454,27 +7873,38 @@ fn draw_import_export_tab(
                     .add_filter("Astride Geodesic Weather (.awxm)", &["awxm"])
                     .save_file()
                 {
-                    match export_awxm_geodesic(
-                        &path,
-                        &world.mesh,
-                        &world.planet,
-                        &world.orbit,
-                        &world.terrain,
-                        clim,
-                        &world.climate_cfg,
-                        world.hydrology.as_ref(),
-                        world.cryosphere.as_ref(),
-                        world.biome_map.as_ref(),
-                        &world.awx_export_opts,
-                    ) {
-                        Ok(()) => {
-                            *action = WorkbenchAction::SetStatus(
-                                format!("Exported geodesic .awxm to '{}'", path.display()),
-                                false,
-                            )
-                        }
-                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                    }
+                    let mesh_c = world.mesh.clone();
+                    let planet_c = world.planet.clone();
+                    let orbit_c = world.orbit.clone();
+                    let terrain_c = world.terrain.clone();
+                    let clim_c = clim.clone();
+                    let cfg_c = world.climate_cfg.clone();
+                    let hy_c = world.hydrology.clone();
+                    let cr_c = world.cryosphere.clone();
+                    let bm_c = world.biome_map.clone();
+                    let opts_c = world.awx_export_opts.clone();
+                    *action = WorkbenchAction::RunIoJob(
+                        "Exporting Geodesic Weather (.awxm)...".to_owned(),
+                        Box::new(move || {
+                            export_awxm_geodesic(
+                                &path,
+                                &mesh_c,
+                                &planet_c,
+                                &orbit_c,
+                                &terrain_c,
+                                &clim_c,
+                                &cfg_c,
+                                hy_c.as_ref(),
+                                cr_c.as_ref(),
+                                bm_c.as_ref(),
+                                &opts_c,
+                            )?;
+                            Ok(IoJobResult::Message {
+                                msg: format!("Exported geodesic .awxm to '{}'", path.display()),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
                 }
             }
         }
@@ -7827,22 +8257,28 @@ fn draw_import_export_tab(
                 .add_filter("SVG Vector Map", &["svg"])
                 .save_file()
             {
-                match export_vectors_svg(
-                    &path,
-                    &world.mesh,
-                    &world.terrain,
-                    world.tectonics.as_ref(),
-                    world.hydrology.as_ref(),
-                    &world.vector_export_opts,
-                ) {
-                    Ok(()) => {
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Exported SVG vectors to '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let mesh_c = world.mesh.clone();
+                let terrain_c = world.terrain.clone();
+                let tec_c = world.tectonics.clone();
+                let hy_c = world.hydrology.clone();
+                let opts_c = world.vector_export_opts.clone();
+                *action = WorkbenchAction::RunIoJob(
+                    "Exporting SVG Vector Map...".to_owned(),
+                    Box::new(move || {
+                        export_vectors_svg(
+                            &path,
+                            &mesh_c,
+                            &terrain_c,
+                            tec_c.as_ref(),
+                            hy_c.as_ref(),
+                            &opts_c,
+                        )?;
+                        Ok(IoJobResult::Message {
+                            msg: format!("Exported SVG vectors to '{}'", path.display()),
+                            clear_world_unsaved: false,
+                        })
+                    }),
+                );
             }
         }
         if ui.button("Export GeoJSON").clicked() {
@@ -7851,22 +8287,28 @@ fn draw_import_export_tab(
                 .add_filter("GeoJSON FeatureCollection", &["geojson", "json"])
                 .save_file()
             {
-                match export_vectors_geojson(
-                    &path,
-                    &world.mesh,
-                    &world.terrain,
-                    world.tectonics.as_ref(),
-                    world.hydrology.as_ref(),
-                    &world.vector_export_opts,
-                ) {
-                    Ok(()) => {
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Exported GeoJSON to '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let mesh_c = world.mesh.clone();
+                let terrain_c = world.terrain.clone();
+                let tec_c = world.tectonics.clone();
+                let hy_c = world.hydrology.clone();
+                let opts_c = world.vector_export_opts.clone();
+                *action = WorkbenchAction::RunIoJob(
+                    "Exporting GeoJSON Vectors...".to_owned(),
+                    Box::new(move || {
+                        export_vectors_geojson(
+                            &path,
+                            &mesh_c,
+                            &terrain_c,
+                            tec_c.as_ref(),
+                            hy_c.as_ref(),
+                            &opts_c,
+                        )?;
+                        Ok(IoJobResult::Message {
+                            msg: format!("Exported GeoJSON to '{}'", path.display()),
+                            clear_world_unsaved: false,
+                        })
+                    }),
+                );
             }
         }
         if ui.button("Planetary Almanac JSON").clicked() {
@@ -7875,28 +8317,40 @@ fn draw_import_export_tab(
                 .add_filter("JSON Almanac", &["json"])
                 .save_file()
             {
-                match export_planetary_almanac_json(
-                    &path,
-                    &world.mesh,
-                    &world.planet,
-                    &world.orbit,
-                    &world.terrain,
-                    world.tectonics.as_ref(),
-                    world.annual_climate.as_ref().or(world.climate.as_ref()),
-                    world.hydrology.as_ref(),
-                    world.cryosphere.as_ref(),
-                    world.biome_map.as_ref(),
-                    &world.climate_cfg,
-                    &world.stations,
-                ) {
-                    Ok(()) => {
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Exported Planetary Almanac to '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let mesh_c = world.mesh.clone();
+                let planet_c = world.planet.clone();
+                let orbit_c = world.orbit.clone();
+                let terrain_c = world.terrain.clone();
+                let tec_c = world.tectonics.clone();
+                let clim_c = world.annual_climate.as_ref().or(world.climate.as_ref()).cloned();
+                let hy_c = world.hydrology.clone();
+                let cr_c = world.cryosphere.clone();
+                let bm_c = world.biome_map.clone();
+                let cfg_c = world.climate_cfg.clone();
+                let st_c = world.stations.clone();
+                *action = WorkbenchAction::RunIoJob(
+                    "Exporting Planetary Almanac JSON...".to_owned(),
+                    Box::new(move || {
+                        export_planetary_almanac_json(
+                            &path,
+                            &mesh_c,
+                            &planet_c,
+                            &orbit_c,
+                            &terrain_c,
+                            tec_c.as_ref(),
+                            clim_c.as_ref(),
+                            hy_c.as_ref(),
+                            cr_c.as_ref(),
+                            bm_c.as_ref(),
+                            &cfg_c,
+                            &st_c,
+                        )?;
+                        Ok(IoJobResult::Message {
+                            msg: format!("Exported Planetary Almanac to '{}'", path.display()),
+                            clear_world_unsaved: false,
+                        })
+                    }),
+                );
             }
         }
         if ui.button("Weather Stations CSV").clicked() {
@@ -7905,25 +8359,34 @@ fn draw_import_export_tab(
                 .add_filter("CSV Spreadsheet", &["csv"])
                 .save_file()
             {
-                match export_weather_stations_csv(
-                    &path,
-                    &world.mesh,
-                    &world.planet,
-                    &world.orbit,
-                    &world.terrain,
-                    world.annual_climate.as_ref().or(world.climate.as_ref()),
-                    world.biome_map.as_ref(),
-                    &world.climate_cfg,
-                    &world.stations,
-                ) {
-                    Ok(()) => {
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Exported Weather Stations CSV to '{}'", path.display()),
-                            false,
-                        )
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                let mesh_c = world.mesh.clone();
+                let planet_c = world.planet.clone();
+                let orbit_c = world.orbit.clone();
+                let terrain_c = world.terrain.clone();
+                let clim_c = world.annual_climate.as_ref().or(world.climate.as_ref()).cloned();
+                let bm_c = world.biome_map.clone();
+                let cfg_c = world.climate_cfg.clone();
+                let st_c = world.stations.clone();
+                *action = WorkbenchAction::RunIoJob(
+                    "Exporting Weather Stations CSV...".to_owned(),
+                    Box::new(move || {
+                        export_weather_stations_csv(
+                            &path,
+                            &mesh_c,
+                            &planet_c,
+                            &orbit_c,
+                            &terrain_c,
+                            clim_c.as_ref(),
+                            bm_c.as_ref(),
+                            &cfg_c,
+                            &st_c,
+                        )?;
+                        Ok(IoJobResult::Message {
+                            msg: format!("Exported Weather Stations CSV to '{}'", path.display()),
+                            clear_world_unsaved: false,
+                        })
+                    }),
+                );
             }
         }
     });

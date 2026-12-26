@@ -656,3 +656,23 @@ Diagnosed via exact step-by-step global enthalpy budgeting why `L5+` native GCM 
 
 - **Unsaved Progress Close Guard Fix:** Moved `ViewportCommand::CancelClose` interception into `eframe::App::logic(...)` so both normal window closes and minimized/occluded taskbar closes are intercepted reliably; broadened `has_unsaved_progress()` to cover newly created unsaved worlds, all `PixelMapCanvas` mutations (`mark_dirty()`), and active Creator / Stellar Creator sessions.
 - **Version Bump:** Bumped workspace version to `1.0.2` (`Cargo.toml`, `README.md`).
+
+
+## Weather Stations Hub Tab (`InspectorTab::WeatherStations`)
+
+- **Dedicated Right-Inspector Tab (`state.rs`, `ui.rs`):** Added **`Weather Stations`** alongside `Climate & Weather` and `Insolation & Sun` as a single unified hub for all weather stations.
+- **Station List & Customization:** Lists all weather stations with color swatches, coordinates, quick `📍 Pin on Map` / `+ Add Station` / delete controls, and editable **Name**, **Pin Color** (full sRGB color picker + 7 quick preset swatches), and **Lat / Lon** coordinates.
+- **Unified Telemetry & Charts for Selected Station:** Consolidates Terrain/Elevation/Biome/Hydrology/Cryosphere summary, live current-date weather telemetry, Köppen-Geiger classification, **Annual Climograph**, **Annual Surface Wind Rose**, and interactive click-to-scrub **Annual Sunrise/Sunset/Twilight/Ring-Eclipse** & **Annual Daily-Mean Insolation** charts in one view.
+- **Map Pin Click Integration:** Clicking or placing a station on the 2D/3D map now updates both solar & climograph caches and switches directly to the `Weather Stations` tab (when not already on `Climate & Weather` or `Insolation & Sun`).
+- **Verification:** `cargo test -p terranova-app --release` passing with **0 warnings**.
+
+
+## Non-Blocking Background Import / Export / Save Loading Bar
+
+- **Async I/O Job Queue (`PendingIoJob` & `IoJobResult` in `state.rs`):** Added a background worker thread runner (`AppModel::start_io_job` / `poll_pending_io_job`) with elapsed timer so file saves, exports, and imports never freeze the UI thread.
+- **Animated Loading Bar Overlay (`main.rs`):** Upgraded the foreground progress overlay to render a live animated `egui::ProgressBar`, spinner, operation label, and elapsed seconds readout (`Working... (X.Xs)`).
+- **Offloaded All Heavy File Operations (`ui.rs`, `creator_screens.rs`, `pixel_canvas.rs`, `state.rs`):**
+  - **Saves:** Workbench `.terranova` Save Project (including weather archive compression), Weather `.tnwx` Archive Save, Geodesic Creator `.terranova` Draft Save, and 2D Pixel Creator `.tnpx` Draft Save.
+  - **Imports / Loads:** Workbench Map Import (`import_map_to_terrain`), Weather Archive/Stream Load (`.tnwx` / `.tnwxs`), Geodesic Creator Draft Load, and 2D Pixel Creator `.tnpx` Draft Load.
+  - **Exports:** Heightmap (PNG/TIFF/R16), Shaded/Landmask/Normal/Shoreline/Biomes/Rivers & Lakes/Rainfall Basins/Cryosphere PNGs, `.awx` & `.awxm` Weather Exchanges, Weather/Sunset/Tectonic Drift Animated GIFs, SVG/GeoJSON Vectors, Planetary Almanac JSON, and Weather Stations CSV.
+- **Verification:** `cargo test -p terranova-app --release` passing with **0 warnings**.

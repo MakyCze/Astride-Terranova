@@ -241,11 +241,15 @@ impl eframe::App for TerranovaApp {
 
         let ctx = ui.ctx().clone();
 
-        // Poll async background world/mesh builder (L5–L10) & climate solver
+        // Poll async background world/mesh builder (L5–L10), climate solver & file I/O jobs
         if self.app.poll_pending_job() {
             self.uploaded_2d_rev = u64::MAX;
         }
         let _ = self.app.poll_pending_climate_job();
+        if self.app.poll_pending_io_job() {
+            self.uploaded_2d_rev = u64::MAX;
+            self.uploaded_creator_2d_rev = u64::MAX;
+        }
 
         // Workbench shortcuts & orbital animation
         let mut animating_orbit = false;
@@ -545,28 +549,49 @@ impl eframe::App for TerranovaApp {
                         });
                 });
         } else if let Some(job_label) = self.app.active_job_label().map(str::to_owned) {
+            let io_elapsed = self.app.active_io_elapsed_secs();
+            let t_sec = ctx.input(|i| i.time) as f32;
+            // Smooth oscillating bar fill (0.15..0.92) + built-in stripe animation so imports/exports
+            // clearly show live progress without ever freezing the UI.
+            let pulse_frac = 0.18 + 0.72 * (0.5 - 0.5 * (t_sec * 1.45).cos());
             egui::Area::new(egui::Id::unique("async_build_overlay"))
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .order(egui::Order::Foreground)
                 .show(&ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(14, 20, 34, 242))
+                        .fill(Color32::from_rgba_unmultiplied(14, 20, 34, 246))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(26, 18))
                         .stroke(Stroke::new(1.5, Color32::from_rgb(92, 152, 232)))
                         .show(ui, |ui| {
+                            ui.set_min_width(360.0);
                             ui.vertical_centered(|ui| {
-                                ui.spinner();
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(&job_label)
-                                        .strong()
-                                        .size(14.5)
-                                        .color(Color32::from_rgb(225, 240, 255)),
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(&job_label)
+                                            .strong()
+                                            .size(14.5)
+                                            .color(Color32::from_rgb(225, 240, 255)),
+                                    );
+                                });
+                                ui.add_space(10.0);
+                                let bar_text = if let Some(el) = io_elapsed {
+                                    format!("Working...  ({el:.1}s)")
+                                } else {
+                                    "Working on background threads...".to_owned()
+                                };
+                                ui.add(
+                                    egui::ProgressBar::new(pulse_frac)
+                                        .desired_width(340.0)
+                                        .text(bar_text)
+                                        .animate(true),
                                 );
+                                ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Running on background worker threads...")
-                                        .size(11.5)
+                                    RichText::new("Running on background worker thread — window stays responsive.")
+                                        .size(11.0)
                                         .color(Color32::from_rgb(148, 175, 210)),
                                 );
                             });

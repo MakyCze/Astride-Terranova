@@ -450,6 +450,7 @@ pub fn draw_fullscreen_creator_map_editor(
     let mut go_back = false;
     let mut create_now = false;
     let mut status_update: Option<(String, bool)> = None;
+    let mut queued_io: Option<(String, Box<dyn FnOnce() -> Result<crate::state::IoJobResult, String> + Send>)> = None;
 
     let Some(ref mut world) = app.creator_editor_world else {
         app.screen = AppScreen::CreateProject;
@@ -517,13 +518,8 @@ pub fn draw_fullscreen_creator_map_editor(
                         .add_filter("Terranova Project Draft", &["terranova"])
                         .save_file()
                     {
-                        match world.to_project().save_to_file(&path) {
-                            Ok(()) => {
-                                world.has_unsaved_changes = false;
-                                status_update = Some((format!("Saved Creator draft to '{}'", path.display()), false));
-                            }
-                            Err(e) => status_update = Some((e, true)),
-                        }
+                        let task = world.build_async_project_save_task(path, true);
+                        queued_io = Some(("Saving Creator Draft (.terranova)...".to_owned(), task));
                     }
                 }
                 if ui
@@ -535,27 +531,29 @@ pub fn draw_fullscreen_creator_map_editor(
                         .add_filter("Terranova Project Draft", &["terranova"])
                         .pick_file()
                     {
-                        match terranova_core::TerranovaProject::load_from_file(&path) {
-                            Ok(mut proj) => {
+                        let target_mesh = world.mesh.clone();
+                        let sea_m = world.planet.sea_level_m as f32;
+                        queued_io = Some((
+                            "Loading Creator Draft (.terranova)...".to_owned(),
+                            Box::new(move || {
+                                let mut proj = terranova_core::TerranovaProject::load_from_file(&path)?;
                                 let lvl = proj.terrain.mesh_level.clamp(4, 10);
                                 let m = terranova_core::GeodesicMesh::build(lvl);
-                                if proj.terrain.cell_count() == m.cell_count() {
-                                    proj.terrain.ensure_relief_mask_len();
-                                    let resampled = if m.level == world.mesh.level {
-                                        proj.terrain
-                                    } else {
-                                        proj.terrain.resample_to_mesh(&m, &world.mesh, world.planet.sea_level_m as f32)
-                                    };
-                                    world.terrain = resampled;
-                                    world.resegment_and_mark_dirty();
-                                    world.has_unsaved_changes = false;
-                                    status_update = Some((format!("Loaded Creator draft '{}'", path.display()), false));
-                                } else {
-                                    status_update = Some(("Draft terrain cell count mismatch".to_owned(), true));
+                                if proj.terrain.cell_count() != m.cell_count() {
+                                    return Err("Draft terrain cell count mismatch".to_owned());
                                 }
-                            }
-                            Err(e) => status_update = Some((e, true)),
-                        }
+                                proj.terrain.ensure_relief_mask_len();
+                                let resampled = if m.level == target_mesh.level {
+                                    proj.terrain
+                                } else {
+                                    proj.terrain.resample_to_mesh(&m, &target_mesh, sea_m)
+                                };
+                                Ok(crate::state::IoJobResult::LoadedCreatorTerrain {
+                                    terrain: resampled,
+                                    status: format!("Loaded Creator draft '{}'", path.display()),
+                                })
+                            }),
+                        ));
                     }
                 }
 
@@ -1095,6 +1093,9 @@ pub fn draw_fullscreen_creator_map_editor(
     if let Some((msg, err)) = status_update {
         app.set_status(msg, err);
     }
+    if let Some((lbl, task)) = queued_io {
+        app.start_io_job(lbl, task);
+    }
 
     if create_now {
         app.start_create_world_from_draft();
@@ -1117,7 +1118,7 @@ fn draw_fullscreen_pixel_map_editor(
     let is_tt = app.creator_editor_is_twotone;
     let mut go_back = false;
     let mut create_now = false;
-    let mut pix_status: Option<(String, bool)> = None;
+    let mut pix_io: Option<(String, Box<dyn FnOnce() -> Result<crate::state::IoJobResult, String> + Send>)> = None;
     let planet = app.draft.planet.clone();
 
     let Some(ref mut canvas) = app.creator_pixel_canvas else {
@@ -1188,12 +1189,17 @@ fn draw_fullscreen_pixel_map_editor(
                         .add_filter("Terranova Pixel Draft", &["tnpx"])
                         .save_file()
                     {
-                        match canvas.save_draft_file(&path) {
-                            Ok(()) => {
-                                pix_status = Some((format!("Saved pixel draft to '{}'", path.display()), false));
-                            }
-                            Err(e) => pix_status = Some((e, true)),
-                        }
+                        let save_task = canvas.build_async_draft_save_task(path.clone());
+                        pix_io = Some((
+                            "Saving Pixel Map Draft (.tnpx)...".to_owned(),
+                            Box::new(move || {
+                                save_task()?;
+                                Ok(crate::state::IoJobResult::SavedCreatorDraft {
+                                    is_pixel: true,
+                                    status: format!("Saved pixel draft to '{}'", path.display()),
+                                })
+                            }),
+                        ));
                     }
                 }
                 if ui
@@ -1205,13 +1211,18 @@ fn draw_fullscreen_pixel_map_editor(
                         .add_filter("Terranova Pixel Draft", &["tnpx"])
                         .pick_file()
                     {
-                        match crate::pixel_canvas::PixelMapCanvas::load_draft_file(&path, &planet) {
-                            Ok(loaded) => {
-                                *canvas = loaded;
-                                pix_status = Some((format!("Loaded pixel draft '{}'", path.display()), false));
-                            }
-                            Err(e) => pix_status = Some((e, true)),
-                        }
+                        let planet_c = planet.clone();
+                        pix_io = Some((
+                            "Loading Pixel Map Draft (.tnpx)...".to_owned(),
+                            Box::new(move || {
+                                let loaded =
+                                    crate::pixel_canvas::PixelMapCanvas::load_draft_file(&path, &planet_c)?;
+                                Ok(crate::state::IoJobResult::LoadedPixelDraft {
+                                    canvas: loaded,
+                                    status: format!("Loaded pixel draft '{}'", path.display()),
+                                })
+                            }),
+                        ));
                     }
                 }
 
@@ -1645,8 +1656,8 @@ fn draw_fullscreen_pixel_map_editor(
             canvas.show_viewport(ui, &planet, tex_2d, tex_detail, vp_rect);
         });
 
-    if let Some((msg, is_err)) = pix_status {
-        app.set_status(msg, is_err);
+    if let Some((lbl, task)) = pix_io {
+        app.start_io_job(lbl, task);
     }
 
     if create_now {

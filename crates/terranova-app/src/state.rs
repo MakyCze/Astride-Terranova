@@ -631,6 +631,7 @@ pub enum InspectorTab {
     Tectonics,
     Insolation,
     Climate,
+    WeatherStations,
     HydrologyAndBiomes,
     Landmasses,
     ImportExport,
@@ -645,6 +646,7 @@ impl InspectorTab {
             Self::Tectonics => "Tectonics",
             Self::Insolation => "Insolation & Sun",
             Self::Climate => "Climate & Weather",
+            Self::WeatherStations => "Weather Stations",
             Self::HydrologyAndBiomes => "Hydrology & Biomes",
             Self::Landmasses => "Landmasses",
             Self::ImportExport => "Import / Export",
@@ -695,6 +697,48 @@ pub struct WorldBuildOutput {
 pub struct PendingJob {
     pub label: String,
     pub rx: Receiver<Result<WorldBuildOutput, String>>,
+}
+
+/// Completed result of a background import, export, or save task (`PendingIoJob`).
+pub enum IoJobResult {
+    /// Save or export finished with a status message.
+    Message {
+        msg: String,
+        clear_world_unsaved: bool,
+    },
+    /// Workbench map import (`import_map_to_terrain`) finished.
+    ImportedTerrain {
+        terrain: PlanetTerrain,
+        status: String,
+    },
+    /// Weather checkpoint/stream file load finished.
+    LoadedWeather {
+        climate: AnnualClimate,
+        lut: EquirectLut,
+        status: String,
+    },
+    /// Creator 2D Pixel Editor `.tnpx` draft loaded.
+    LoadedPixelDraft {
+        canvas: PixelMapCanvas,
+        status: String,
+    },
+    /// Creator Geodesic Editor `.terranova` draft loaded.
+    LoadedCreatorTerrain {
+        terrain: PlanetTerrain,
+        status: String,
+    },
+    /// Creator draft saved cleanly (clears unsaved flag on the active Creator editor).
+    SavedCreatorDraft {
+        is_pixel: bool,
+        status: String,
+    },
+}
+
+/// Non-blocking background I/O task (saves, exports, imports) with elapsed timer for the loading bar.
+pub struct PendingIoJob {
+    pub label: String,
+    pub started_at: std::time::Instant,
+    pub rx: Receiver<Result<IoJobResult, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1320,6 +1364,7 @@ impl WorldState {
         self.selected_station_id = Some(next_id);
         self.solar_profile_dirty = true;
         self.climograph_dirty = true;
+        self.has_unsaved_changes = true;
         next_id
     }
 
@@ -1463,6 +1508,78 @@ impl WorldState {
         self.selected_landmass_id = None;
         self.clear_derived_m5_layers();
         self.mark_dirty();
+    }
+
+    /// Captures all project data quickly on the UI thread and returns a `Send` closure that
+    /// compresses weather archives and writes the `.terranova` file entirely on a background thread.
+    pub fn build_async_project_save_task(
+        &self,
+        path: PathBuf,
+        is_creator_draft: bool,
+    ) -> Box<dyn FnOnce() -> Result<IoJobResult, String> + Send> {
+        let save_clim = self
+            .annual_climate
+            .as_ref()
+            .or(self.partial_climate.as_ref())
+            .cloned();
+        let mut sys_clone = self.star_system.clone();
+        if let Some(ref mut sys) = sys_clone {
+            if let Some(b) = sys.body_mut(sys.active_body_id) {
+                b.planet_params = self.planet.clone();
+                b.sync_body_from_planet_params();
+            }
+        }
+        let simulation_mode = self.simulation_mode;
+        let planet = self.planet.clone();
+        let orbit = self.orbit.clone();
+        let terrain = self.terrain.clone();
+        let secondary_worlds: Vec<SavedSecondaryWorld> =
+            self.secondary_worlds.values().cloned().collect();
+        let climate_forcing_json = self.climate_cfg.to_json_string().ok();
+        let stations = self.stations.clone();
+
+        Box::new(move || {
+            let (weather_checkpoint_bytes, linked_weather_stream_path) =
+                if let Some(clim) = save_clim {
+                    if clim.is_disk_streamed() {
+                        (
+                            None,
+                            clim.stream_file_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned()),
+                        )
+                    } else {
+                        (clim.to_archive_bytes().ok(), None)
+                    }
+                } else {
+                    (None, None)
+                };
+            let proj = TerranovaProject {
+                format_version: TerranovaProject::CURRENT_VERSION,
+                simulation_mode,
+                planet,
+                orbit,
+                terrain,
+                star_system: sys_clone,
+                weather_checkpoint_bytes,
+                linked_weather_stream_path,
+                secondary_worlds,
+                climate_forcing_json,
+                stations,
+            };
+            proj.save_to_file(&path)?;
+            if is_creator_draft {
+                Ok(IoJobResult::SavedCreatorDraft {
+                    is_pixel: false,
+                    status: format!("Saved Creator draft to '{}'", path.display()),
+                })
+            } else {
+                Ok(IoJobResult::Message {
+                    msg: format!("Saved project to '{}'", path.display()),
+                    clear_world_unsaved: true,
+                })
+            }
+        })
     }
 
     pub fn to_project(&self) -> TerranovaProject {
@@ -1967,6 +2084,7 @@ pub struct AppModel {
     pub stellar_speed_days_per_s: f64,
     pub pending_job: Option<PendingJob>,
     pub pending_climate_job: Option<PendingClimateJob>,
+    pub pending_io_job: Option<PendingIoJob>,
     /// Monotonic epoch incremented on world replacement/planet switch/level change so stale
     /// background climate jobs can never overwrite a newly opened or switched world!
     pub world_epoch: u64,
@@ -2001,6 +2119,7 @@ impl AppModel {
             stellar_speed_days_per_s: 14.0,
             pending_job: None,
             pending_climate_job: None,
+            pending_io_job: None,
             world_epoch: 1,
             status_message: "Welcome to Astride-Terranova — Create or open a world project."
                 .to_owned(),
@@ -2283,14 +2402,131 @@ impl AppModel {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.pending_job.is_some() || self.pending_climate_job.is_some()
+        self.pending_job.is_some()
+            || self.pending_climate_job.is_some()
+            || self.pending_io_job.is_some()
     }
 
     pub fn active_job_label(&self) -> Option<&str> {
-        self.pending_job
+        self.pending_io_job
             .as_ref()
             .map(|j| j.label.as_str())
+            .or_else(|| self.pending_job.as_ref().map(|j| j.label.as_str()))
             .or_else(|| self.pending_climate_job.as_ref().map(|j| j.label.as_str()))
+    }
+
+    pub fn active_io_elapsed_secs(&self) -> Option<f32> {
+        self.pending_io_job
+            .as_ref()
+            .map(|j| j.started_at.elapsed().as_secs_f32())
+    }
+
+    /// Runs a heavy import, export, or save operation on a background thread with a live loading bar.
+    pub fn start_io_job(
+        &mut self,
+        label: impl Into<String>,
+        work: Box<dyn FnOnce() -> Result<IoJobResult, String> + Send>,
+    ) {
+        if self.is_busy() {
+            self.set_status("Another background task is already running...", true);
+            return;
+        }
+        let label = label.into();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = work();
+            let _ = tx.send(res);
+        });
+        self.pending_io_job = Some(PendingIoJob {
+            label,
+            started_at: std::time::Instant::now(),
+            rx,
+        });
+    }
+
+    /// Polls any active background I/O job and applies its result to `AppModel`.
+    pub fn poll_pending_io_job(&mut self) -> bool {
+        let Some(ref job) = self.pending_io_job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(Ok(result)) => {
+                self.pending_io_job = None;
+                match result {
+                    IoJobResult::Message {
+                        msg,
+                        clear_world_unsaved,
+                    } => {
+                        if clear_world_unsaved {
+                            if let Some(ref mut w) = self.world {
+                                w.has_unsaved_changes = false;
+                            }
+                        }
+                        self.set_status(msg, false);
+                    }
+                    IoJobResult::ImportedTerrain { terrain, status } => {
+                        if let Some(ref mut w) = self.world {
+                            if terrain.cell_count() == w.mesh.cell_count() {
+                                w.push_undo_snapshot();
+                                w.terrain = terrain;
+                                w.selected_landmass_id = None;
+                                w.tectonics = None;
+                                w.resegment_and_mark_dirty();
+                                w.clear_derived_m5_layers();
+                            }
+                        }
+                        self.set_status(status, false);
+                    }
+                    IoJobResult::LoadedWeather {
+                        climate,
+                        lut,
+                        status,
+                    } => {
+                        if let Some(ref mut w) = self.world {
+                            w.install_climate_dataset(climate, lut);
+                            w.has_unsaved_changes = true;
+                        }
+                        self.set_status(status, false);
+                    }
+                    IoJobResult::LoadedPixelDraft { canvas, status } => {
+                        self.creator_pixel_canvas = Some(canvas);
+                        self.set_status(status, false);
+                    }
+                    IoJobResult::LoadedCreatorTerrain { terrain, status } => {
+                        if let Some(ref mut w) = self.creator_editor_world {
+                            if terrain.cell_count() == w.mesh.cell_count() {
+                                w.terrain = terrain;
+                                w.resegment_and_mark_dirty();
+                                w.has_unsaved_changes = false;
+                            }
+                        }
+                        self.set_status(status, false);
+                    }
+                    IoJobResult::SavedCreatorDraft { is_pixel, status } => {
+                        if is_pixel {
+                            if let Some(ref mut c) = self.creator_pixel_canvas {
+                                c.has_unsaved_changes = false;
+                            }
+                        } else if let Some(ref mut w) = self.creator_editor_world {
+                            w.has_unsaved_changes = false;
+                        }
+                        self.set_status(status, false);
+                    }
+                }
+                true
+            }
+            Ok(Err(err)) => {
+                self.pending_io_job = None;
+                self.set_status(err, true);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_io_job = None;
+                self.set_status("Background import/export worker exited unexpectedly".to_owned(), true);
+                true
+            }
+        }
     }
 
     /// Launches async coupled 5-layer atmosphere + ocean climate simulation on background threads.

@@ -227,9 +227,45 @@ impl PixelMapCanvas {
         }
     }
 
-    /// Saves the full 2D Pixel Map Editor canvas (landmask, 16-bit elevation, relief masks,
-    /// coast/shoreline modifiers, and bathymetry hints) atomically to a compact gzipped `.tnpx` draft!
-    pub fn save_draft_file(&mut self, path: &Path) -> Result<(), String> {
+    /// Captures the raw pixel/mask layers and returns a `Send` background writer for `.tnpx` drafts.
+    pub fn build_async_draft_save_task(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
+        let width = self.width;
+        let height = self.height;
+        let two_tone_mode = self.two_tone_mode;
+        let land_mask = self.land_mask.clone();
+        let elev_u16 = self.elev_u16.clone();
+        let relief_mask = self.relief_mask.clone();
+        let shoreline_mod = self.shoreline_mod.clone();
+        let bath_hint = self.bath_hint.clone();
+        Box::new(move || {
+            Self::write_draft_file_raw(
+                &path,
+                width,
+                height,
+                two_tone_mode,
+                &land_mask,
+                &elev_u16,
+                &relief_mask,
+                &shoreline_mod,
+                &bath_hint,
+            )
+        })
+    }
+
+    fn write_draft_file_raw(
+        path: &Path,
+        width: u32,
+        height: u32,
+        two_tone_mode: bool,
+        land_mask: &[u8],
+        elev_u16: &[u16],
+        relief_mask: &[u8],
+        shoreline_mod: &[u8],
+        bath_hint: &[i8],
+    ) -> Result<(), String> {
         use std::io::Write;
         let tmp = path.with_extension("tnpx.tmp");
         {
@@ -237,24 +273,24 @@ impl PixelMapCanvas {
                 .map_err(|e| format!("Failed to create '{}': {e}", tmp.display()))?;
             f.write_all(b"TNPX1\0")
                 .map_err(|e| format!("Failed to write header: {e}"))?;
-            f.write_all(&self.width.to_le_bytes())
+            f.write_all(&width.to_le_bytes())
                 .map_err(|e| format!("Failed to write width: {e}"))?;
-            f.write_all(&self.height.to_le_bytes())
+            f.write_all(&height.to_le_bytes())
                 .map_err(|e| format!("Failed to write height: {e}"))?;
-            f.write_all(&[u8::from(self.two_tone_mode)])
+            f.write_all(&[u8::from(two_tone_mode)])
                 .map_err(|e| format!("Failed to write mode: {e}"))?;
 
             let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
-            enc.write_all(&self.land_mask)
+            enc.write_all(land_mask)
                 .map_err(|e| format!("Failed to compress land mask: {e}"))?;
-            let elev_bytes: &[u8] = bytemuck::cast_slice(&self.elev_u16);
+            let elev_bytes: &[u8] = bytemuck::cast_slice(elev_u16);
             enc.write_all(elev_bytes)
                 .map_err(|e| format!("Failed to compress elevation: {e}"))?;
-            enc.write_all(&self.relief_mask)
+            enc.write_all(relief_mask)
                 .map_err(|e| format!("Failed to compress relief mask: {e}"))?;
-            enc.write_all(&self.shoreline_mod)
+            enc.write_all(shoreline_mod)
                 .map_err(|e| format!("Failed to compress shoreline mod: {e}"))?;
-            let bath_u8: &[u8] = bytemuck::cast_slice(&self.bath_hint);
+            let bath_u8: &[u8] = bytemuck::cast_slice(bath_hint);
             enc.write_all(bath_u8)
                 .map_err(|e| format!("Failed to compress bathymetry: {e}"))?;
             let mut inner = enc
@@ -267,7 +303,23 @@ impl PixelMapCanvas {
         std::fs::rename(&tmp, path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("Failed to finalize '{}': {e}", path.display())
-        })?;
+        })
+    }
+
+    /// Saves the full 2D Pixel Map Editor canvas (landmask, 16-bit elevation, relief masks,
+    /// coast/shoreline modifiers, and bathymetry hints) atomically to a compact gzipped `.tnpx` draft!
+    pub fn save_draft_file(&mut self, path: &Path) -> Result<(), String> {
+        Self::write_draft_file_raw(
+            path,
+            self.width,
+            self.height,
+            self.two_tone_mode,
+            &self.land_mask,
+            &self.elev_u16,
+            &self.relief_mask,
+            &self.shoreline_mod,
+            &self.bath_hint,
+        )?;
         self.has_unsaved_changes = false;
         Ok(())
     }

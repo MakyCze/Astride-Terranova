@@ -28,7 +28,167 @@ pub fn earth_heightmap_import_options() -> MapImportOptions {
         },
         aspect_fit: AspectFitMode::Stretch,
         adjustments: HeightmapAdjustments::default(),
+        source_projection: SourceProjection::Equirectangular,
+        lat_span_deg: 90.0,
     }
+}
+
+/// Cartographic projection of the source 2D map being imported.
+/// Terranova automatically un-warps (reprojects) the source image onto the 3D sphere
+/// and 2:1 Equirectangular internal representation so continents keep their true shapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SourceProjection {
+    /// Standard 2:1 Equirectangular (Plate Carrée) — no reprojection.
+    #[default]
+    Equirectangular,
+    /// Web / Standard Mercator (clipped to ±85.05° or Latitude Span) — removes polar bloat.
+    Mercator,
+    /// Mollweide equal-area oval projection — unwarps oval world maps.
+    Mollweide,
+    /// Sinusoidal (Sanson-Flamsteed) equal-area projection.
+    Sinusoidal,
+    /// Equal-Area Cylindrical (Gall-Peters / Lambert) — fixes vertical equatorial stretch.
+    EqualAreaCylindrical,
+    /// Robinson pseudo-cylindrical atlas projection.
+    Robinson,
+    /// Winkel Tripel compromise projection (National Geographic style).
+    WinkelTripel,
+}
+
+impl SourceProjection {
+    pub const ALL: [Self; 7] = [
+        Self::Equirectangular,
+        Self::Mercator,
+        Self::Mollweide,
+        Self::Sinusoidal,
+        Self::EqualAreaCylindrical,
+        Self::Robinson,
+        Self::WinkelTripel,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Equirectangular => "Equirectangular (Plate Carrée)",
+            Self::Mercator => "Mercator (Un-bloat Poles)",
+            Self::Mollweide => "Mollweide (Equal-Area Oval)",
+            Self::Sinusoidal => "Sinusoidal (Equal-Area)",
+            Self::EqualAreaCylindrical => "Equal-Area Cylindrical (Gall-Peters)",
+            Self::Robinson => "Robinson (Atlas)",
+            Self::WinkelTripel => "Winkel Tripel",
+        }
+    }
+
+    /// True if `su = 0` and `su = 1` wrap seamlessly around `±180°` across all latitudes.
+    #[inline]
+    pub fn wraps_horizontally(self) -> bool {
+        matches!(
+            self,
+            Self::Equirectangular | Self::Mercator | Self::EqualAreaCylindrical
+        )
+    }
+
+    /// Natural width/height aspect ratio of the projection for a given symmetric latitude span.
+    #[inline]
+    pub fn natural_aspect(self, lat_span_deg: f32) -> f64 {
+        let max_lat = (lat_span_deg as f64).clamp(30.0, 90.0).to_radians();
+        match self {
+            Self::Equirectangular => std::f64::consts::PI / max_lat,
+            Self::Mercator => {
+                let phi = max_lat.min(85.051_128_78_f64.to_radians());
+                let y_max = (std::f64::consts::FRAC_PI_4 + 0.5 * phi).tan().ln();
+                (std::f64::consts::PI / y_max.max(1e-6)).clamp(0.5, 6.0)
+            }
+            Self::Mollweide => {
+                let theta = mollweide_theta(max_lat);
+                (2.0 / theta.sin().max(1e-6)).clamp(1.0, 6.0)
+            }
+            Self::Sinusoidal => (std::f64::consts::PI / max_lat).clamp(1.0, 6.0),
+            Self::EqualAreaCylindrical => (std::f64::consts::FRAC_PI_2 / max_lat.sin().max(1e-6)).clamp(1.0, 6.0),
+            Self::Robinson => (1.971_0 / robinson_pdfe(max_lat.to_degrees()).max(1e-6)).clamp(1.0, 6.0),
+            Self::WinkelTripel => {
+                let x_max = 1.0 + std::f64::consts::FRAC_PI_2;
+                let (_, y_max) = winkel_tripel_xy(max_lat, std::f64::consts::PI);
+                (x_max / y_max.max(1e-6)).clamp(1.0, 6.0)
+            }
+        }
+    }
+}
+
+#[inline]
+fn default_lat_span_deg() -> f32 {
+    90.0
+}
+
+#[inline]
+fn mollweide_theta(lat: f64) -> f64 {
+    let target = std::f64::consts::PI * lat.sin();
+    let mut theta = lat;
+    for _ in 0..8 {
+        let f = 2.0 * theta + (2.0 * theta).sin() - target;
+        let df = 2.0 + 2.0 * (2.0 * theta).cos();
+        if df.abs() < 1e-12 {
+            break;
+        }
+        let step = f / df;
+        theta -= step;
+        if step.abs() < 1e-12 {
+            break;
+        }
+    }
+    theta.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2)
+}
+
+/// Official Arthur H. Robinson (1974) table at 5° intervals from 0° to 90°.
+const ROBINSON_PLEN: [f64; 19] = [
+    1.0000, 0.9986, 0.9954, 0.9900, 0.9822, 0.9730, 0.9600, 0.9427, 0.9216, 0.8962, 0.8679,
+    0.8350, 0.7986, 0.7597, 0.7186, 0.6732, 0.6213, 0.5722, 0.5322,
+];
+const ROBINSON_PDFE: [f64; 19] = [
+    0.0000, 0.0620, 0.1240, 0.1860, 0.2480, 0.3100, 0.3720, 0.4340, 0.4958, 0.5571, 0.6176,
+    0.6769, 0.7346, 0.7903, 0.8435, 0.8936, 0.9394, 0.9761, 1.0000,
+];
+
+#[inline]
+fn interp_robinson(table: &[f64; 19], abs_lat_deg: f64) -> f64 {
+    let f = (abs_lat_deg.clamp(0.0, 90.0)) / 5.0;
+    let i = (f.floor() as usize).min(17);
+    let t = f - i as f64;
+    // Smooth Catmull-Rom cubic interpolation for C1-continuous parallels
+    let p0 = table[i.saturating_sub(1)];
+    let p1 = table[i];
+    let p2 = table[i + 1];
+    let p3 = table[(i + 2).min(18)];
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+#[inline]
+fn robinson_plen(abs_lat_deg: f64) -> f64 {
+    interp_robinson(&ROBINSON_PLEN, abs_lat_deg)
+}
+
+#[inline]
+fn robinson_pdfe(abs_lat_deg: f64) -> f64 {
+    interp_robinson(&ROBINSON_PDFE, abs_lat_deg)
+}
+
+#[inline]
+fn winkel_tripel_xy(lat: f64, lon: f64) -> (f64, f64) {
+    let cos_phi = lat.cos();
+    let half_lon = 0.5 * lon;
+    let alpha = (cos_phi * half_lon.cos()).clamp(-1.0, 1.0).acos();
+    let inv_sinc = if alpha < 1e-9 {
+        1.0
+    } else {
+        alpha / alpha.sin()
+    };
+    let x = 0.5 * (lon * std::f64::consts::FRAC_2_PI + 2.0 * cos_phi * half_lon.sin() * inv_sinc);
+    let y = 0.5 * (lat + lat.sin() * inv_sinc);
+    (x, y)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +369,13 @@ pub struct MapImportOptions {
     pub aspect_fit: AspectFitMode,
     #[serde(default)]
     pub adjustments: HeightmapAdjustments,
+    #[serde(default)]
+    pub source_projection: SourceProjection,
+    /// Symmetric latitude span covered by the imported image (`30°..=90°`, default `90°`).
+    /// Latitudes poleward of `±lat_span_deg` are padded with ocean so hand-drawn flat maps
+    /// are not pinched into the poles.
+    #[serde(default = "default_lat_span_deg")]
+    pub lat_span_deg: f32,
 }
 
 impl Default for MapImportOptions {
@@ -222,6 +389,8 @@ impl Default for MapImportOptions {
             },
             aspect_fit: AspectFitMode::Stretch,
             adjustments: HeightmapAdjustments::default(),
+            source_projection: SourceProjection::Equirectangular,
+            lat_span_deg: 90.0,
         }
     }
 }
@@ -340,7 +509,80 @@ pub fn inspect_image_info(path: &Path) -> Result<ImageInspectInfo, String> {
 }
 
 /// Maps equirectangular globe UV `(u, v) in [0, 1]^2` into source image UV `(su, sv)`
-/// according to `aspect_fit`. Returns `None` when inside an `OceanPad` margin.
+/// according to `projection`, `lat_span_deg` (polar margin clamp), and `aspect_fit`.
+/// Returns `None` when outside the latitude span (polar cap ocean margin) or inside an `OceanPad` margin.
+#[inline]
+pub fn map_globe_uv_to_source(
+    u: f64,
+    v: f64,
+    src_w: u32,
+    src_h: u32,
+    fit: AspectFitMode,
+    projection: SourceProjection,
+    lat_span_deg: f32,
+) -> Option<(f64, f64)> {
+    let lat = (0.5 - v.clamp(0.0, 1.0)) * std::f64::consts::PI;
+    let lon = (u.clamp(0.0, 1.0) - 0.5) * std::f64::consts::TAU;
+    let max_lat = (lat_span_deg as f64).clamp(30.0, 90.0).to_radians();
+
+    if lat.abs() > max_lat + 1e-9 {
+        return None;
+    }
+
+    let (pu, pv) = match projection {
+        SourceProjection::Equirectangular => {
+            let pu = u.clamp(0.0, 1.0);
+            let pv = (0.5 - lat / (2.0 * max_lat)).clamp(0.0, 1.0);
+            (pu, pv)
+        }
+        SourceProjection::Mercator => {
+            let phi_max = max_lat.min(85.051_128_78_f64.to_radians());
+            if lat.abs() > phi_max + 1e-9 {
+                return None;
+            }
+            let y = (std::f64::consts::FRAC_PI_4 + 0.5 * lat).tan().ln();
+            let y_max = (std::f64::consts::FRAC_PI_4 + 0.5 * phi_max).tan().ln().max(1e-6);
+            (u.clamp(0.0, 1.0), (0.5 - 0.5 * (y / y_max)).clamp(0.0, 1.0))
+        }
+        SourceProjection::Mollweide => {
+            let theta = mollweide_theta(lat);
+            let theta_max = mollweide_theta(max_lat);
+            let x = (lon / std::f64::consts::PI) * theta.cos();
+            let y = theta.sin() / theta_max.sin().max(1e-6);
+            ((0.5 + 0.5 * x).clamp(0.0, 1.0), (0.5 - 0.5 * y).clamp(0.0, 1.0))
+        }
+        SourceProjection::Sinusoidal => {
+            let x = (lon / std::f64::consts::PI) * lat.cos();
+            let y = lat / max_lat.max(1e-6);
+            ((0.5 + 0.5 * x).clamp(0.0, 1.0), (0.5 - 0.5 * y).clamp(0.0, 1.0))
+        }
+        SourceProjection::EqualAreaCylindrical => {
+            let y = lat.sin() / max_lat.sin().max(1e-6);
+            (u.clamp(0.0, 1.0), (0.5 - 0.5 * y).clamp(0.0, 1.0))
+        }
+        SourceProjection::Robinson => {
+            let abs_deg = lat.abs().to_degrees();
+            let max_deg = max_lat.to_degrees();
+            let x = (lon / std::f64::consts::PI) * robinson_plen(abs_deg);
+            let y = lat.signum() * robinson_pdfe(abs_deg) / robinson_pdfe(max_deg).max(1e-6);
+            ((0.5 + 0.5 * x).clamp(0.0, 1.0), (0.5 - 0.5 * y).clamp(0.0, 1.0))
+        }
+        SourceProjection::WinkelTripel => {
+            let x_max = 1.0 + std::f64::consts::FRAC_PI_2;
+            let (_, y_max) = winkel_tripel_xy(max_lat, std::f64::consts::PI);
+            let (wx, wy) = winkel_tripel_xy(lat, lon);
+            (
+                (0.5 + 0.5 * (wx / x_max)).clamp(0.0, 1.0),
+                (0.5 - 0.5 * (wy / y_max.max(1e-6))).clamp(0.0, 1.0),
+            )
+        }
+    };
+
+    let target_aspect = projection.natural_aspect(lat_span_deg);
+    map_uv_with_aspect_target(pu, pv, src_w, src_h, fit, target_aspect)
+}
+
+#[cfg(test)]
 #[inline]
 fn map_uv_with_aspect(
     u: f64,
@@ -349,7 +591,18 @@ fn map_uv_with_aspect(
     src_h: u32,
     fit: AspectFitMode,
 ) -> Option<(f64, f64)> {
-    let target_aspect = 2.0_f64;
+    map_uv_with_aspect_target(u, v, src_w, src_h, fit, 2.0)
+}
+
+#[inline]
+fn map_uv_with_aspect_target(
+    u: f64,
+    v: f64,
+    src_w: u32,
+    src_h: u32,
+    fit: AspectFitMode,
+    target_aspect: f64,
+) -> Option<(f64, f64)> {
     let src_aspect = (src_w as f64) / (src_h.max(1) as f64);
 
     match fit {
@@ -740,7 +993,8 @@ impl ImportPreviewSource {
         let min_dry = params.min_dry_land_m as f32;
         let min_bath = params.min_bathymetry_m as f32;
         let liquid_rgb = params.liquid_cycle.properties.liquid_color;
-        let wrap_x = matches!(opts.aspect_fit, AspectFitMode::Stretch | AspectFitMode::TileWrap);
+        let wrap_x = opts.source_projection.wraps_horizontally()
+            && matches!(opts.aspect_fit, AspectFitMode::Stretch | AspectFitMode::TileWrap);
         let adj = opts.adjustments;
 
         let mut rgba = vec![0u8; out_w * out_h * 4];
@@ -751,12 +1005,14 @@ impl ImportPreviewSource {
             let v = (y as f64 + 0.5) / out_h as f64;
             for x in 0..out_w {
                 let u = (x as f64 + 0.5) / out_w as f64;
-                let mapped = map_uv_with_aspect(
+                let mapped = map_globe_uv_to_source(
                     u,
                     v,
                     self.orig_width,
                     self.orig_height,
                     opts.aspect_fit,
+                    opts.source_projection,
+                    opts.lat_span_deg,
                 );
 
                 let (elev, is_land, norm_v) = match opts.kind {
@@ -931,7 +1187,8 @@ fn import_loaded_to_terrain(
     }
 
     let sea_lvl = params.sea_level_m as f32;
-    let wrap_x = matches!(opts.aspect_fit, AspectFitMode::Stretch | AspectFitMode::TileWrap);
+    let wrap_x = opts.source_projection.wraps_horizontally()
+        && matches!(opts.aspect_fit, AspectFitMode::Stretch | AspectFitMode::TileWrap);
     let adj = opts.adjustments;
 
     let mut terrain = PlanetTerrain::new_ocean(mesh, sea_lvl - 2800.0);
@@ -950,7 +1207,15 @@ fn import_loaded_to_terrain(
                 .par_iter()
                 .map(|&pf| {
                     let (u, v) = uv_from_unit(pf.as_dvec3());
-                    if let Some((su, sv)) = map_uv_with_aspect(u, v, src_w, src_h, opts.aspect_fit) {
+                    if let Some((su, sv)) = map_globe_uv_to_source(
+                        u,
+                        v,
+                        src_w,
+                        src_h,
+                        opts.aspect_fit,
+                        opts.source_projection,
+                        opts.lat_span_deg,
+                    ) {
                         let raw =
                             src.sample_luma(su, sv, wrap_x, grayscale_mode, adj.rgb_weights);
                         let mut sample = adj.apply_tone(raw);
@@ -981,8 +1246,15 @@ fn import_loaded_to_terrain(
                 .par_iter()
                 .map(|&pf| {
                     let (u, v) = uv_from_unit(pf.as_dvec3());
-                    let Some((su, sv)) = map_uv_with_aspect(u, v, src_w, src_h, opts.aspect_fit)
-                    else {
+                    let Some((su, sv)) = map_globe_uv_to_source(
+                        u,
+                        v,
+                        src_w,
+                        src_h,
+                        opts.aspect_fit,
+                        opts.source_projection,
+                        opts.lat_span_deg,
+                    ) else {
                         return false;
                     };
                     let mut is_land = if detect_ocean_blue {
@@ -1038,6 +1310,96 @@ mod tests {
         assert!(map_uv_with_aspect(0.9, 0.5, 100, 100, AspectFitMode::OceanPad).is_none());
         let mid = map_uv_with_aspect(0.5, 0.5, 100, 100, AspectFitMode::OceanPad).unwrap();
         assert!((mid.0 - 0.5).abs() < 1e-9 && (mid.1 - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn source_projections_and_latitude_span_undistort_correctly() {
+        // 1. Latitude span ±70° pads polar caps with None and maps ±70° to image top/bottom
+        assert!(map_globe_uv_to_source(
+            0.5,
+            0.05, // 81°N
+            200,
+            100,
+            AspectFitMode::Stretch,
+            SourceProjection::Equirectangular,
+            70.0
+        )
+        .is_none());
+        let eq = map_globe_uv_to_source(
+            0.5,
+            0.5, // 0°N
+            200,
+            100,
+            AspectFitMode::Stretch,
+            SourceProjection::Equirectangular,
+            70.0,
+        )
+        .unwrap();
+        assert!((eq.0 - 0.5).abs() < 1e-9 && (eq.1 - 0.5).abs() < 1e-9);
+
+        // 2. Mercator clips poles > 85.05° and pulls 45°N closer to equator than 75% height
+        assert!(map_globe_uv_to_source(
+            0.5,
+            0.01, // 88.2°N
+            200,
+            200,
+            AspectFitMode::Stretch,
+            SourceProjection::Mercator,
+            90.0
+        )
+        .is_none());
+        let merc_45n = map_globe_uv_to_source(
+            0.5,
+            0.25, // 45°N
+            200,
+            200,
+            AspectFitMode::Stretch,
+            SourceProjection::Mercator,
+            90.0,
+        )
+        .unwrap();
+        // In Web Mercator, 45°N is at y/y_max = ln(tan(3π/8))/π ≈ 0.2806 -> sv ≈ 0.3597 (closer to 0.5 than 0.25)
+        assert!(merc_45n.1 > 0.34 && merc_45n.1 < 0.38, "got sv={}", merc_45n.1);
+
+        // 3. Mollweide, Sinusoidal, Robinson, Winkel Tripel narrow horizontally at high latitudes
+        for proj in [
+            SourceProjection::Mollweide,
+            SourceProjection::Sinusoidal,
+            SourceProjection::Robinson,
+            SourceProjection::WinkelTripel,
+        ] {
+            let (su_hi, sv_hi) = map_globe_uv_to_source(
+                1.0, // +180°E
+                0.15, // 63°N
+                200,
+                100,
+                AspectFitMode::Stretch,
+                proj,
+                90.0,
+            )
+            .unwrap();
+            assert!(
+                su_hi < 0.92 && su_hi > 0.5,
+                "{proj:?} should pull +180°E inward at 63°N, got su={su_hi}"
+            );
+            assert!(
+                sv_hi > 0.0 && sv_hi < 0.45,
+                "{proj:?} should map 63°N to northern hemisphere, got sv={sv_hi}"
+            );
+        }
+
+        // 4. Equal-Area Cylindrical compresses high latitudes vertically (60°N -> sin(60°)=0.866 -> sv=0.067)
+        let (_, sv_ea) = map_globe_uv_to_source(
+            0.5,
+            1.0 / 6.0, // 60°N
+            200,
+            100,
+            AspectFitMode::Stretch,
+            SourceProjection::EqualAreaCylindrical,
+            90.0,
+        )
+        .unwrap();
+        assert!((sv_ea - (0.5 - 0.5 * (60.0_f64.to_radians().sin()))).abs() < 1e-6);
     }
 
     #[test]

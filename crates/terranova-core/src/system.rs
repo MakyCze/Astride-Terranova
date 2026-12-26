@@ -182,7 +182,7 @@ impl StarSystemPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::SolarSystem => "Solar System (Real Sun, Earth & Moon)",
-            Self::AstrideBinary => "Astride Binary (Decillon & Leiner Co-Orbital)",
+            Self::AstrideBinary => "Astride System (Canonical 10-Body: Decillon, Leiner & Resia Rings)",
             Self::SolLike => "Single Star (Sol-Like System)",
             Self::BinaryStars => "Circumbinary Twin Stars",
             Self::HabitableMoonSystem => "Habitable Moon of Ringed Gas Giant",
@@ -489,31 +489,114 @@ impl StarSystem {
                 }
             }
             StarSystemPreset::AstrideBinary => {
+                // Canonical Astride System (100% matched to `E:\Astride\src\data.rs` & `stellar_map.rs`):
+                // Astride (8000 K Star) -> Esaron -> Xinan (+ Estris, Eros) -> Decillon (+ Resia Rings) & Leiner (+ Stella) Binary -> Censer -> Solice
+                let mut esaron_p = PlanetParams::from_preset(PlanetPreset::MiniWorld);
+                esaron_p.name = "Esaron".to_owned();
+                esaron_p.composition = crate::planet::PlanetComposition::RockySilicate;
+                esaron_p.diameter_km = 4_757.6;
+                esaron_p.gravity_override_ms2 = Some(1.96);
+                esaron_p.day_length_hours = 960.0; // 40 Earth days
+                esaron_p.year_length_earth_days = 139.7;
+                esaron_p.orbital_eccentricity = 0.04;
+                esaron_p.orbital_inclination_deg = 1.7;
+                esaron_p.max_elevation_m = 9_500.0;
+                esaron_p.set_weather_mode(crate::planet::PlanetWeatherMode::NoAtmosphere);
+
+                let mut xinan_p = PlanetParams::from_preset(PlanetPreset::EarthLike);
+                xinan_p.name = "Xinan".to_owned();
+                xinan_p.composition = crate::planet::PlanetComposition::GasGiant;
+                xinan_p.diameter_km = 15_307.44;
+                xinan_p.gravity_override_ms2 = Some(2.94);
+                xinan_p.pressure_override_bar = Some(70.0);
+                xinan_p.day_length_hours = 8_208.0; // 342 Earth days
+                xinan_p.year_length_earth_days = 294.0;
+                xinan_p.set_weather_mode(crate::planet::PlanetWeatherMode::DryAtmosphere);
+
+                let mut estris_p = PlanetParams::from_preset(PlanetPreset::MiniWorld);
+                estris_p.name = "Estris".to_owned();
+                estris_p.composition = crate::planet::PlanetComposition::RockySilicate;
+                estris_p.diameter_km = 1_913.42;
+                estris_p.gravity_override_ms2 = Some(2.36);
+                estris_p.day_length_hours = 41.0;
+                estris_p.year_length_earth_days = 294.0;
+                estris_p.max_elevation_m = 4_200.0;
+                estris_p.set_weather_mode(crate::planet::PlanetWeatherMode::NoAtmosphere);
+
+                let mut eros_p = PlanetParams::from_preset(PlanetPreset::MiniWorld);
+                eros_p.name = "Eros".to_owned();
+                eros_p.composition = crate::planet::PlanetComposition::LightRocky;
+                eros_p.diameter_km = 765.34;
+                eros_p.gravity_override_ms2 = Some(1.07);
+                eros_p.day_length_hours = 806_000.0; // ~92 Earth years
+                eros_p.year_length_earth_days = 294.0;
+                eros_p.max_elevation_m = 3_200.0;
+                eros_p.set_weather_mode(crate::planet::PlanetWeatherMode::NoAtmosphere);
+
                 let mut decillon_p = PlanetParams::from_preset(PlanetPreset::SuperWorldRinged);
                 decillon_p.name = "Decillon".to_owned();
+                decillon_p.composition = crate::planet::PlanetComposition::RockySilicate;
                 decillon_p.diameter_km = 30_614.0;
                 decillon_p.gravity_override_ms2 = Some(12.56);
                 decillon_p.pressure_override_bar = Some(1.3);
-                decillon_p.day_length_hours = 32.0;
+                decillon_p.day_length_hours = 32.0; // 506.25 local days/yr
                 decillon_p.year_length_earth_days = 675.0;
+                decillon_p.axial_tilt_deg = 22.5;
+                decillon_p.orbital_eccentricity = 0.015;
                 decillon_p.baseline_mean_temp_c = 19.0;
                 decillon_p.max_elevation_m = 16_000.0;
+                decillon_p.min_bathymetry_m = -11_000.0;
+                decillon_p.sea_level_m = 0.0;
+                decillon_p.min_dry_land_m = -400.0;
+                decillon_p.clamp_valid();
 
                 let mut leiner_p = PlanetParams::from_preset(PlanetPreset::EarthLike);
                 leiner_p.name = "Leiner".to_owned();
+                leiner_p.composition = crate::planet::PlanetComposition::RockySilicate;
                 leiner_p.diameter_km = 14_030.0;
                 leiner_p.gravity_override_ms2 = Some(8.73);
                 leiner_p.pressure_override_bar = Some(1.1);
-                leiner_p.day_length_hours = 25.0;
+                leiner_p.day_length_hours = 25.0; // 648 local days/yr
                 leiner_p.year_length_earth_days = 675.0;
+                leiner_p.axial_tilt_deg = 20.0;
+                leiner_p.orbital_eccentricity = 0.015;
                 leiner_p.baseline_mean_temp_c = 16.0;
+                leiner_p.max_elevation_m = 9_200.0;
+                leiner_p.min_bathymetry_m = -8_500.0;
+                leiner_p.sea_level_m = 0.0;
+                leiner_p.min_dry_land_m = -250.0;
+                leiner_p.clamp_valid();
 
-                let mut esaron_p = PlanetParams::from_preset(PlanetPreset::MiniWorld);
-                esaron_p.name = "Esaron".to_owned();
-                esaron_p.diameter_km = 4_758.0;
-                esaron_p.gravity_override_ms2 = Some(1.96);
-                esaron_p.pressure_override_bar = Some(0.02);
-                esaron_p.year_length_earth_days = 139.7;
+                let mut stella_p = PlanetParams::from_preset(PlanetPreset::MiniWorld);
+                stella_p.name = "Stella".to_owned();
+                stella_p.composition = crate::planet::PlanetComposition::LightRocky;
+                stella_p.diameter_km = 3_826.8;
+                stella_p.gravity_override_ms2 = Some(2.94);
+                stella_p.day_length_hours = 864.0; // 36.0 Earth days (tidally locked to Leiner)
+                stella_p.year_length_earth_days = 675.0;
+                stella_p.tidally_locked = true;
+                stella_p.max_elevation_m = 5_400.0;
+                stella_p.set_weather_mode(crate::planet::PlanetWeatherMode::NoAtmosphere);
+
+                let mut censer_p = PlanetParams::from_preset(PlanetPreset::EarthLike);
+                censer_p.name = "Censer".to_owned();
+                censer_p.composition = crate::planet::PlanetComposition::GasGiant;
+                censer_p.diameter_km = 56_502.0;
+                censer_p.gravity_override_ms2 = Some(16.19);
+                censer_p.pressure_override_bar = Some(124.0);
+                censer_p.day_length_hours = 504.0; // 21 Earth days
+                censer_p.year_length_earth_days = 1_820.0;
+                censer_p.set_weather_mode(crate::planet::PlanetWeatherMode::DryAtmosphere);
+
+                let mut solice_p = PlanetParams::from_preset(PlanetPreset::EarthLike);
+                solice_p.name = "Solice".to_owned();
+                solice_p.composition = crate::planet::PlanetComposition::GasGiant;
+                solice_p.diameter_km = 69_402.0;
+                solice_p.gravity_override_ms2 = Some(6.72);
+                solice_p.pressure_override_bar = Some(46.0);
+                solice_p.day_length_hours = 9.0; // rapid 9h rotation
+                solice_p.year_length_earth_days = 5_272.0;
+                solice_p.set_weather_mode(crate::planet::PlanetWeatherMode::DryAtmosphere);
 
                 Self {
                     name: "Astride System".to_owned(),
@@ -528,7 +611,7 @@ impl StarSystem {
                             simulable: false,
                             radius_km: 823_541.0,
                             mass_ref: 1.2,
-                            luminosity_solar: 2.56, // tuned so 1.6 AU receives ~1361 W/m² Earth-like insolation!
+                            luminosity_solar: 2.56, // 1.6^2 = 2.56 L☉ -> exact 1,361 W/m² Earth-like noon at Decillon & Leiner!
                             color_temp_k: 8_000.0,
                             orbit_distance_au: 0.0,
                             distance_unit: DistanceUnit::Au,
@@ -542,7 +625,7 @@ impl StarSystem {
                             ring_inner_alt_km: 0.0,
                             ring_outer_alt_km: 0.0,
                             ring_preset: RingPreset::CassiniMultiBand,
-                            display_rgb: [216, 236, 255],
+                            display_rgb: [225, 240, 255],
                             planet_params: PlanetParams::default(),
                         },
                         SystemBody {
@@ -550,7 +633,7 @@ impl StarSystem {
                             name: "Esaron".to_owned(),
                             kind: SystemBodyKind::TerrestrialPlanet,
                             parent_id: Some(1),
-                            simulable: false,
+                            simulable: true,
                             radius_km: 2_378.8,
                             mass_ref: 0.027,
                             luminosity_solar: 0.0,
@@ -560,14 +643,14 @@ impl StarSystem {
                             orbit_period_days: 139.7,
                             auto_kepler_period: false,
                             eccentricity: 0.04,
-                            inclination_deg: 1.2,
-                            initial_phase_deg: 35.0,
+                            inclination_deg: 1.7,
+                            initial_phase_deg: 23.0,
                             co_orbital: CoOrbitalKind::None,
                             has_rings: false,
                             ring_inner_alt_km: 0.0,
                             ring_outer_alt_km: 0.0,
                             ring_preset: RingPreset::CassiniMultiBand,
-                            display_rgb: [172, 134, 114],
+                            display_rgb: [165, 130, 110],
                             planet_params: esaron_p,
                         },
                         SystemBody {
@@ -576,7 +659,7 @@ impl StarSystem {
                             kind: SystemBodyKind::GasGiant,
                             parent_id: Some(1),
                             simulable: false,
-                            radius_km: 7_653.7,
+                            radius_km: 7_653.72,
                             mass_ref: 0.43,
                             luminosity_solar: 0.0,
                             color_temp_k: 0.0,
@@ -585,15 +668,65 @@ impl StarSystem {
                             orbit_period_days: 294.0,
                             auto_kepler_period: false,
                             eccentricity: 0.02,
-                            inclination_deg: 0.5,
-                            initial_phase_deg: 155.0,
+                            inclination_deg: -1.1,
+                            initial_phase_deg: 120.0,
                             co_orbital: CoOrbitalKind::None,
                             has_rings: false,
                             ring_inner_alt_km: 0.0,
                             ring_outer_alt_km: 0.0,
                             ring_preset: RingPreset::CassiniMultiBand,
-                            display_rgb: [198, 172, 118],
-                            planet_params: PlanetParams::default(),
+                            display_rgb: [205, 175, 115],
+                            planet_params: xinan_p,
+                        },
+                        SystemBody {
+                            id: 7,
+                            name: "Estris".to_owned(),
+                            kind: SystemBodyKind::Moon,
+                            parent_id: Some(3),
+                            simulable: true,
+                            radius_km: 956.71,
+                            mass_ref: 0.0054,
+                            luminosity_solar: 0.0,
+                            color_temp_k: 0.0,
+                            orbit_distance_au: 72_431.0 / KM_PER_AU,
+                            distance_unit: DistanceUnit::Km,
+                            orbit_period_days: 12.0,
+                            auto_kepler_period: false,
+                            eccentricity: 0.01,
+                            inclination_deg: 6.8,
+                            initial_phase_deg: 52.0,
+                            co_orbital: CoOrbitalKind::None,
+                            has_rings: false,
+                            ring_inner_alt_km: 0.0,
+                            ring_outer_alt_km: 0.0,
+                            ring_preset: RingPreset::CassiniMultiBand,
+                            display_rgb: [180, 175, 168],
+                            planet_params: estris_p,
+                        },
+                        SystemBody {
+                            id: 8,
+                            name: "Eros".to_owned(),
+                            kind: SystemBodyKind::Moon,
+                            parent_id: Some(3),
+                            simulable: true,
+                            radius_km: 382.67,
+                            mass_ref: 0.00039,
+                            luminosity_solar: 0.0,
+                            color_temp_k: 0.0,
+                            orbit_distance_au: 182_211.0 / KM_PER_AU,
+                            distance_unit: DistanceUnit::Km,
+                            orbit_period_days: 72.0,
+                            auto_kepler_period: false,
+                            eccentricity: 0.03,
+                            inclination_deg: -10.2,
+                            initial_phase_deg: 212.0,
+                            co_orbital: CoOrbitalKind::None,
+                            has_rings: false,
+                            ring_inner_alt_km: 0.0,
+                            ring_outer_alt_km: 0.0,
+                            ring_preset: RingPreset::CassiniMultiBand,
+                            display_rgb: [155, 150, 145],
+                            planet_params: eros_p,
                         },
                         SystemBody {
                             id: 4,
@@ -610,20 +743,20 @@ impl StarSystem {
                             orbit_period_days: 675.0,
                             auto_kepler_period: false,
                             eccentricity: 0.015,
-                            inclination_deg: 0.0,
-                            initial_phase_deg: 0.0,
+                            inclination_deg: 0.6,
+                            initial_phase_deg: 320.0,
                             co_orbital: CoOrbitalKind::BinaryBarycenter {
                                 partner_id: 5,
                                 barycenter_dist_km: 172_064.0,
                                 local_orbit_days: 31.0,
-                                local_inclination_deg: 1.5,
-                                local_phase_deg: 0.0,
+                                local_inclination_deg: 4.6,
+                                local_phase_deg: 17.0,
                             },
                             has_rings: true,
                             ring_inner_alt_km: 2_500.0,
                             ring_outer_alt_km: 47_500.0,
                             ring_preset: RingPreset::ThreeBandResia,
-                            display_rgb: [82, 168, 232],
+                            display_rgb: [70, 145, 200],
                             planet_params: decillon_p,
                         },
                         SystemBody {
@@ -641,20 +774,20 @@ impl StarSystem {
                             orbit_period_days: 675.0,
                             auto_kepler_period: false,
                             eccentricity: 0.015,
-                            inclination_deg: 0.0,
-                            initial_phase_deg: 0.0,
+                            inclination_deg: 0.6,
+                            initial_phase_deg: 320.0,
                             co_orbital: CoOrbitalKind::BinaryBarycenter {
                                 partner_id: 4,
                                 barycenter_dist_km: 1_362_675.0,
                                 local_orbit_days: 31.0,
-                                local_inclination_deg: 1.5,
-                                local_phase_deg: 180.0,
+                                local_inclination_deg: 4.6,
+                                local_phase_deg: 197.0,
                             },
                             has_rings: false,
                             ring_inner_alt_km: 0.0,
                             ring_outer_alt_km: 0.0,
                             ring_preset: RingPreset::CassiniMultiBand,
-                            display_rgb: [122, 206, 152],
+                            display_rgb: [85, 160, 165],
                             planet_params: leiner_p,
                         },
                         SystemBody {
@@ -662,25 +795,75 @@ impl StarSystem {
                             name: "Stella".to_owned(),
                             kind: SystemBodyKind::Moon,
                             parent_id: Some(5),
-                            simulable: false,
-                            radius_km: 1_450.0,
-                            mass_ref: 0.012,
+                            simulable: true,
+                            radius_km: 1_913.4,
+                            mass_ref: 0.027,
                             luminosity_solar: 0.0,
                             color_temp_k: 0.0,
-                            orbit_distance_au: 215_000.0 / KM_PER_AU,
+                            orbit_distance_au: 421_354.0 / KM_PER_AU,
                             distance_unit: DistanceUnit::Km,
-                            orbit_period_days: 14.2,
+                            orbit_period_days: 36.0,
                             auto_kepler_period: false,
                             eccentricity: 0.02,
-                            inclination_deg: 3.0,
-                            initial_phase_deg: 60.0,
+                            inclination_deg: 8.5,
+                            initial_phase_deg: 80.0,
                             co_orbital: CoOrbitalKind::None,
                             has_rings: false,
                             ring_inner_alt_km: 0.0,
                             ring_outer_alt_km: 0.0,
                             ring_preset: RingPreset::CassiniMultiBand,
-                            display_rgb: [195, 205, 222],
-                            planet_params: PlanetParams::from_preset(PlanetPreset::MiniWorld),
+                            display_rgb: [215, 228, 245],
+                            planet_params: stella_p,
+                        },
+                        SystemBody {
+                            id: 9,
+                            name: "Censer".to_owned(),
+                            kind: SystemBodyKind::GasGiant,
+                            parent_id: Some(1),
+                            simulable: false,
+                            radius_km: 28_251.0,
+                            mass_ref: 32.41,
+                            luminosity_solar: 0.0,
+                            color_temp_k: 0.0,
+                            orbit_distance_au: 3.10,
+                            distance_unit: DistanceUnit::Au,
+                            orbit_period_days: 1_820.0,
+                            auto_kepler_period: false,
+                            eccentricity: 0.025,
+                            inclination_deg: -1.7,
+                            initial_phase_deg: 235.0,
+                            co_orbital: CoOrbitalKind::None,
+                            has_rings: false,
+                            ring_inner_alt_km: 0.0,
+                            ring_outer_alt_km: 0.0,
+                            ring_preset: RingPreset::CassiniMultiBand,
+                            display_rgb: [215, 155, 110],
+                            planet_params: censer_p,
+                        },
+                        SystemBody {
+                            id: 10,
+                            name: "Solice".to_owned(),
+                            kind: SystemBodyKind::GasGiant,
+                            parent_id: Some(1),
+                            simulable: false,
+                            radius_km: 34_701.0,
+                            mass_ref: 20.3,
+                            luminosity_solar: 0.0,
+                            color_temp_k: 0.0,
+                            orbit_distance_au: 6.30,
+                            distance_unit: DistanceUnit::Au,
+                            orbit_period_days: 5_272.0,
+                            auto_kepler_period: false,
+                            eccentricity: 0.03,
+                            inclination_deg: 1.4,
+                            initial_phase_deg: 310.0,
+                            co_orbital: CoOrbitalKind::None,
+                            has_rings: false,
+                            ring_inner_alt_km: 0.0,
+                            ring_outer_alt_km: 0.0,
+                            ring_preset: RingPreset::CassiniMultiBand,
+                            display_rgb: [120, 185, 195],
+                            planet_params: solice_p,
                         },
                     ],
                 }
@@ -1274,7 +1457,10 @@ mod tests {
     #[test]
     fn astride_binary_system_maintains_decillon_leiner_barycenter_and_eclipses() {
         let sys = StarSystem::from_preset(StarSystemPreset::AstrideBinary);
-        assert_eq!(sys.simulable_bodies().len(), 2);
+        // Full canonical 10-body Astride System: Astride, Esaron, Xinan, Estris, Eros, Decillon, Leiner, Stella, Censer, Solice
+        assert_eq!(sys.bodies.len(), 10);
+        // Simulable terrestrial planets & moons: Esaron, Estris, Eros, Decillon, Leiner, Stella
+        assert_eq!(sys.simulable_bodies().len(), 6);
 
         let p_dec = sys.body_position_au(4, 0.0);
         let p_lei = sys.body_position_au(5, 0.0);
@@ -1292,6 +1478,11 @@ mod tests {
             .iter()
             .any(|o| matches!(o, Occluder::Companion(c) if c.name.contains("Leiner")));
         assert!(has_leiner, "expected Leiner binary partner as CompanionOccluder");
+
+        let stella = sys.body(6).expect("Stella moon");
+        assert!((stella.radius_km - 1_913.4).abs() < 0.1);
+        assert!((stella.orbit_period_days - 36.0).abs() < 0.01);
+        assert!(stella.planet_params.tidally_locked);
     }
 
     #[test]

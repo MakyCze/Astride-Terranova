@@ -573,6 +573,45 @@ pub fn draw_map_import_controls(
         }
     }
 
+    egui::ComboBox::from_id_salt(format!("{id_prefix}_src_proj"))
+        .selected_text(format!(
+            "Source Projection: {}",
+            import_opts.source_projection.label()
+        ))
+        .show_ui(ui, |ui| {
+            for proj in terranova_format::SourceProjection::ALL {
+                if ui
+                    .selectable_value(&mut import_opts.source_projection, proj, proj.label())
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                egui::Slider::new(&mut import_opts.lat_span_deg, 30.0..=90.0)
+                    .fixed_decimals(0)
+                    .suffix("°")
+                    .text("Latitude Span (±)"),
+            )
+            .on_hover_text(
+                "Maps the image vertically to ±Latitude Span and pads polar caps beyond it with ocean — prevents polar pinching on hand-drawn or clipped maps!",
+            )
+            .changed()
+        {
+            changed = true;
+        }
+        if (import_opts.lat_span_deg - 90.0).abs() > 0.1
+            && ui.small_button("Reset 90°").clicked()
+        {
+            import_opts.lat_span_deg = 90.0;
+            changed = true;
+        }
+    });
+
     egui::ComboBox::from_id_salt(format!("{id_prefix}_aspect_fit"))
         .selected_text(format!("Aspect / Stretch: {}", import_opts.aspect_fit.label()))
         .show_ui(ui, |ui| {
@@ -1115,6 +1154,7 @@ fn draw_top_toolbar(
             {
                 match world.to_project().save_to_file(&path) {
                     Ok(()) => {
+                        world.has_unsaved_changes = false;
                         *action = WorkbenchAction::SetStatus(
                             format!("Saved project '{}'", path.display()),
                             false,
@@ -1561,13 +1601,19 @@ fn draw_left_palette(ui: &mut egui::Ui, world: &mut WorldState) {
         }
 
         let max_r = (world.planet.diameter_km * 0.25).max(150.0);
-        let min_r = (world.mesh.mean_spacing_km(world.planet.radius_km()) * 0.8).max(5.0);
-        ui.label(format!("Radius: {:.0} km", world.brush.radius_km));
+        let min_r = 1.0_f64;
+        if world.brush.radius_km < 20.0 {
+            ui.label(format!("Radius: {:.1} km", world.brush.radius_km));
+        } else {
+            ui.label(format!("Radius: {:.0} km", world.brush.radius_km));
+        }
         ui.add(
             egui::Slider::new(&mut world.brush.radius_km, min_r..=max_r)
                 .logarithmic(true)
                 .show_value(false),
         );
+        ui.checkbox(&mut world.brush.planar_2d_brush, "No Polar Stretch")
+            .on_hover_text("Checked: Undistorted 2D brush shape at all latitudes (no polar horizontal stretching). Unchecked: 3D spherical geodesic footprint.");
 
         ui.label(format!("Strength: {:.0}%", world.brush.strength * 100.0));
         ui.add(egui::Slider::new(&mut world.brush.strength, 0.05..=1.0).show_value(false));
@@ -1615,6 +1661,18 @@ fn draw_left_palette(ui: &mut egui::Ui, world: &mut WorldState) {
             }
             BrushKind::PaintReliefMask => {
                 ui.add_space(6.0);
+                ui.label(RichText::new("Paint Restriction (No Spill):").strong().size(11.0));
+                ui.horizontal_wrapped(|ui| {
+                    for dom in terranova_tectonics::ReliefPaintDomain::ALL {
+                        ui.selectable_value(
+                            &mut world.brush.relief_paint_domain,
+                            dom,
+                            dom.short_label(),
+                        )
+                        .on_hover_text(dom.tooltip());
+                    }
+                });
+                ui.add_space(4.0);
                 ui.label(RichText::new("Height-Biome Relief Mask:").strong().size(11.5));
                 for reg in TerrainRegionKind::ALL {
                     let rgb = reg.overlay_rgb();
@@ -1730,18 +1788,25 @@ fn draw_right_inspector(
     });
     ui.separator();
 
+    let scroll_w = ui.available_width().max(200.0);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| match world.active_tab {
-            InspectorTab::PointInfo => draw_point_info_tab(ui, world),
-            InspectorTab::PlanetAndRings => draw_planet_and_rings_tab(ui, world, action),
-            InspectorTab::TerrainAndCoast => draw_terrain_and_coast_tab(ui, world, action),
-            InspectorTab::Tectonics => draw_tectonics_tab(ui, world, action),
-            InspectorTab::Insolation => draw_insolation_tab(ui, world, action),
-            InspectorTab::Climate => draw_climate_tab(ui, world, action),
-            InspectorTab::HydrologyAndBiomes => draw_hydrology_biomes_tab(ui, world, action),
-            InspectorTab::Landmasses => draw_landmasses_tab(ui, world),
-            InspectorTab::ImportExport => draw_import_export_tab(ui, world, action),
+        .max_width(scroll_w)
+        .show(ui, |ui| {
+            // Constrain inner content strictly to the panel width (minus scrollbar margin) so wide
+            // cards/TextEdits never push `Panel::right` wider than its clip rect and clip the left edge!
+            ui.set_max_width((scroll_w - 12.0).max(180.0));
+            match world.active_tab {
+                InspectorTab::PointInfo => draw_point_info_tab(ui, world),
+                InspectorTab::PlanetAndRings => draw_planet_and_rings_tab(ui, world, action),
+                InspectorTab::TerrainAndCoast => draw_terrain_and_coast_tab(ui, world, action),
+                InspectorTab::Tectonics => draw_tectonics_tab(ui, world, action),
+                InspectorTab::Insolation => draw_insolation_tab(ui, world, action),
+                InspectorTab::Climate => draw_climate_tab(ui, world, action),
+                InspectorTab::HydrologyAndBiomes => draw_hydrology_biomes_tab(ui, world, action),
+                InspectorTab::Landmasses => draw_landmasses_tab(ui, world),
+                InspectorTab::ImportExport => draw_import_export_tab(ui, world, action),
+            }
         });
 }
 
@@ -3314,7 +3379,8 @@ fn draw_climate_tab(
     world: &mut WorldState,
     action: &mut WorkbenchAction,
 ) {
-    let full_w = ui.available_width().max(180.0);
+    let full_w = (ui.available_width() - 6.0).max(180.0);
+    let card_inner_w = (full_w - 16.0).max(164.0);
 
     // 1. Coupled Atmosphere & Ocean Simulation Setup (L5–L10 Native & Orographic Downscale + Disk Streaming!)
     ui.label(RichText::new("Coupled Atmosphere & Ocean Climate Engine").strong());
@@ -3325,6 +3391,7 @@ fn draw_climate_tab(
         let prev_liq = world.planet.has_surface_liquid();
         let mut wm = world.planet.weather_mode;
         egui::ComboBox::from_id_salt("climate_tab_wmode_cb")
+            .width((full_w - 92.0).clamp(120.0, 260.0))
             .selected_text(wm.label())
             .show_ui(ui, |ui| {
                 for m in PlanetWeatherMode::ALL {
@@ -4216,17 +4283,18 @@ fn draw_climate_tab(
             .inner_margin(egui::Margin::same(6))
             .stroke(Stroke::new(1.0, Color32::from_rgb(44, 62, 88)))
             .show(ui, |ui| {
+                ui.set_max_width(card_inner_w);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut zone.enabled, "");
                     ui.add(
                         egui::TextEdit::singleline(&mut zone.name)
-                            .desired_width((ui.available_width() - 36.0).max(80.0)),
+                            .desired_width((card_inner_w - 64.0).max(80.0)),
                     );
                     if ui.small_button("×").clicked() {
                         del_vz = Some(zi);
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut zone.direction, VerticalForcingDir::Updraft, "↑ Updraft (L1→L2)");
                     ui.selectable_value(&mut zone.direction, VerticalForcingDir::Downdraft, "↓ Downdraft (L2→L1)");
                 });
@@ -4382,11 +4450,12 @@ fn draw_climate_tab(
             .inner_margin(egui::Margin::same(6))
             .stroke(Stroke::new(1.0, Color32::from_rgb(66, 52, 98)))
             .show(ui, |ui| {
+                ui.set_max_width(card_inner_w);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut jet.enabled, "");
                     ui.add(
                         egui::TextEdit::singleline(&mut jet.name)
-                            .desired_width((ui.available_width() - 62.0).max(80.0)),
+                            .desired_width((card_inner_w - 92.0).max(80.0)),
                     );
                     if ui.small_button("⇄").on_hover_text("Reverse stream direction").clicked() {
                         jet.waypoints.reverse();
@@ -4395,9 +4464,9 @@ fn draw_climate_tab(
                         del_jet = Some(ji);
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt(format!("jet_layer_{ji}"))
-                        .width(150.0)
+                        .width((card_inner_w - 115.0).clamp(110.0, 175.0))
                         .selected_text(jet.layer.label())
                         .show_ui(ui, |ui| {
                             for l in WindForcingLayer::ALL {
@@ -4445,17 +4514,19 @@ fn draw_climate_tab(
             .inner_margin(egui::Margin::same(6))
             .stroke(Stroke::new(1.0, Color32::from_rgb(44, 78, 102)))
             .show(ui, |ui| {
+                ui.set_max_width(card_inner_w);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut sw.enabled, "");
                     ui.add(
                         egui::TextEdit::singleline(&mut sw.name)
-                            .desired_width((ui.available_width() - 36.0).max(80.0)),
+                            .desired_width((card_inner_w - 64.0).max(80.0)),
                     );
                     if ui.small_button("×").clicked() {
                         del_sw = Some(si);
                     }
                 });
                 egui::ComboBox::from_id_salt(format!("sw_layer_{si}"))
+                    .width((card_inner_w - 16.0).clamp(120.0, 240.0))
                     .selected_text(sw.layer.label())
                     .show_ui(ui, |ui| {
                         for l in WindForcingLayer::ALL {
@@ -4575,17 +4646,18 @@ fn draw_climate_tab(
             .inner_margin(egui::Margin::same(6))
             .stroke(Stroke::new(1.0, Color32::from_rgb(44, 62, 88)))
             .show(ui, |ui| {
+                ui.set_max_width(card_inner_w);
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut src.enabled, "");
                     ui.add(
                         egui::TextEdit::singleline(&mut src.name)
-                            .desired_width((ui.available_width() - 36.0).max(80.0)),
+                            .desired_width((card_inner_w - 64.0).max(80.0)),
                     );
                     if ui.small_button("×").clicked() {
                         del_ts = Some(ti);
                     }
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Layer:");
                     ui.selectable_value(&mut src.layer, TempSourceLayer::Surface, "Surface");
                     ui.selectable_value(&mut src.layer, TempSourceLayer::Air, "Air");

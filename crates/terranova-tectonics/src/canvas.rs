@@ -134,6 +134,68 @@ impl BrushShape {
     }
 }
 
+/// Controls whether `BrushKind::PaintReliefMask` is restricted to Land, Ocean, or auto-matched
+/// to the selected `TerrainRegionKind` so painting inland mountains never spills into the ocean
+/// (and ocean ridges/trenches never spill onto land).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReliefPaintDomain {
+    /// Automatically locks land relief masks to Land cells and ocean relief masks to Ocean cells
+    /// (`Auto` erases across both).
+    #[default]
+    AutoMatch,
+    /// Only paint on Land cells (never spills into ocean).
+    LandOnly,
+    /// Only paint on Ocean cells (never spills onto land).
+    OceanOnly,
+    /// Paint freely across both Land and Ocean cells.
+    Both,
+}
+
+impl ReliefPaintDomain {
+    pub const ALL: [Self; 4] = [
+        Self::AutoMatch,
+        Self::LandOnly,
+        Self::OceanOnly,
+        Self::Both,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::AutoMatch => "Auto",
+            Self::LandOnly => "Land",
+            Self::OceanOnly => "Ocean",
+            Self::Both => "Both",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::AutoMatch => "Auto-lock: land masks only paint on Land, ocean masks only paint on Ocean (Auto erases both)",
+            Self::LandOnly => "Restrict painting/erasing strictly to Land cells",
+            Self::OceanOnly => "Restrict painting/erasing strictly to Ocean cells",
+            Self::Both => "Paint freely across both Land and Ocean cells",
+        }
+    }
+
+    #[inline]
+    pub fn allows_cell(self, is_land: bool, region: TerrainRegionKind) -> bool {
+        match self {
+            Self::Both => true,
+            Self::LandOnly => is_land,
+            Self::OceanOnly => !is_land,
+            Self::AutoMatch => {
+                if region == TerrainRegionKind::Auto {
+                    true
+                } else if region.is_ocean_region() {
+                    !is_land
+                } else {
+                    is_land
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrushSettings {
     pub kind: BrushKind,
@@ -169,6 +231,13 @@ pub struct BrushSettings {
     /// Height-biome relief region painted by `BrushKind::PaintReliefMask`.
     #[serde(default)]
     pub relief_region: TerrainRegionKind,
+    /// Land/ocean spill filter for `BrushKind::PaintReliefMask` (defaults to `AutoMatch`).
+    #[serde(default)]
+    pub relief_paint_domain: ReliefPaintDomain,
+    /// When true, brushes evaluate in undistorted 2:1 Equirectangular map coordinates so
+    /// shapes and previews never stretch horizontally near the poles.
+    #[serde(default = "default_planar_2d_brush")]
+    pub planar_2d_brush: bool,
     /// Target biome override ID painted by `BrushKind::PaintBiome`
     /// (`0` = Clear/Natural, `1..=18` = `BiomeKind as u16 + 1`, `100+` = `CustomBiomeDef::id`).
     #[serde(default = "default_target_biome_override")]
@@ -191,6 +260,9 @@ fn default_scatter_count() -> u8 {
 fn default_shape_seed() -> u32 {
     1337
 }
+fn default_planar_2d_brush() -> bool {
+    true
+}
 
 impl Default for BrushSettings {
     fn default() -> Self {
@@ -209,6 +281,8 @@ impl Default for BrushSettings {
             bathymetry_value: 0.75,
             shoreline_mod: ShorelineModifier::Cliff,
             relief_region: TerrainRegionKind::Mountains,
+            relief_paint_domain: ReliefPaintDomain::AutoMatch,
+            planar_2d_brush: default_planar_2d_brush(),
             target_biome_override: default_target_biome_override(),
         }
     }
@@ -332,14 +406,24 @@ pub fn brush_preview_outline_units(
 ) -> Vec<Vec<DVec3>> {
     let c = center_unit.normalize();
     let (east, north) = tangent_basis(c);
+    let (lat_c, lon_c) = terranova_core::lat_lon_from_unit(c);
     let ang = (brush.angle_deg as f64).to_radians();
     let cos_a = ang.cos();
     let sin_a = ang.sin();
+    let planar = brush.planar_2d_brush;
 
-    // Map local rotated tangent offset (u, v) in radians onto the unit sphere
+    // Map local rotated offset (u, v) in radians onto the unit sphere.
+    // In `planar_2d_brush` mode, offsets apply directly in 2:1 Equirectangular (lon, lat) space
+    // so tools remain completely undistorted by polar horizontal stretching!
     let lift_uv = |u: f64, v: f64| -> DVec3 {
         let raw_u = u * cos_a - v * sin_a;
         let raw_v = u * sin_a + v * cos_a;
+        if planar {
+            let lat_p = (lat_c + raw_v)
+                .clamp(-std::f64::consts::FRAC_PI_2 + 1e-4, std::f64::consts::FRAC_PI_2 - 1e-4);
+            let lon_p = lon_c + raw_u;
+            return terranova_core::unit_from_lat_lon(lat_p, lon_p);
+        }
         let r = (raw_u * raw_u + raw_v * raw_v).sqrt();
         if r < 1e-9 {
             return c;
@@ -436,8 +520,9 @@ pub fn apply_brush(
     }
 
     let c = center_unit.normalize();
+    let (lat_c, lon_c) = terranova_core::lat_lon_from_unit(c);
     let radius_rad = (brush.radius_km / params.radius_km().max(1.0))
-        .clamp(mesh.mean_arc_rad * 0.65, 1.5);
+        .clamp(mesh.mean_arc_rad * 0.55, 1.5);
     let search_rad = match brush.shape {
         BrushShape::Square => (radius_rad * std::f64::consts::SQRT_2).min(1.55),
         BrushShape::Organic => (radius_rad * 1.38).min(1.55),
@@ -445,9 +530,9 @@ pub fn apply_brush(
         BrushShape::Circle | BrushShape::Ellipse => radius_rad,
     };
 
-    let raw_affected = mesh.cells_within_arc(c, search_rad);
+    let mut raw_affected = mesh.cells_within_arc(c, search_rad);
     if raw_affected.is_empty() {
-        return false;
+        raw_affected.push((mesh.locate_cell(c), 0.0));
     }
 
     let (east, north) = tangent_basis(c);
@@ -467,35 +552,43 @@ pub fn apply_brush(
     let min_bath = params.min_bathymetry_m as f32;
     let strength = brush.strength.clamp(0.01, 1.0);
     let hardness = brush.hardness.clamp(0.0, 0.99);
+    let planar = brush.planar_2d_brush;
 
     // Precompute shape-weighted `(cell_idx, weight)` list
     let mut weighted: Vec<(usize, f32)> = Vec::with_capacity(raw_affected.len());
     for &(idx, arc) in &raw_affected {
+        let (u, v, dist_r) = if planar {
+            let (lat_i, lon_i) = terranova_core::lat_lon_from_unit(mesh.pos_dvec3(idx));
+            let mut dlon = (lon_i - lon_c).rem_euclid(std::f64::consts::TAU);
+            if dlon > std::f64::consts::PI {
+                dlon -= std::f64::consts::TAU;
+            }
+            let dlat = lat_i - lat_c;
+            let ru = dlon * cos_a + dlat * sin_a;
+            let rv = -dlon * sin_a + dlat * cos_a;
+            (ru, rv, dlon.hypot(dlat))
+        } else {
+            let (ru, rv) =
+                project_tangent_uv(c, east, north, cos_a, sin_a, mesh.pos_dvec3(idx), arc);
+            (ru, rv, arc)
+        };
         let w = match brush.shape {
-            BrushShape::Circle => dist_to_falloff(arc / radius_rad, hardness),
+            BrushShape::Circle => dist_to_falloff(dist_r / radius_rad, hardness),
             BrushShape::Square => {
-                let (u, v) =
-                    project_tangent_uv(c, east, north, cos_a, sin_a, mesh.pos_dvec3(idx), arc);
                 let d = u.abs().max(v.abs()) / radius_rad;
                 dist_to_falloff(d, hardness)
             }
             BrushShape::Ellipse => {
-                let (u, v) =
-                    project_tangent_uv(c, east, north, cos_a, sin_a, mesh.pos_dvec3(idx), arc);
                 let d = ((u / radius_rad).powi(2) + (v / (radius_rad * aspect)).powi(2)).sqrt();
                 dist_to_falloff(d, hardness)
             }
             BrushShape::Organic => {
-                let (u, v) =
-                    project_tangent_uv(c, east, north, cos_a, sin_a, mesh.pos_dvec3(idx), arc);
                 let theta = v.atan2(u);
                 let r_eff =
                     radius_rad * organic_radius_scale(theta, brush.organic_roughness, brush.shape_seed);
-                dist_to_falloff(arc / r_eff, hardness)
+                dist_to_falloff(dist_r / r_eff, hardness)
             }
             BrushShape::Scatter => {
-                let (u, v) =
-                    project_tangent_uv(c, east, north, cos_a, sin_a, mesh.pos_dvec3(idx), arc);
                 let mut best = 0.0_f32;
                 let min_sub_rad = mesh.mean_arc_rad * 0.9;
                 for &(du, dv, sr) in &scatter_dabs {
@@ -662,9 +755,11 @@ pub fn apply_brush(
         }
         BrushKind::PaintReliefMask => {
             terrain.ensure_relief_mask_len();
+            let reg = brush.relief_region;
+            let dom = brush.relief_paint_domain;
             for &(idx, w) in &weighted {
-                if w >= 0.25 {
-                    terrain.relief_mask[idx] = brush.relief_region;
+                if w >= 0.25 && dom.allows_cell(terrain.land_mask[idx], reg) {
+                    terrain.relief_mask[idx] = reg;
                 }
             }
         }

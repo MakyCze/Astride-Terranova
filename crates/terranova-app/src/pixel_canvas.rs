@@ -18,6 +18,7 @@ use terranova_core::{
 };
 use terranova_format::{
     AspectFitMode, GrayscaleConversion, MapImportKind, MapImportOptions, hypsometric_rgb,
+    map_globe_uv_to_source,
 };
 use terranova_tectonics::{
     BrushKind, BrushSettings, BrushShape, brush_preview_outline_units, segment_landmasses,
@@ -73,57 +74,6 @@ fn encode_elev(e_m: f32, min_bath: f32, max_el: f32) -> u16 {
 fn decode_elev(v: u16, min_bath: f32, max_el: f32) -> f32 {
     let span = (max_el - min_bath).max(1.0);
     min_bath + (v as f32 / 65535.0) * span
-}
-
-#[inline]
-fn map_uv_with_aspect(
-    u: f64,
-    v: f64,
-    src_w: u32,
-    src_h: u32,
-    fit: AspectFitMode,
-) -> Option<(f64, f64)> {
-    let target_aspect = 2.0_f64;
-    let src_aspect = (src_w as f64) / (src_h.max(1) as f64);
-
-    match fit {
-        AspectFitMode::Stretch => Some((u.clamp(0.0, 1.0), v.clamp(0.0, 1.0))),
-        AspectFitMode::CropTo2to1 => {
-            if src_aspect > target_aspect {
-                let keep_u = target_aspect / src_aspect;
-                let su = (1.0 - keep_u) * 0.5 + u * keep_u;
-                Some((su.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
-            } else {
-                let keep_v = src_aspect / target_aspect;
-                let sv = (1.0 - keep_v) * 0.5 + v * keep_v;
-                Some((u.clamp(0.0, 1.0), sv.clamp(0.0, 1.0)))
-            }
-        }
-        AspectFitMode::OceanPad => {
-            if src_aspect > target_aspect {
-                let used_v = target_aspect / src_aspect;
-                let pad = (1.0 - used_v) * 0.5;
-                if v < pad || v > 1.0 - pad {
-                    None
-                } else {
-                    Some((u.clamp(0.0, 1.0), ((v - pad) / used_v).clamp(0.0, 1.0)))
-                }
-            } else {
-                let used_u = src_aspect / target_aspect;
-                let pad = (1.0 - used_u) * 0.5;
-                if u < pad || u > 1.0 - pad {
-                    None
-                } else {
-                    Some((((u - pad) / used_u).clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
-                }
-            }
-        }
-        AspectFitMode::TileWrap => {
-            let su = (u * (target_aspect / src_aspect).max(1.0)).rem_euclid(1.0);
-            let sv = (v * (src_aspect / target_aspect).max(1.0)).rem_euclid(1.0);
-            Some((su, sv))
-        }
-    }
 }
 
 /// Memory-efficient undo record: stores either small changed rectangular tiles (for instant
@@ -202,6 +152,8 @@ pub struct PixelMapCanvas {
     /// Active drag stroke accumulator (coalesces a whole drag into one clean Undo step!)
     active_stroke_patches: Vec<PixelRectPatch>,
     active_stroke_prev_tt: bool,
+    /// Tracks whether the user has painted/modified this pixel canvas since last Save Draft.
+    pub has_unsaved_changes: bool,
 }
 
 impl PixelMapCanvas {
@@ -271,7 +223,108 @@ impl PixelMapCanvas {
             redo_stack: Vec::new(),
             active_stroke_patches: Vec::new(),
             active_stroke_prev_tt: two_tone_mode,
+            has_unsaved_changes: false,
         }
+    }
+
+    /// Saves the full 2D Pixel Map Editor canvas (landmask, 16-bit elevation, relief masks,
+    /// coast/shoreline modifiers, and bathymetry hints) atomically to a compact gzipped `.tnpx` draft!
+    pub fn save_draft_file(&mut self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
+        let tmp = path.with_extension("tnpx.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)
+                .map_err(|e| format!("Failed to create '{}': {e}", tmp.display()))?;
+            f.write_all(b"TNPX1\0")
+                .map_err(|e| format!("Failed to write header: {e}"))?;
+            f.write_all(&self.width.to_le_bytes())
+                .map_err(|e| format!("Failed to write width: {e}"))?;
+            f.write_all(&self.height.to_le_bytes())
+                .map_err(|e| format!("Failed to write height: {e}"))?;
+            f.write_all(&[u8::from(self.two_tone_mode)])
+                .map_err(|e| format!("Failed to write mode: {e}"))?;
+
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            enc.write_all(&self.land_mask)
+                .map_err(|e| format!("Failed to compress land mask: {e}"))?;
+            let elev_bytes: &[u8] = bytemuck::cast_slice(&self.elev_u16);
+            enc.write_all(elev_bytes)
+                .map_err(|e| format!("Failed to compress elevation: {e}"))?;
+            enc.write_all(&self.relief_mask)
+                .map_err(|e| format!("Failed to compress relief mask: {e}"))?;
+            enc.write_all(&self.shoreline_mod)
+                .map_err(|e| format!("Failed to compress shoreline mod: {e}"))?;
+            let bath_u8: &[u8] = bytemuck::cast_slice(&self.bath_hint);
+            enc.write_all(bath_u8)
+                .map_err(|e| format!("Failed to compress bathymetry: {e}"))?;
+            let mut inner = enc
+                .finish()
+                .map_err(|e| format!("Failed to finish .tnpx draft: {e}"))?;
+            inner
+                .flush()
+                .map_err(|e| format!("Failed to flush .tnpx draft: {e}"))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Failed to finalize '{}': {e}", path.display())
+        })?;
+        self.has_unsaved_changes = false;
+        Ok(())
+    }
+
+    /// Loads a previously saved `.tnpx` 2D Pixel Map Editor draft with full mask & elevation fidelity.
+    pub fn load_draft_file(path: &Path, planet: &PlanetParams) -> Result<Self, String> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path)
+            .map_err(|e| format!("Failed to open '{}': {e}", path.display()))?;
+        let mut hdr = [0u8; 15];
+        f.read_exact(&mut hdr)
+            .map_err(|e| format!("Failed to read .tnpx header: {e}"))?;
+        if &hdr[0..6] != b"TNPX1\0" {
+            return Err("File is not a valid Terranova Pixel Draft (.tnpx)".to_owned());
+        }
+        let width = u32::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9]]);
+        let height = u32::from_le_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]);
+        let two_tone_mode = hdr[14] != 0;
+        if width < 256 || width > MAX_PIXEL_WIDTH || height < 128 || height > MAX_PIXEL_HEIGHT {
+            return Err(format!("Unsupported .tnpx dimensions {width}×{height}"));
+        }
+        let n = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "Pixel dimensions overflow".to_owned())?;
+        let mut dec = flate2::read::GzDecoder::new(f);
+        let mut land_mask = vec![0u8; n];
+        let mut elev_bytes = vec![0u8; n * 2];
+        let mut relief_mask = vec![0u8; n];
+        let mut shoreline_mod = vec![0u8; n];
+        let mut bath_u8 = vec![0u8; n];
+        dec.read_exact(&mut land_mask)
+            .map_err(|e| format!("Truncated land mask in .tnpx: {e}"))?;
+        dec.read_exact(&mut elev_bytes)
+            .map_err(|e| format!("Truncated elevation in .tnpx: {e}"))?;
+        dec.read_exact(&mut relief_mask)
+            .map_err(|e| format!("Truncated relief mask in .tnpx: {e}"))?;
+        dec.read_exact(&mut shoreline_mod)
+            .map_err(|e| format!("Truncated shoreline mask in .tnpx: {e}"))?;
+        dec.read_exact(&mut bath_u8)
+            .map_err(|e| format!("Truncated bathymetry in .tnpx: {e}"))?;
+
+        let elev_u16: Vec<u16> = elev_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let bath_hint: Vec<i8> = bath_u8.into_iter().map(|b| b as i8).collect();
+
+        let mut canvas = Self::new_blank(width, height, two_tone_mode, planet);
+        canvas.land_mask = land_mask;
+        canvas.elev_u16 = elev_u16;
+        canvas.relief_mask = relief_mask;
+        canvas.shoreline_mod = shoreline_mod;
+        canvas.bath_hint = bath_hint;
+        canvas.refresh_stats();
+        canvas.mark_dirty();
+        canvas.has_unsaved_changes = false;
+        Ok(canvas)
     }
 
     /// Loads an existing map file (`.png`, `.jpg`, `.tif`, `.bmp`, or raw `.r16`) directly into a
@@ -363,7 +416,8 @@ impl PixelMapCanvas {
         let max_el = planet.max_elevation_m as f32;
         let has_liq = planet.has_surface_liquid();
         let adj = opts.adjustments;
-        let wrap_x = matches!(opts.aspect_fit, AspectFitMode::Stretch | AspectFitMode::TileWrap);
+        let wrap_x = opts.source_projection.wraps_horizontally()
+            && matches!(opts.aspect_fit, AspectFitMode::Stretch | AspectFitMode::TileWrap);
 
         let sample_luma = |su: f64, sv: f64, conv: GrayscaleConversion| -> f64 {
             let wf = src_w as f64;
@@ -437,7 +491,15 @@ impl PixelMapCanvas {
                 let v = (y as f64 + 0.5) / hi as f64;
                 for x in 0..wi {
                     let u = (x as f64 + 0.5) / wi as f64;
-                    let mapped = map_uv_with_aspect(u, v, src_w, src_h, opts.aspect_fit);
+                    let mapped = map_globe_uv_to_source(
+                        u,
+                        v,
+                        src_w,
+                        src_h,
+                        opts.aspect_fit,
+                        opts.source_projection,
+                        opts.lat_span_deg,
+                    );
                     let (is_land, el_m) = match opts.kind {
                         MapImportKind::Heightmap {
                             min_elevation_m,
@@ -518,6 +580,7 @@ impl PixelMapCanvas {
     pub fn mark_dirty(&mut self) {
         self.overview_dirty = true;
         self.detail_rev = u64::MAX;
+        self.has_unsaved_changes = true;
     }
 
     pub fn refresh_stats(&mut self) {
@@ -860,11 +923,13 @@ impl PixelMapCanvas {
 
         let center = center_unit.normalize();
         let r_km = planet.radius_km().max(1.0);
-        let rad_rad = (self.brush.radius_km / r_km).clamp(PI / self.height.max(128) as f64 * 1.1, 1.45);
+        let rad_rad =
+            (self.brush.radius_km / r_km).clamp(PI / self.height.max(128) as f64 * 0.55, 1.45);
         let (lat_c, lon_c) = lat_lon_from_unit(center);
         let (u_c, v_c) = uv_from_unit(center);
+        let planar = self.brush.planar_2d_brush;
 
-        // Compute pixel bounding box covering the spherical brush disk
+        // Compute pixel bounding box covering the brush footprint (undistorted 2D or 3D spherical)
         let w = self.width as i32;
         let h = self.height as i32;
         let dv_px = ((rad_rad / PI) * h as f64).ceil() as i32 + 2;
@@ -872,11 +937,14 @@ impl PixelMapCanvas {
         let y0 = (cy - dv_px).clamp(0, h - 1);
         let y1 = (cy + dv_px).clamp(0, h - 1);
 
-        let max_abs_lat = (lat_c.abs() + rad_rad).min(PI * 0.495);
-        let cos_min = max_abs_lat.cos().max(0.08);
-        let du_px = if lat_c.abs() + rad_rad >= PI * 0.48 {
-            w / 2 // Near pole: cover full longitude band cleanly
+        let du_px = if planar {
+            // Undistorted 2:1 Equirectangular brush: identical X & Y pixel radius at all latitudes!
+            (((rad_rad * 1.42) / (2.0 * PI)) * w as f64).ceil() as i32 + 2
+        } else if lat_c.abs() + rad_rad >= PI * 0.48 {
+            w / 2 // Near pole in 3D spherical mode: cover full longitude band cleanly
         } else {
+            let max_abs_lat = (lat_c.abs() + rad_rad).min(PI * 0.495);
+            let cos_min = max_abs_lat.cos().max(0.08);
             (((rad_rad / cos_min) / (2.0 * PI)) * w as f64).ceil() as i32 + 2
         };
         let cx = (u_c * w as f64).round() as i32;
@@ -955,7 +1023,9 @@ impl PixelMapCanvas {
         let shape_seed = self.brush.shape_seed as f64;
         let target_elev = self.brush.target_elevation_m;
         let shore_val = shoreline_to_u8(self.brush.shoreline_mod);
-        let region_val = region_to_u8(self.brush.relief_region);
+        let relief_reg = self.brush.relief_region;
+        let relief_domain = self.brush.relief_paint_domain;
+        let region_val = region_to_u8(relief_reg);
         let bath_target = (self.brush.bathymetry_value.clamp(-1.0, 1.0) * 100.0).round() as i8;
 
         // Snapshot elevations for Smooth brush reads
@@ -984,17 +1054,29 @@ impl PixelMapCanvas {
             for &(xa0, xa1) in &x_spans {
                 for x in xa0..=xa1 {
                     let u = (x as f64 + 0.5) / wi as f64;
-                    let pt = unit_from_uv(u, v);
-                    let dot = center.dot(pt).clamp(-1.0, 1.0);
-                    let arc = dot.acos();
-                    if arc > rad_rad * 1.35 {
-                        continue;
-                    }
-
-                    // Local normalized tangent coordinates (lx, ly) in units of `rad_rad`
-                    let d = pt - center * dot;
-                    let lx = d.dot(east) / rad_rad;
-                    let ly = d.dot(north) / rad_rad;
+                    let (lx, ly, arc) = if planar {
+                        let mut du = (u - u_c) * std::f64::consts::TAU;
+                        if du > PI {
+                            du -= std::f64::consts::TAU;
+                        } else if du < -PI {
+                            du += std::f64::consts::TAU;
+                        }
+                        let dv = (v_c - v) * PI;
+                        let r_2d = du.hypot(dv);
+                        if r_2d > rad_rad * 1.42 {
+                            continue;
+                        }
+                        (du / rad_rad, dv / rad_rad, r_2d)
+                    } else {
+                        let pt = unit_from_uv(u, v);
+                        let dot = center.dot(pt).clamp(-1.0, 1.0);
+                        let arc_3d = dot.acos();
+                        if arc_3d > rad_rad * 1.35 {
+                            continue;
+                        }
+                        let d = pt - center * dot;
+                        (d.dot(east) / rad_rad, d.dot(north) / rad_rad, arc_3d)
+                    };
                     let rx = lx * cos_a + ly * sin_a;
                     let ry = -lx * sin_a + ly * cos_a;
 
@@ -1114,7 +1196,8 @@ impl PixelMapCanvas {
                             }
                         }
                         BrushKind::PaintReliefMask => {
-                            if falloff >= 0.30 {
+                            let is_land = self.land_mask[idx] != 0;
+                            if falloff >= 0.30 && relief_domain.allows_cell(is_land, relief_reg) {
                                 self.relief_mask[idx] = region_val;
                             }
                         }
@@ -1131,6 +1214,7 @@ impl PixelMapCanvas {
         }
 
         if modified {
+            self.has_unsaved_changes = true;
             self.mark_dirty();
         }
         modified
@@ -1561,7 +1645,7 @@ impl PixelMapCanvas {
 
                 if self.brush.kind.modifies_terrain() {
                     let rad_rad = (self.brush.radius_km / planet.radius_km().max(1.0))
-                        .clamp(PI / self.height.max(128) as f64 * 1.1, 1.45);
+                        .clamp(PI / self.height.max(128) as f64 * 0.55, 1.45);
                     let loops = brush_preview_outline_units(unit, rad_rad, &self.brush);
                     let jump_thresh = map_rect.width() * 0.35;
                     for (li, loop_units) in loops.iter().enumerate() {

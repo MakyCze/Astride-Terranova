@@ -687,7 +687,7 @@ mod tests {
                 grayscale_mode: crate::import::GrayscaleConversion::LuminanceRec709,
             },
             aspect_fit: AspectFitMode::Stretch,
-            adjustments: Default::default(),
+            ..Default::default()
         };
         let (reimp, rep) = import_map_to_terrain(&r16_path, &mesh, &params, &imp_opts).unwrap();
         assert_eq!((rep.src_width, rep.src_height), (1024, 512));
@@ -705,7 +705,7 @@ mod tests {
                 detect_ocean_blue: false,
             },
             aspect_fit: AspectFitMode::Stretch,
-            adjustments: Default::default(),
+            ..Default::default()
         };
         let (tt_terrain, tt_rep) =
             import_map_to_terrain(&mask_path, &mesh, &params, &tt_opts).unwrap();

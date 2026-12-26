@@ -280,7 +280,7 @@ pub fn draw_star_system_editor(
         for p in StarSystemPreset::ALL {
             let short = match p {
                 StarSystemPreset::SolarSystem => "🌍 Solar System",
-                StarSystemPreset::AstrideBinary => "Astride (Decillon+Leiner)",
+                StarSystemPreset::AstrideBinary => "🪐 Astride System",
                 StarSystemPreset::SolLike => "Sol-Like",
                 StarSystemPreset::BinaryStars => "Twin Stars",
                 StarSystemPreset::HabitableMoonSystem => "Habitable Moon",

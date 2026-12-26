@@ -73,15 +73,17 @@ pub enum AppScreen {
 pub enum CreationSource {
     GenerateFromScratch,
     OfficialEarth,
+    AstrideSystem,
     CreateTwoTone,
     CreateHeightmap,
     ImportMap,
 }
 
 impl CreationSource {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::GenerateFromScratch,
         Self::OfficialEarth,
+        Self::AstrideSystem,
         Self::CreateTwoTone,
         Self::CreateHeightmap,
         Self::ImportMap,
@@ -91,6 +93,7 @@ impl CreationSource {
         match self {
             Self::GenerateFromScratch => "Generate From Scratch",
             Self::OfficialEarth => "🌍 Official Earth (Real Terrain)",
+            Self::AstrideSystem => "🪐 Astride System (Decillon / Leiner)",
             Self::CreateTwoTone => "Create / Edit Two-Tone",
             Self::CreateHeightmap => "Create / Edit Heightmap",
             Self::ImportMap => "Import Existing Map",
@@ -329,6 +332,39 @@ impl NewProjectDraft {
         };
         draft.refresh_import_preview();
         draft
+    }
+
+    /// Pre-configured canonical **Astride System Preset** (all 10 bodies matched 1:1 to `astride_assistant`:
+    /// Astride 8,000 K Star, Esaron, Xinan + Estris/Eros, Decillon + Resia 3-band rings & Leiner + Stella
+    /// co-orbital binary system, Censer, and Solice), focused on Decillon and ready to generate, edit, or import!
+    pub fn astride_system() -> Self {
+        let star_system = StarSystem::from_preset(StarSystemPreset::AstrideBinary);
+        let aid = star_system.active_body_id; // Decillon (id 4)
+        let planet = star_system
+            .body(aid)
+            .map(|b| b.planet_params.clone())
+            .unwrap_or_else(|| PlanetParams::from_preset(PlanetPreset::SuperWorldRinged));
+        let orbit = star_system.build_orbital_system_for_body(aid);
+        let mut import_opts = MapImportOptions::default();
+        import_opts.kind = terranova_format::MapImportKind::Heightmap {
+            min_elevation_m: planet.min_bathymetry_m as f32,
+            max_elevation_m: planet.max_elevation_m as f32,
+            invert: false,
+            grayscale_mode: terranova_format::GrayscaleConversion::LuminanceRec709,
+        };
+        Self {
+            use_star_system: true,
+            star_system,
+            planet,
+            orbit,
+            source: CreationSource::AstrideSystem,
+            mesh_level: 6,
+            creator_res: CreatorCanvasResolution::GeodesicLevel(6),
+            import_opts,
+            ring_preset: RingPreset::ThreeBandResia,
+            ring_seed: 7,
+            ..Default::default()
+        }
     }
 
     pub fn sync_from_active_system_body(&mut self) {
@@ -872,6 +908,8 @@ pub struct WorldState {
     undo_stack: Vec<PlanetTerrain>,
     redo_stack: Vec<PlanetTerrain>,
     pub stroke_in_progress: bool,
+    /// Tracks whether this world (or Creator geodesic draft) has unsaved edits since last Save.
+    pub has_unsaved_changes: bool,
 }
 
 impl WorldState {
@@ -1057,6 +1095,7 @@ impl WorldState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             stroke_in_progress: false,
+            has_unsaved_changes: !out.status.starts_with("Loaded project "),
         };
         if let Some((clim, lut)) = out.loaded_climate {
             world.install_climate_dataset(clim, lut);
@@ -1171,6 +1210,7 @@ impl WorldState {
         }
         self.undo_stack.push(self.terrain.clone());
         self.redo_stack.clear();
+        self.has_unsaved_changes = true;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1284,6 +1324,7 @@ impl WorldState {
     }
 
     pub fn resegment_and_mark_dirty(&mut self) {
+        self.has_unsaved_changes = true;
         if self.brush.kind == BrushKind::PlaceJetStream
             && self.jet_draw_mode == JetDrawMode::FreehandRibbon
             && self.jet_draft_points.len() >= 2
@@ -1931,6 +1972,10 @@ pub struct AppModel {
     pub world_epoch: u64,
     pub status_message: String,
     pub status_is_error: bool,
+    /// Opens the Unsaved Progress confirmation modal when closing the window with unsaved work.
+    pub show_unsaved_close_modal: bool,
+    /// Set true once the user explicitly chooses Save & Exit or Discard & Exit.
+    pub allow_close_confirmed: bool,
     /// Keeps a steady VSync cadence to prevent Windows DWM MPO / VRR black-frame flashes.
     pub steady_refresh: bool,
     pub gpu_adapter_info: String,
@@ -1960,9 +2005,28 @@ impl AppModel {
             status_message: "Welcome to Astride-Terranova — Create or open a world project."
                 .to_owned(),
             status_is_error: false,
+            show_unsaved_close_modal: false,
+            allow_close_confirmed: false,
             steady_refresh: true,
             gpu_adapter_info,
         }
+    }
+
+    /// Returns true if the Workbench world, either Creator Map Editor, or active Creator setup holds unsaved progress.
+    pub fn has_unsaved_progress(&self) -> bool {
+        self.world.as_ref().is_some_and(|w| w.has_unsaved_changes)
+            || self
+                .creator_editor_world
+                .as_ref()
+                .is_some_and(|w| w.has_unsaved_changes)
+            || self
+                .creator_pixel_canvas
+                .as_ref()
+                .is_some_and(|c| c.has_unsaved_changes)
+            || matches!(
+                self.screen,
+                AppScreen::CreateProject | AppScreen::CreatorMapEditor | AppScreen::StellarCreator
+            )
     }
 
     /// Discards the staged Creator Map Editor canvas (e.g. when starting a fresh project or changing resolution).
@@ -2057,7 +2121,9 @@ impl AppModel {
                         }
                     }
                 }
-                CreationSource::GenerateFromScratch | CreationSource::OfficialEarth => {
+                CreationSource::GenerateFromScratch
+                | CreationSource::OfficialEarth
+                | CreationSource::AstrideSystem => {
                     let (w, h) = want_dims.unwrap_or((1024, 512));
                     let mut c = PixelMapCanvas::new_blank(w, h, false, &planet);
                     c.auto_sketch_continents(
@@ -2090,7 +2156,7 @@ impl AppModel {
             CreationSource::ImportMap | CreationSource::OfficialEarth => {
                 self.draft.mesh_level.clamp(5, 7)
             }
-            CreationSource::GenerateFromScratch => 6,
+            CreationSource::GenerateFromScratch | CreationSource::AstrideSystem => 6,
         };
 
         let reuse = !force_reinit
@@ -2150,7 +2216,7 @@ impl AppModel {
                     }
                 }
             }
-            CreationSource::GenerateFromScratch => {
+            CreationSource::GenerateFromScratch | CreationSource::AstrideSystem => {
                 let t = generate_from_scratch(&mesh, &planet, &self.draft.scratch_cfg);
                 let tt = t.two_tone_mode;
                 (t, tt)
@@ -3030,7 +3096,7 @@ fn build_world_from_draft(
         t
     } else {
         match draft.source {
-            CreationSource::GenerateFromScratch => {
+            CreationSource::GenerateFromScratch | CreationSource::AstrideSystem => {
                 generate_from_scratch(&mesh, &draft.planet, &draft.scratch_cfg)
             }
             CreationSource::CreateTwoTone => {

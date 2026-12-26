@@ -221,6 +221,19 @@ impl eframe::App for TerranovaApp {
         [10.0 / 255.0, 14.0 / 255.0, 24.0 / 255.0, 1.0]
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept OS window close (X / Alt+F4 / minimized taskbar close) in `logic()` so
+        // BOTH normal frames and minimized/occluded `update_logic_only` frames cancel close!
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.app.allow_close_confirmed
+            && self.app.has_unsaved_progress()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.app.show_unsaved_close_modal = true;
+            ctx.request_repaint();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f64().clamp(0.0, 0.1);
@@ -556,6 +569,163 @@ impl eframe::App for TerranovaApp {
                                         .size(11.5)
                                         .color(Color32::from_rgb(148, 175, 210)),
                                 );
+                            });
+                        });
+                });
+        }
+
+        // Unsaved progress exit guard modal
+        if self.app.show_unsaved_close_modal {
+            egui::Area::new(egui::Id::unique("unsaved_close_guard_modal"))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(16, 20, 32, 248))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(24, 18))
+                        .stroke(Stroke::new(1.5, Color32::from_rgb(232, 162, 68)))
+                        .show(ui, |ui| {
+                            ui.set_min_width(400.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("⚠  Unsaved Progress")
+                                        .strong()
+                                        .size(16.0)
+                                        .color(Color32::from_rgb(255, 212, 128)),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "You have unsaved map edits or world changes.\nSave before closing to avoid losing your work?",
+                                    )
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(218, 228, 242)),
+                                );
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    let has_saveable = self.app.creator_pixel_canvas.is_some()
+                                        || self.app.creator_editor_world.is_some()
+                                        || self.app.world.is_some();
+                                    let save_btn = egui::Button::new(
+                                        RichText::new("💾  Save & Exit")
+                                            .strong()
+                                            .color(Color32::from_rgb(240, 255, 246)),
+                                    )
+                                    .fill(Color32::from_rgb(36, 112, 78))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(92, 212, 154)));
+                                    if has_saveable && ui.add(save_btn).clicked() {
+                                        let mut save_err: Option<String> = None;
+                                        let mut saved_all = true;
+                                        if let Some(ref mut canvas) = self.app.creator_pixel_canvas {
+                                            if canvas.has_unsaved_changes {
+                                                let default_name = format!(
+                                                    "{}_pixel_draft.tnpx",
+                                                    self.app.draft.planet.name.replace(' ', "_")
+                                                );
+                                                if let Some(path) = rfd::FileDialog::new()
+                                                    .set_file_name(default_name)
+                                                    .add_filter(
+                                                        "Terranova Pixel Draft",
+                                                        &["tnpx"],
+                                                    )
+                                                    .save_file()
+                                                {
+                                                    if let Err(e) = canvas.save_draft_file(&path) {
+                                                        save_err = Some(e);
+                                                        saved_all = false;
+                                                    }
+                                                } else {
+                                                    saved_all = false;
+                                                }
+                                            }
+                                        }
+                                        if save_err.is_none() && saved_all {
+                                            if let Some(ref mut w) = self.app.creator_editor_world {
+                                                if w.has_unsaved_changes {
+                                                    let default_name = format!(
+                                                        "{}_draft.terranova",
+                                                        w.planet.name.replace(' ', "_")
+                                                    );
+                                                    if let Some(path) = rfd::FileDialog::new()
+                                                        .set_file_name(default_name)
+                                                        .add_filter(
+                                                            "Terranova Project Draft",
+                                                            &["terranova"],
+                                                        )
+                                                        .save_file()
+                                                    {
+                                                        match w.to_project().save_to_file(&path) {
+                                                            Ok(()) => {
+                                                                w.has_unsaved_changes = false;
+                                                            }
+                                                            Err(e) => {
+                                                                save_err = Some(e);
+                                                                saved_all = false;
+                                                            }
+                                                        }
+                                                    } else {
+                                                        saved_all = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if save_err.is_none() && saved_all {
+                                            if let Some(ref mut w) = self.app.world {
+                                                if w.has_unsaved_changes {
+                                                    let default_name = format!(
+                                                        "{}.terranova",
+                                                        w.planet.name.replace(' ', "_")
+                                                    );
+                                                    if let Some(path) = rfd::FileDialog::new()
+                                                        .set_file_name(default_name)
+                                                        .add_filter(
+                                                            "Terranova Project",
+                                                            &["terranova"],
+                                                        )
+                                                        .save_file()
+                                                    {
+                                                        match w.to_project().save_to_file(&path) {
+                                                            Ok(()) => {
+                                                                w.has_unsaved_changes = false;
+                                                            }
+                                                            Err(e) => {
+                                                                save_err = Some(e);
+                                                                saved_all = false;
+                                                            }
+                                                        }
+                                                    } else {
+                                                        saved_all = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(e) = save_err {
+                                            self.app.set_status(e, true);
+                                        } else if saved_all {
+                                            self.app.allow_close_confirmed = true;
+                                            self.app.show_unsaved_close_modal = false;
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        }
+                                    }
+
+                                    let discard_btn = egui::Button::new(
+                                        RichText::new("Discard & Exit")
+                                            .strong()
+                                            .color(Color32::from_rgb(255, 228, 228)),
+                                    )
+                                    .fill(Color32::from_rgb(126, 40, 46))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(220, 96, 102)));
+                                    if ui.add(discard_btn).clicked() {
+                                        self.app.allow_close_confirmed = true;
+                                        self.app.show_unsaved_close_modal = false;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+
+                                    if ui.button("Cancel").clicked() {
+                                        self.app.show_unsaved_close_modal = false;
+                                    }
+                                });
                             });
                         });
                 });

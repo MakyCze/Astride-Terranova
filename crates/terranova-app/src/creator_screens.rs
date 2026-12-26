@@ -507,6 +507,57 @@ pub fn draw_fullscreen_creator_map_editor(
                 if ui.add_enabled(world.can_redo(), egui::Button::new("Redo")).clicked() {
                     world.redo();
                 }
+                if ui
+                    .button("💾 Save Draft")
+                    .on_hover_text("Save your Creator map & painted masks as a .terranova project so you never lose long editing sessions!")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(format!("{}_draft.terranova", world.planet.name.replace(' ', "_")))
+                        .add_filter("Terranova Project Draft", &["terranova"])
+                        .save_file()
+                    {
+                        match world.to_project().save_to_file(&path) {
+                            Ok(()) => {
+                                world.has_unsaved_changes = false;
+                                status_update = Some((format!("Saved Creator draft to '{}'", path.display()), false));
+                            }
+                            Err(e) => status_update = Some((e, true)),
+                        }
+                    }
+                }
+                if ui
+                    .button("📂 Load Draft")
+                    .on_hover_text("Load a saved .terranova draft back into the Creator Map Editor")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Terranova Project Draft", &["terranova"])
+                        .pick_file()
+                    {
+                        match terranova_core::TerranovaProject::load_from_file(&path) {
+                            Ok(mut proj) => {
+                                let lvl = proj.terrain.mesh_level.clamp(4, 10);
+                                let m = terranova_core::GeodesicMesh::build(lvl);
+                                if proj.terrain.cell_count() == m.cell_count() {
+                                    proj.terrain.ensure_relief_mask_len();
+                                    let resampled = if m.level == world.mesh.level {
+                                        proj.terrain
+                                    } else {
+                                        proj.terrain.resample_to_mesh(&m, &world.mesh, world.planet.sea_level_m as f32)
+                                    };
+                                    world.terrain = resampled;
+                                    world.resegment_and_mark_dirty();
+                                    world.has_unsaved_changes = false;
+                                    status_update = Some((format!("Loaded Creator draft '{}'", path.display()), false));
+                                } else {
+                                    status_update = Some(("Draft terrain cell count mismatch".to_owned(), true));
+                                }
+                            }
+                            Err(e) => status_update = Some((e, true)),
+                        }
+                    }
+                }
 
                 ui.separator();
                 egui::ComboBox::from_id_salt("cred_proj_cb")
@@ -716,14 +767,19 @@ pub fn draw_fullscreen_creator_map_editor(
                     }
 
                     let max_r = (world.planet.diameter_km * 0.25).max(150.0);
-                    let min_r =
-                        (world.mesh.mean_spacing_km(world.planet.radius_km()) * 0.8).max(5.0);
-                    ui.label(format!("Radius: {:.0} km", world.brush.radius_km));
+                    let min_r = 1.0_f64;
+                    if world.brush.radius_km < 20.0 {
+                        ui.label(format!("Radius: {:.1} km", world.brush.radius_km));
+                    } else {
+                        ui.label(format!("Radius: {:.0} km", world.brush.radius_km));
+                    }
                     ui.add(
                         egui::Slider::new(&mut world.brush.radius_km, min_r..=max_r)
                             .logarithmic(true)
                             .show_value(false),
                     );
+                    ui.checkbox(&mut world.brush.planar_2d_brush, "No Polar Stretch")
+                        .on_hover_text("Checked: Undistorted 2D brush shape at all latitudes (no polar horizontal stretching). Unchecked: 3D spherical geodesic footprint.");
                     ui.label(format!("Strength: {:.0}%", world.brush.strength * 100.0));
                     ui.add(
                         egui::Slider::new(&mut world.brush.strength, 0.05..=1.0).show_value(false),
@@ -772,6 +828,22 @@ pub fn draw_fullscreen_creator_map_editor(
                         }
                         BrushKind::PaintReliefMask => {
                             ui.add_space(5.0);
+                            ui.label(
+                                RichText::new("Paint Restriction (No Spill):")
+                                    .strong()
+                                    .size(11.0),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for dom in terranova_tectonics::ReliefPaintDomain::ALL {
+                                    ui.selectable_value(
+                                        &mut world.brush.relief_paint_domain,
+                                        dom,
+                                        dom.short_label(),
+                                    )
+                                    .on_hover_text(dom.tooltip());
+                                }
+                            });
+                            ui.add_space(4.0);
                             ui.label(RichText::new("Height-Biome Relief Mask:").strong().size(11.5));
                             for reg in TerrainRegionKind::ALL {
                                 let rgb = reg.overlay_rgb();
@@ -1023,6 +1095,7 @@ pub fn draw_fullscreen_creator_map_editor(
     if let Some((msg, err)) = status_update {
         app.set_status(msg, err);
     }
+
     if create_now {
         app.start_create_world_from_draft();
     } else if go_back {
@@ -1044,6 +1117,7 @@ fn draw_fullscreen_pixel_map_editor(
     let is_tt = app.creator_editor_is_twotone;
     let mut go_back = false;
     let mut create_now = false;
+    let mut pix_status: Option<(String, bool)> = None;
     let planet = app.draft.planet.clone();
 
     let Some(ref mut canvas) = app.creator_pixel_canvas else {
@@ -1102,6 +1176,43 @@ fn draw_fullscreen_pixel_map_editor(
                 }
                 if ui.add_enabled(canvas.can_redo(), egui::Button::new("Redo")).clicked() {
                     canvas.redo();
+                }
+                if ui
+                    .button("💾 Save Draft")
+                    .on_hover_text("Save this high-res pixel map & all painted relief/coast masks as a .tnpx draft")
+                    .clicked()
+                {
+                    canvas.finish_stroke();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(format!("{}_masks.tnpx", planet.name.replace(' ', "_")))
+                        .add_filter("Terranova Pixel Draft", &["tnpx"])
+                        .save_file()
+                    {
+                        match canvas.save_draft_file(&path) {
+                            Ok(()) => {
+                                pix_status = Some((format!("Saved pixel draft to '{}'", path.display()), false));
+                            }
+                            Err(e) => pix_status = Some((e, true)),
+                        }
+                    }
+                }
+                if ui
+                    .button("📂 Load Draft")
+                    .on_hover_text("Load a previously saved .tnpx pixel map & mask draft")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Terranova Pixel Draft", &["tnpx"])
+                        .pick_file()
+                    {
+                        match crate::pixel_canvas::PixelMapCanvas::load_draft_file(&path, &planet) {
+                            Ok(loaded) => {
+                                *canvas = loaded;
+                                pix_status = Some((format!("Loaded pixel draft '{}'", path.display()), false));
+                            }
+                            Err(e) => pix_status = Some((e, true)),
+                        }
+                    }
                 }
 
                 ui.separator();
@@ -1297,14 +1408,15 @@ fn draw_fullscreen_pixel_map_editor(
                 }
 
                 let max_r = (planet.diameter_km * 0.25).max(150.0);
-                let px_km = (planet.circumference_km() / canvas.width.max(256) as f64).max(0.5);
-                let min_r = (px_km * 1.5).max(1.5);
+                let min_r = 1.0_f64;
                 ui.label(format!("Radius: {:.1} km", canvas.brush.radius_km));
                 ui.add(
                     egui::Slider::new(&mut canvas.brush.radius_km, min_r..=max_r)
                         .logarithmic(true)
                         .show_value(false),
                 );
+                ui.checkbox(&mut canvas.brush.planar_2d_brush, "No Polar Stretch")
+                    .on_hover_text("Checked: Undistorted 2D brush shape at all latitudes (no polar horizontal stretching). Unchecked: 3D spherical geodesic footprint.");
                 ui.label(format!("Strength: {:.0}%", canvas.brush.strength * 100.0));
                 ui.add(
                     egui::Slider::new(&mut canvas.brush.strength, 0.05..=1.0).show_value(false),
@@ -1352,6 +1464,22 @@ fn draw_fullscreen_pixel_map_editor(
                     }
                     BrushKind::PaintReliefMask => {
                         ui.add_space(5.0);
+                        ui.label(
+                            RichText::new("Paint Restriction (No Spill):")
+                                .strong()
+                                .size(11.0),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for dom in terranova_tectonics::ReliefPaintDomain::ALL {
+                                ui.selectable_value(
+                                    &mut canvas.brush.relief_paint_domain,
+                                    dom,
+                                    dom.short_label(),
+                                )
+                                .on_hover_text(dom.tooltip());
+                            }
+                        });
+                        ui.add_space(4.0);
                         ui.label(RichText::new("Height-Biome Relief Mask:").strong().size(11.5));
                         for reg in TerrainRegionKind::ALL {
                             let rgb = reg.overlay_rgb();
@@ -1516,6 +1644,10 @@ fn draw_fullscreen_pixel_map_editor(
             active_vp_rect = Some(vp_rect);
             canvas.show_viewport(ui, &planet, tex_2d, tex_detail, vp_rect);
         });
+
+    if let Some((msg, is_err)) = pix_status {
+        app.set_status(msg, is_err);
+    }
 
     if create_now {
         app.start_create_world_from_draft();
@@ -2588,6 +2720,7 @@ pub fn draw_fullscreen_stellar_creator(ui: &mut egui::Ui, app: &mut AppModel) {
     if let Some(e) = err_msg {
         app.set_status(e, true);
     }
+
     if create_now {
         app.start_create_world_from_draft();
     } else if go_back {

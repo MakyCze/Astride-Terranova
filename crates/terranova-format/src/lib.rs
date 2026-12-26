@@ -38,8 +38,8 @@ pub use gif_export::{
 pub use import::{
     AspectFitMode, EARTH_HEIGHTMAP_BYTES, GrayscaleConversion, HeightmapAdjustments,
     ImageInspectInfo, ImportPreviewSource, ImportReport, MapImportKind, MapImportOptions,
-    PreviewRenderMode, earth_heightmap_import_options, import_earth_preset_terrain,
-    import_map_bytes_to_terrain, import_map_to_terrain, inspect_image_bytes,
-    inspect_image_dimensions, inspect_image_info,
+    PreviewRenderMode, SourceProjection, earth_heightmap_import_options,
+    import_earth_preset_terrain, import_map_bytes_to_terrain, import_map_to_terrain,
+    inspect_image_bytes, inspect_image_dimensions, inspect_image_info, map_globe_uv_to_source,
 };
 pub use vectors::{VectorExportOptions, export_vectors_geojson, export_vectors_svg};

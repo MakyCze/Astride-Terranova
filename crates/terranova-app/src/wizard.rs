@@ -59,30 +59,6 @@ pub fn draw_start_screen(ui: &mut egui::Ui, app: &mut AppModel) {
 
                 ui.add_space(12.0);
 
-                // One-click Official Earth Preset (real ETOPO bathymetry/topography + exact Sun, Moon & Solar System!)
-                let earth_btn = egui::Button::new(
-                    RichText::new("🌍  Official Earth Preset (Real Terrain + Sun & Moon)")
-                        .size(15.5)
-                        .strong()
-                        .color(Color32::from_rgb(235, 252, 245)),
-                )
-                .min_size(Vec2::new(320.0, 44.0))
-                .fill(Color32::from_rgb(26, 84, 72))
-                .stroke(Stroke::new(1.3, Color32::from_rgb(92, 212, 178)));
-
-                if ui.add(earth_btn).clicked() {
-                    app.draft = crate::state::NewProjectDraft::official_earth();
-                    app.stellar_selected_body_id = app.draft.star_system.active_body_id;
-                    app.clear_creator_editor();
-                    app.set_status(
-                        "Loaded Official Earth Preset (NASA Earth + Sun + Moon + calibrated ETOPO heightmap). Pick L5–L10 and click Create World!",
-                        false,
-                    );
-                    app.screen = AppScreen::CreateProject;
-                }
-
-                ui.add_space(12.0);
-
                 // Direct file picker right from Start Screen!
                 let import_btn = egui::Button::new(
                     RichText::new("📂  Import Heightmap / Map (.png, .jpg)...")
@@ -562,6 +538,12 @@ fn draw_wizard_map_column(
                         app.draft.mesh_level = lvl;
                         app.stellar_selected_body_id = app.draft.star_system.active_body_id;
                         app.clear_creator_editor();
+                    } else if src == CreationSource::AstrideSystem {
+                        let lvl = app.draft.mesh_level;
+                        app.draft = crate::state::NewProjectDraft::astride_system();
+                        app.draft.mesh_level = lvl;
+                        app.stellar_selected_body_id = app.draft.star_system.active_body_id;
+                        app.clear_creator_editor();
                     } else if src == CreationSource::ImportMap
                         && app.draft.tectonic_mode == CreatorTectonicMode::SimulateFromScratch
                     {
@@ -793,6 +775,46 @@ fn draw_wizard_map_column(
                     ))
                     .size(11.0)
                     .color(Color32::from_rgb(142, 218, 192)),
+                );
+            }
+            CreationSource::AstrideSystem => {
+                ui.label(
+                    RichText::new(
+                        "Canonical 10-Body Astride System Preset — Astride (8,000 K / 2.56 L☉), Esaron, Xinan (+ Estris & Eros), Decillon (30,614 km, 12.56 m/s², 1.3 bar, 32h day, 675d yr, Resia 3-band rings 2,500–47,500 km) & Leiner (14,030 km, 8.73 m/s², 1.1 bar, 25h day, + Stella) Binary System, Censer, and Solice.",
+                    )
+                    .size(11.5)
+                    .color(Color32::from_rgb(186, 182, 248)),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("✎ Open Live Map Editor (Paint / Masks)")
+                        .clicked()
+                    {
+                        app.open_creator_map_editor(false);
+                    }
+                    if ui
+                        .button("📂 Switch to Import Decillon / Leiner Heightmap")
+                        .clicked()
+                    {
+                        app.draft.source = CreationSource::ImportMap;
+                        app.draft.import_preview_dirty = true;
+                    }
+                });
+                ui.add_space(4.0);
+                let cfg = &mut app.draft.scratch_cfg;
+                ui.horizontal(|ui| {
+                    ui.label("Procedural Seed:");
+                    ui.add(egui::DragValue::new(&mut cfg.seed));
+                    if ui.button("Randomize").clicked() {
+                        cfg.seed = cfg.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    }
+                });
+                ui.add(egui::Slider::new(&mut cfg.land_fraction, 0.08..=0.85).text("Land Fraction"));
+                ui.add(egui::Slider::new(&mut cfg.continent_freq, 0.9..=5.0).text("Continent Scale"));
+                ui.add(
+                    egui::Slider::new(&mut cfg.mountain_ruggedness, 0.0..=1.0)
+                        .text("Mountain Ruggedness"),
                 );
             }
             CreationSource::GenerateFromScratch => {

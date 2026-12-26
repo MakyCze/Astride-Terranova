@@ -613,3 +613,46 @@ Diagnosed via exact step-by-step global enthalpy budgeting why `L5+` native GCM 
 - Bumped workspace version across all 5 crates (`terranova-core`, `terranova-tectonics`, `terranova-climate`, `terranova-format`, `terranova-app`) to **`1.0.1`**.
 - Ships all Post-v1.0.0 Audit fixes (Batches 1–3: all Critical C1–C5, all High H1–H33, and major Medium/Low stability, physics, GPU, export, and Studio UX fixes).
 - Built standalone `v1.0.1` Windows `x86_64` release binary (`terranova-app.exe`), packaged portable release archive (`Astride-Terranova-v1.0.1-windows-x86_64.zip`), tagged `v1.0.1`, and published GitHub Release `v1.0.1`.
+
+---
+
+## Canonical Astride System Preset (2026-12-26)
+- **`terranova-core/src/system.rs`:** Upgraded `StarSystemPreset::AstrideBinary` to the full canonical **10-body Astride System** matched 1:1 to `E:\Astride\src\data.rs` and `stellar_map.rs`:
+  - **Astride** (`8,000 K`, `1.20 M☉`, `2.56 L☉` -> exact `1,361 W/m²` at `1.60 AU`), **Esaron** (`0.56 AU`, `139.7 d`, airless, simulable), **Xinan** (`0.92 AU`, `294 d`, `70 bar` Arsenic gas giant) + moons **Estris** (`72,431 km`, `12 d`, airless, simulable) & **Eros** (`182,211 km`, `72 d`, airless, simulable), **Decillon** (`1.60 AU`, `675 d`, `30,614 km` diam, `12.56 m/s²`, `1.3 bar`, `32 h` day, `16,000 m` max elev, **Resia** 3-band rings `2,500–47,500 km`, binary barycenter `172,064 km` / `31 d`) & **Leiner** (`14,030 km` diam, `8.73 m/s²`, `1.1 bar`, `25 h` day, `9,200 m` max elev, binary barycenter `1,362,675 km` / `31 d`) + moon **Stella** (`421,354 km`, `36 d`, tidally locked, airless, simulable), **Censer** (`3.10 AU`, `1,820 d`, `124 bar` H₂ gas giant), and **Solice** (`6.30 AU`, `5,272 d`, `46 bar` As/H₂ gas giant, `9 h` spin).
+  - Updated `astride_binary_system_maintains_decillon_leiner_barycenter_and_eclipses` to assert all 10 canonical bodies, 6 simulable worlds, exact `1,534,739 km` Decillon–Leiner separation, Resia rings, and canonical Stella parameters.
+- **`terranova-app/src/{state.rs, wizard.rs, system_ui.rs}`:** Added `NewProjectDraft::astride_system()` and a one-click **`🪐 Astride System Preset (Decillon, Leiner & Resia Rings)`** button right on the Start Screen (pre-configured with Decillon's altitude bounds, Resia rings, and the full 10-body system so you can immediately import `decillon.png`/`leiner.png`, paint, or generate from scratch).
+- **Relief Mask Land/Ocean No-Spill Lock (`terranova-tectonics/src/{canvas.rs, lib.rs}`, `terranova-app/src/{pixel_canvas.rs, ui.rs, creator_screens.rs}`):** Added `ReliefPaintDomain` (`Auto`, `Land`, `Ocean`, `Both` — defaulting to `Auto` so land relief masks only paint on land and ocean relief masks only paint on ocean, with explicit `Land` / `Ocean` / `Both` overrides for targeted erasing or free painting) across both the geodesic brush and 2D Pixel Map Editor.
+- **Climate & Weather Inspector Clipping Fix (`terranova-app/src/ui.rs`):** Constrained `draw_right_inspector`'s vertical `ScrollArea` to `max_width(scroll_w)` with `ui.set_max_width(scroll_w - 12.0)` and sized all forcing-card `TextEdit`s (`Jet Stream`, `Swirl`, `Vertical Zone`, `Temperature Source`) and `ComboBox`es strictly within `card_inner_w` (with wrapped narrow rows) so wide cards no longer push `Panel::right` leftward and clip the tab bar, checkboxes, or trailing `×` delete buttons.
+- **Verification:** **53 / 53 workspace release tests passing** with **0 warnings**.
+
+
+## Creator & Editor QoL Pack (Presets, Draft Saving, 1 km Polar-Safe Brush & Unsaved Exit Guard)
+
+- **Clean Start Screen & Presets in Creator Card 4:** Removed the `Official Earth Preset` and `Astride System Preset` buttons from the Start Screen (`wizard.rs`) and moved `Astride System (Decillon / Leiner)` alongside `Official Earth (Real Terrain)` directly inside **Card 4: Initial Map Source** (`state.rs`, `wizard.rs`).
+- **Save / Load Draft in Creator Map Editors:** Added **`💾 Save Draft`** and **`📂 Load Draft`** directly to both Creator Map Editors (`creator_screens.rs`, `pixel_canvas.rs`):
+  - Geodesic Creator Editor saves/loads standard `.terranova` drafts.
+  - 2D Pixel Creator Editor saves/loads atomic gzipped `.tnpx` (`TNPX1\0`) drafts preserving height/mask, relief mask, shoreline mask, bathymetry mask, and dimensions.
+- **1 km Minimum Brush & Undistorted 2D Polar-Safe Painting:** Lowered minimum brush radius to **`1.0 km`** across all brush sliders (`ui.rs`, `creator_screens.rs`, `pixel_canvas.rs`, `canvas.rs`) and added `BrushSettings.planar_2d_brush` (`No Polar Stretch`, enabled by default) so circular/custom brush stamps and outlines evaluate cleanly in undistorted 2:1 Equirectangular space without polar horizontal stretching.
+- **Unsaved Progress Close Guard:** Tracked unsaved edits across Workbench, Geodesic Creator Editor, and 2D Pixel Creator Editor (`state.rs`, `pixel_canvas.rs`, `ui.rs`). Intercepted OS window close (`ViewportCommand::CancelClose` in `main.rs`) to present a centered **`⚠ Unsaved Progress`** modal with **`💾 Save & Exit`**, **`Discard & Exit`**, and **`Cancel`**.
+- **Verification:** **53 / 53 workspace release tests passing** with **0 warnings**.
+
+
+## 2D Map Import Undistortion (Source Projections & Latitude Span Clamp)
+
+- **Source Map Projection Un-warping (`SourceProjection` in `terranova-format/src/import.rs`):** Added 7 selectable source projections so non-equirectangular 2D imports are automatically reprojected onto the 3D sphere and 2:1 internal map without distortion:
+  - `Equirectangular (Plate Carrée)` (default)
+  - `Mercator (Un-bloat Poles)` (auto-clipped to `±85.05°` or Latitude Span)
+  - `Mollweide (Equal-Area Oval)`
+  - `Sinusoidal (Equal-Area)`
+  - `Equal-Area Cylindrical (Gall-Peters)`
+  - `Robinson (Atlas)` (official 19-point table with Catmull-Rom cubic interpolation)
+  - `Winkel Tripel`
+- **Latitude Span / Polar Margin Clamp (`lat_span_deg: 30°..=90°`):** Added a `Latitude Span (±)` slider (default `90°`, with one-click `Reset 90°`) that maps the imported image vertically to `±lat_span_deg` and pads polar caps beyond it with ocean — preventing polar pinching on hand-drawn or latitude-clipped maps.
+- **Unified Pipeline:** Wired `map_globe_uv_to_source` across the live 2:1 Creator Visualizer Preview, Geodesic Mesh Importer, and 2D Pixel Map Editor (`pixel_canvas.rs`), with controls exposed in both Creator Card 4 and the Workbench Import/Export tab (`ui.rs`).
+- **Verification:** `terranova-format` (13/13, including `source_projections_and_latitude_span_undistort_correctly`) and `terranova-app` (1/1) release tests passing with **0 warnings**.
+
+
+## Release v1.0.2 — Close-Guard Reliability & Packaging
+
+- **Unsaved Progress Close Guard Fix:** Moved `ViewportCommand::CancelClose` interception into `eframe::App::logic(...)` so both normal window closes and minimized/occluded taskbar closes are intercepted reliably; broadened `has_unsaved_progress()` to cover newly created unsaved worlds, all `PixelMapCanvas` mutations (`mark_dirty()`), and active Creator / Stellar Creator sessions.
+- **Version Bump:** Bumped workspace version to `1.0.2` (`Cargo.toml`, `README.md`).

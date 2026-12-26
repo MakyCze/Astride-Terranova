@@ -12,7 +12,10 @@ pub mod plates;
 pub mod relief;
 pub mod simulation;
 
-pub use canvas::{BrushKind, BrushSettings, BrushShape, apply_brush, brush_preview_outline_units};
+pub use canvas::{
+    BrushKind, BrushSettings, BrushShape, ReliefPaintDomain, apply_brush,
+    brush_preview_outline_units,
+};
 pub use coastline::{
     CoastlineOptions, apply_coastline_processing, apply_shoreline_modifiers_to_elevation,
     compute_signed_coast_distance_km,

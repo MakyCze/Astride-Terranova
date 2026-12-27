@@ -20,12 +20,13 @@ use crate::pixel_canvas::PixelMapCanvas;
 use glam::DVec3;
 use terranova_climate::{
     AnnualClimate, BiomeMap, BiomePalette, ClimateForcingConfig, ClimateProgressTracker,
-    ClimateResolutionStrategy, ClimateSimConfig, CryosphereConfig, CryosphereState,
-    ForcedJetStream, HydrologyConfig, HydrologyState, InverseClimateReport, OceanForcingCoupling,
+    ClimateResolutionStrategy, ClimateSimConfig, CryosphereConfig, CryosphereState, FoodConfig,
+    FoodState, ForcedJetStream, GeologyConfig, GeologyState, GeologyTectonicHints, HydrologyConfig,
+    HydrologyState, InverseClimateReport, OceanForcingCoupling, ResourceKind, ResourceViewMode,
     StationClimograph, TempSourceLayer, VerticalForcingDir, WindForcingLayer, WindForcingMode,
     carve_river_valleys, classify_biomes_with_smoothing, simplify_spherical_polyline,
-    simulate_climate_with_progress, solve_backward_biome_climate, solve_cryosphere,
-    solve_hydrology,
+    simulate_climate_with_progress, solve_backward_biome_climate, solve_cryosphere, solve_food,
+    solve_geology, solve_hydrology_with_geology,
 };
 use terranova_core::{
     AnnualSolarProfile, GeodesicMesh, OrbitalSystem, PlanetParams, PlanetPreset, PlanetTerrain,
@@ -36,15 +37,16 @@ use terranova_core::{
 use terranova_format::{
     AwxExportOptions, AwxStormSnapshot, AwxWeatherRuntime, EARTH_HEIGHTMAP_BYTES, ExportResolution,
     GifExportOptions, HeightmapExportOptions, ImageInspectInfo, ImportPreviewSource,
-    MapImportOptions, PreviewRenderMode, StormSimCache, SunsetGifConfig, VectorExportOptions,
+    MapExportStyle, MapImportOptions, PreviewRenderMode, StormSimCache, SunsetGifConfig,
+    VectorExportOptions,
     WeatherGifConfig, earth_heightmap_import_options, import_earth_preset_terrain,
     import_map_to_terrain, inspect_image_bytes,
 };
 use terranova_tectonics::{
     BrushKind, BrushSettings, ClimateErosionConfig, CoastlineOptions, ErosionConfig,
     PlateGenConfig, ReliefSynthConfig, ScratchGenConfig, TectonicState,
-    apply_climate_coupled_erosion, apply_coastline_processing, generate_from_scratch,
-    infer_tectonics_from_relief_masks, segment_landmasses,
+    apply_climate_coupled_erosion, apply_coastline_processing, apply_lithology_relief_feedback,
+    generate_from_scratch, infer_tectonics_from_relief_masks, segment_landmasses,
     synthesize_nontectonic_terrain_from_masks,
 };
 
@@ -508,13 +510,20 @@ pub enum MapOverlay {
     RiversAndLakes,
     GlaciersAndSeaIce,
     BiomeAnomaly,
+    SurfaceGeology,
+    MineralResources,
+    SoilFertility,
+    FarmlandSuitability,
+    StapleFoods,
+    PrimaryLifestyles,
+    PopulationCapacity,
     ShorelineModifiers,
     ReliefMasks,
     BathymetryHints,
 }
 
 impl MapOverlay {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 36] = [
         Self::Elevation,
         Self::HeightmapGray,
         Self::TwoToneMask,
@@ -542,6 +551,13 @@ impl MapOverlay {
         Self::RiversAndLakes,
         Self::GlaciersAndSeaIce,
         Self::BiomeAnomaly,
+        Self::SurfaceGeology,
+        Self::MineralResources,
+        Self::SoilFertility,
+        Self::FarmlandSuitability,
+        Self::StapleFoods,
+        Self::PrimaryLifestyles,
+        Self::PopulationCapacity,
         Self::ShorelineModifiers,
         Self::BathymetryHints,
     ];
@@ -590,6 +606,13 @@ impl MapOverlay {
             Self::RiversAndLakes => "Rivers & Lakes (Fresh / Saline)",
             Self::GlaciersAndSeaIce => "Glaciers, Ice Sheets & Sea Ice (SIA)",
             Self::BiomeAnomaly => "Biome Naturalness / Anomaly Map",
+            Self::SurfaceGeology => "Surface Geology (Bedrock Rocks)",
+            Self::MineralResources => "Mineral & Fuel Deposits (Tech Ages)",
+            Self::SoilFertility => "Soil Fertility & Pedogenesis",
+            Self::FarmlandSuitability => "Farmland (Rain-Fed & Irrigated)",
+            Self::StapleFoods => "Archetypal Staple Food Sources",
+            Self::PrimaryLifestyles => "Primary Lifestyles (Farm/Herd/Gather)",
+            Self::PopulationCapacity => "Pre-Industrial Carrying Capacity",
             Self::ShorelineModifiers => "Shoreline Modifiers",
             Self::ReliefMasks => "Height-Biome Relief Masks",
             Self::BathymetryHints => "Ocean Depth Hints",
@@ -629,11 +652,13 @@ pub enum InspectorTab {
     PlanetAndRings,
     TerrainAndCoast,
     Tectonics,
+    Geology,
     Insolation,
     Climate,
-    WeatherStations,
     HydrologyAndBiomes,
-    Landmasses,
+    Food,
+    LiveWeather,
+    WeatherStations,
     ImportExport,
 }
 
@@ -641,25 +666,46 @@ impl InspectorTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::PointInfo => "Point Info",
-            Self::PlanetAndRings => "Planet & Rings",
-            Self::TerrainAndCoast => "Terrain & Coast",
-            Self::Tectonics => "Tectonics",
-            Self::Insolation => "Insolation & Sun",
-            Self::Climate => "Climate & Weather",
-            Self::WeatherStations => "Weather Stations",
-            Self::HydrologyAndBiomes => "Hydrology & Biomes",
-            Self::Landmasses => "Landmasses",
-            Self::ImportExport => "Import / Export",
+            Self::PlanetAndRings => "0. Planet & Rings",
+            Self::TerrainAndCoast => "1. Terrain",
+            Self::Tectonics => "2. Tectonics",
+            Self::Geology => "3. Geology",
+            Self::Insolation => "4. Insolation & Sun",
+            Self::Climate => "5. Climate & Weather",
+            Self::HydrologyAndBiomes => "6. Hydrology & Cryo",
+            Self::Food => "7. Food",
+            Self::LiveWeather => "8. Live Weather",
+            Self::WeatherStations => "9. Weather Stations",
+            Self::ImportExport => "10. Import / Export",
         }
     }
+}
+
+/// Single prerequisite row displayed in the pipeline order dialog.
+#[derive(Debug, Clone)]
+pub struct PipelinePrereqItem {
+    pub label: String,
+    pub met: bool,
+    pub optional: bool,
+    pub target_tab: InspectorTab,
+    pub detail: String,
+}
+
+/// Modal dialog shown when the user attempts to run a simulation step before its prerequisites.
+#[derive(Debug, Clone)]
+pub struct PipelinePrereqDialog {
+    pub action_title: String,
+    pub items: Vec<PipelinePrereqItem>,
 }
 
 pub struct ClimateBuildOutput {
     pub climate: AnnualClimate,
     pub equirect_lut: EquirectLut,
+    pub geology: Option<GeologyState>,
     pub hydrology: Option<HydrologyState>,
     pub cryosphere: Option<CryosphereState>,
     pub biome_map: Option<BiomeMap>,
+    pub food: Option<FoodState>,
     pub inverse_report: Option<InverseClimateReport>,
     pub status: String,
     pub cancelled: bool,
@@ -824,6 +870,12 @@ pub struct WorldState {
     /// Number of elevation-aware majority-filter smoothing passes applied during biome classification (`0..=3`).
     pub biome_smooth_passes: u8,
     pub inverse_report: Option<InverseClimateReport>,
+    // Milestone 7: Surface Geology (Bedrock/Lithology/Deposits) & Food / Habitability
+    pub geology_cfg: GeologyConfig,
+    pub geology: Option<GeologyState>,
+    pub resource_view_mode: ResourceViewMode,
+    pub food_cfg: FoodConfig,
+    pub food: Option<FoodState>,
     pub show_rivers_and_lakes: bool,
     pub show_hydro_labels: bool,
     pub show_painted_biome_targets: bool,
@@ -875,6 +927,10 @@ pub struct WorldState {
     pub import_opts: MapImportOptions,
     pub export_opts: HeightmapExportOptions,
     pub aux_export_res: ExportResolution,
+    pub export_map_style: MapExportStyle,
+    pub export_single_resource: ResourceKind,
+    pub pack_include_colored: bool,
+    pub pack_include_masks: bool,
     pub normal_exaggeration: f32,
     pub awx_export_opts: AwxExportOptions,
     pub vector_export_opts: VectorExportOptions,
@@ -893,6 +949,7 @@ pub struct WorldState {
 
     pub selected_landmass_id: Option<u32>,
     pub active_tab: InspectorTab,
+    pub prereq_dialog: Option<PipelinePrereqDialog>,
 
     // Viewports & visual toggles (2D only by default; 3D toggleable + side-by-side/stacked!)
     pub view_mode: ViewMode,
@@ -1028,6 +1085,11 @@ impl WorldState {
             biome_palette: BiomePalette::Natural,
             biome_smooth_passes: 1,
             inverse_report: None,
+            geology_cfg: GeologyConfig::default(),
+            geology: None,
+            resource_view_mode: ResourceViewMode::default(),
+            food_cfg: FoodConfig::default_realistic(),
+            food: None,
             show_rivers_and_lakes: true,
             show_hydro_labels: true,
             show_painted_biome_targets: true,
@@ -1080,6 +1142,10 @@ impl WorldState {
             },
             export_opts: HeightmapExportOptions::default(),
             aux_export_res: ExportResolution::Res2048,
+            export_map_style: MapExportStyle::ColoredVisual,
+            export_single_resource: ResourceKind::Iron,
+            pack_include_colored: true,
+            pack_include_masks: true,
             normal_exaggeration: 6.0,
             awx_export_opts: AwxExportOptions::default(),
             vector_export_opts: VectorExportOptions::default(),
@@ -1095,10 +1161,11 @@ impl WorldState {
             show_live_storm_markers: true,
             selected_landmass_id: None,
             active_tab: if is_earth {
-                InspectorTab::Climate
+                InspectorTab::Geology
             } else {
                 InspectorTab::TerrainAndCoast
             },
+            prereq_dialog: None,
             view_mode: ViewMode::Map2D, // Default: 2D viewport only (3D toggleable)
             split_ratio: 0.55,
             projection_2d: Projection2D::Equirectangular,
@@ -1484,12 +1551,116 @@ impl WorldState {
         self.resegment_and_mark_dirty();
     }
 
-    /// Clears derived Milestone 5 hydrology, cryosphere, biome, and inverse reports after full terrain replacement.
+    /// Clears derived Milestone 5 & 7 layers after full terrain replacement.
     pub fn clear_derived_m5_layers(&mut self) {
         self.hydrology = None;
         self.cryosphere = None;
         self.biome_map = None;
         self.inverse_report = None;
+        self.geology = None;
+        self.food = None;
+    }
+
+    /// Computes Surface Geology (14 rock classes, climate-aware hardness, 15 mineral/fuel/stone/gem
+    /// systems, downstream river placers & named districts). Works with or without tectonics/climate!
+    pub fn run_geology_solver(&mut self) -> String {
+        let clim_ref = self.annual_climate.as_ref().or(self.climate.as_ref());
+        let (bk_u8, hs_units): (Vec<u8>, Vec<DVec3>) = if let Some(ref tec) = self.tectonics {
+            (
+                tec.boundary_kind.iter().map(|&b| b as u8).collect(),
+                tec.hotspots
+                    .iter()
+                    .filter(|h| h.enabled)
+                    .map(|h| h.pos_unit)
+                    .collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let tec_hints = self.tectonics.as_ref().map(|tec| GeologyTectonicHints {
+            boundary_kind_u8: &bk_u8,
+            boundary_stress: &tec.boundary_stress,
+            crust_thickness_km: &tec.crust_thickness_km,
+            crust_age_ma: &tec.crust_age_ma,
+            hotspot_units: &hs_units,
+        });
+        let geo = solve_geology(
+            &self.mesh,
+            &self.planet,
+            &self.terrain,
+            clim_ref,
+            self.hydrology.as_ref(),
+            self.cryosphere.as_ref(),
+            tec_hints.as_ref(),
+            &self.geology_cfg,
+        );
+        let n_dist = geo.districts.len();
+        let top_rock = geo
+            .rock_coverage
+            .first()
+            .map(|(rc, pct)| format!("top: {} ({pct:.1}%)", rc.label()))
+            .unwrap_or_default();
+        self.geology = Some(geo);
+        self.mark_dirty();
+        format!("Solved surface geology & {n_dist} major mineral districts ({top_rock})")
+    }
+
+    /// Applies optional Lithology-to-Terrain differential weathering & erosion feedback onto terrain!
+    pub fn run_lithology_feedback(&mut self) -> Result<String, String> {
+        if self.geology.is_none() {
+            let _ = self.run_geology_solver();
+        }
+        let Some(ref geo) = self.geology else {
+            return Err("Solve surface geology first".to_owned());
+        };
+        let hard = geo.hardness.clone();
+        let sol = geo.solubility.clone();
+        let str_val = self.geology_cfg.lithology_feedback_strength;
+        self.push_undo_snapshot();
+        apply_lithology_relief_feedback(
+            &self.mesh,
+            &self.planet,
+            &mut self.terrain,
+            &hard,
+            &sol,
+            str_val,
+            true,
+        );
+        self.resegment_and_mark_dirty();
+        Ok(format!(
+            "Applied lithology relief feedback (strength {str_val:.2}; Ctrl+Z to undo)"
+        ))
+    }
+
+    /// Computes Soils, Growing Season, Farmland Suitability, Staples, Lifestyles & Carrying Capacity.
+    pub fn run_food_solver(&mut self) -> String {
+        if self.geology.is_none() {
+            let _ = self.run_geology_solver();
+        }
+        let clim_ref = self.annual_climate.as_ref().or(self.climate.as_ref());
+        let food = solve_food(
+            &self.mesh,
+            &self.planet,
+            &self.terrain,
+            clim_ref,
+            self.hydrology.as_ref(),
+            self.cryosphere.as_ref(),
+            self.geology.as_ref(),
+            &self.food_cfg,
+        );
+        let msg = if let Some(ref reason) = food.unavailable_reason {
+            format!("Food / Agriculture unavailable: {reason}")
+        } else {
+            format!(
+                "Solved Soils & Food (yr {:.2}× Earth): {:.1}M pre-industrial capacity • {:.1}% arable",
+                food.year_length_scale,
+                food.total_people / 1_000_000.0,
+                food.arable_land_fraction * 100.0
+            )
+        };
+        self.food = Some(food);
+        self.mark_dirty();
+        msg
     }
 
     pub fn new_empty_canvas(&mut self, two_tone_mode: bool) {
@@ -1836,11 +2007,12 @@ impl WorldState {
             );
         };
         let t0 = std::time::Instant::now();
-        let hydro = solve_hydrology(
+        let hydro = solve_hydrology_with_geology(
             &self.mesh,
             &self.planet,
             &self.terrain,
             clim,
+            self.geology.as_ref(),
             &self.hydrology_cfg,
         );
         let msg = format!(
@@ -1854,6 +2026,11 @@ impl WorldState {
             hydro.max_strahler,
         );
         self.hydrology = Some(hydro);
+        // Auto-refresh Geology's downstream alluvial river placers now that real rivers exist!
+        if self.geology.is_some() {
+            let _ = self.run_geology_solver();
+        }
+        let clim = self.annual_climate.as_ref().expect("checked");
         self.biome_map = Some(classify_biomes_with_smoothing(
             &self.mesh,
             &self.planet,
@@ -2016,11 +2193,12 @@ impl WorldState {
         // Refresh hydrology automatically if it was already solved so rivers match carved valleys!
         if self.hydrology.is_some() {
             let clim = self.annual_climate.as_ref().expect("checked");
-            let refreshed = solve_hydrology(
+            let refreshed = solve_hydrology_with_geology(
                 &self.mesh,
                 &self.planet,
                 &self.terrain,
                 clim,
+                self.geology.as_ref(),
                 &self.hydrology_cfg,
             );
             self.hydrology = Some(refreshed);
@@ -2078,6 +2256,11 @@ pub struct AppModel {
     pub creator_editor_is_twotone: bool,
     /// Full-Screen Stellar System Creator UI state.
     pub stellar_selected_body_id: u32,
+    pub stellar_return_to_workbench: bool,
+    /// Live L5 Tectonic Genesis preview rendered inside Creator Step 6 before creating the world.
+    pub tectonic_preview_rgba: Vec<u8>,
+    pub tectonic_preview_rev: u64,
+    pub tectonic_preview_summary: String,
     pub stellar_orrery_zoom: f32,
     pub stellar_orrery_pan: [f32; 2],
     pub stellar_playing: bool,
@@ -2113,6 +2296,10 @@ impl AppModel {
             creator_editor_import_path: None,
             creator_editor_is_twotone: false,
             stellar_selected_body_id: init_body,
+            stellar_return_to_workbench: false,
+            tectonic_preview_rgba: vec![0u8; IMPORT_PREVIEW_W * IMPORT_PREVIEW_H * 4],
+            tectonic_preview_rev: 0,
+            tectonic_preview_summary: String::new(),
             stellar_orrery_zoom: 1.0,
             stellar_orrery_pan: [0.0, 0.0],
             stellar_playing: false,
@@ -2390,6 +2577,7 @@ impl AppModel {
 
     /// Opens the Full-Screen Stellar System Creator (enabling Star System mode automatically).
     pub fn open_stellar_creator(&mut self) {
+        self.stellar_return_to_workbench = false;
         self.draft.use_star_system = true;
         // Ensure active body carries any edits made in Card 1
         let aid = self.draft.star_system.active_body_id;
@@ -2399,6 +2587,117 @@ impl AppModel {
         }
         self.stellar_selected_body_id = aid;
         self.screen = AppScreen::StellarCreator;
+    }
+
+    /// Opens the Full-Screen Stellar System Overview from the Workbench (`0. Planet & Rings`).
+    pub fn open_stellar_from_workbench(&mut self) {
+        if let Some(ref w) = self.world {
+            let mut sys = w
+                .star_system
+                .clone()
+                .unwrap_or_else(StarSystem::default);
+            let aid = sys.active_body_id;
+            if let Some(b) = sys.body_mut(aid) {
+                b.planet_params = w.planet.clone();
+                b.sync_body_from_planet_params();
+            }
+            self.draft.star_system = sys;
+            self.draft.use_star_system = true;
+            self.stellar_selected_body_id = aid;
+            self.stellar_return_to_workbench = true;
+            self.screen = AppScreen::StellarCreator;
+        }
+    }
+
+    /// Returns from Full-Screen Stellar System Creator to either Workbench (syncing edits) or Project Setup.
+    pub fn close_stellar_creator(&mut self) {
+        if self.stellar_return_to_workbench {
+            let sys = self.draft.star_system.clone();
+            if let Some(ref mut w) = self.world {
+                let aid = sys.active_body_id;
+                let new_orbit = sys.build_orbital_system_for_body(aid);
+                if let Some(b) = sys.body(aid) {
+                    w.planet = b.planet_params.clone();
+                }
+                w.orbit = new_orbit;
+                w.star_system = Some(sys);
+                w.solar_profile_dirty = true;
+                w.mark_dirty();
+            }
+            self.stellar_return_to_workbench = false;
+            self.screen = AppScreen::Workbench;
+        } else {
+            self.screen = AppScreen::CreateProject;
+        }
+    }
+
+    /// Generates a fast L5 preview of Tectonic Genesis (`SimulateFromScratch`) right inside Creator
+    /// Step 6 so the user can iterate seeds, plate count, and drift duration before creating the world!
+    pub fn generate_tectonic_creator_preview(&mut self) {
+        let t0 = std::time::Instant::now();
+        let mesh = GeodesicMesh::build(5);
+        let planet = self.draft.planet.clone();
+        let mut terrain = PlanetTerrain::new_ocean(&mesh, -3200.0);
+        let mut tec = TectonicState::init_from_scratch(
+            &mesh,
+            &planet,
+            &mut terrain,
+            self.draft.plate_gen_cfg.clone(),
+        );
+        let target_ma = self.draft.tectonic_spinup_ma.clamp(0.0, 200.0);
+        let mut elapsed_ma = 0.0_f32;
+        while elapsed_ma + 0.25 < target_ma {
+            let dt = (target_ma - elapsed_ma).min(5.0);
+            tec.step_ma(&mesh, &planet, &mut terrain, dt);
+            elapsed_ma += dt;
+        }
+
+        let sea = planet.sea_level_m as f32;
+        let min_dry = planet.min_dry_land_m as f32;
+        let max_el = planet.max_elevation_m as f32;
+        let min_bath = planet.min_bathymetry_m as f32;
+        let tint = planet.liquid_cycle.properties.liquid_color;
+        let lut = mesh.build_equirect_lut(IMPORT_PREVIEW_W, IMPORT_PREVIEW_H);
+        let mut rgba = vec![0u8; IMPORT_PREVIEW_W * IMPORT_PREVIEW_H * 4];
+        for (px, entry) in lut.entries.iter().enumerate() {
+            let e = lut.sample_f32(&terrain.elevation_m, px);
+            let is_l = terrain.land_mask[entry.nearest as usize];
+            let rgb = terranova_format::hypsometric_rgb(
+                e, is_l, sea, min_dry, min_bath, max_el, tint, false,
+            );
+            let o = px * 4;
+            rgba[o] = rgb[0];
+            rgba[o + 1] = rgb[1];
+            rgba[o + 2] = rgb[2];
+            rgba[o + 3] = 255;
+        }
+        let land_pct = terrain.land_area_fraction(&mesh) * 100.0;
+        self.tectonic_preview_rgba = rgba;
+        self.tectonic_preview_rev = next_global_tex_rev();
+        self.tectonic_preview_summary = format!(
+            "L5 Preview ({:.0} ms) • {:.0} Ma • {} plates • {} landmasses • {:.1}% land",
+            t0.elapsed().as_secs_f32() * 1000.0,
+            tec.time_ma,
+            tec.plates.len(),
+            terrain.landmasses.len(),
+            land_pct
+        );
+    }
+
+    /// Launches an async background job to load a saved `.tnpx` Pixel Map Editor draft
+    /// from the Start Screen, Creator Card 4, or Pixel Editor and opens it directly in the editor.
+    pub fn start_load_pixel_draft(&mut self, path: PathBuf) {
+        let planet_c = self.draft.planet.clone();
+        self.start_io_job(
+            "Loading Pixel Map Draft (.tnpx)...".to_owned(),
+            Box::new(move || {
+                let loaded = crate::pixel_canvas::PixelMapCanvas::load_draft_file(&path, &planet_c)?;
+                Ok(IoJobResult::LoadedPixelDraft {
+                    canvas: loaded,
+                    status: format!("Loaded pixel draft '{}'", path.display()),
+                })
+            }),
+        );
     }
 
     pub fn is_busy(&self) -> bool {
@@ -2489,18 +2788,53 @@ impl AppModel {
                         self.set_status(status, false);
                     }
                     IoJobResult::LoadedPixelDraft { canvas, status } => {
+                        let is_tt = canvas.two_tone_mode;
+                        let src = if is_tt {
+                            CreationSource::CreateTwoTone
+                        } else {
+                            CreationSource::CreateHeightmap
+                        };
+                        self.draft.source = src;
+                        self.creator_editor_world = None;
+                        self.creator_editor_source = Some(src);
+                        self.creator_editor_is_twotone = is_tt;
                         self.creator_pixel_canvas = Some(canvas);
+                        self.screen = AppScreen::CreatorMapEditor;
                         self.set_status(status, false);
                     }
                     IoJobResult::LoadedCreatorTerrain { terrain, status } => {
+                        let mut applied = false;
                         if let Some(ref mut w) = self.creator_editor_world {
                             if terrain.cell_count() == w.mesh.cell_count() {
                                 w.terrain = terrain;
                                 w.resegment_and_mark_dirty();
                                 w.has_unsaved_changes = false;
+                                applied = true;
+                            } else {
+                                // Resample draft terrain cleanly from its saved mesh level to current editor mesh
+                                if let Some(src_lvl) = (4u8..=10u8)
+                                    .find(|&l| GeodesicMesh::expected_cell_count(l) == terrain.cell_count())
+                                {
+                                    let src_mesh = GeodesicMesh::build(src_lvl);
+                                    w.terrain = terrain.resample_to_mesh(
+                                        &src_mesh,
+                                        &w.mesh,
+                                        w.planet.sea_level_m as f32,
+                                    );
+                                    w.resegment_and_mark_dirty();
+                                    w.has_unsaved_changes = false;
+                                    applied = true;
+                                }
                             }
                         }
-                        self.set_status(status, false);
+                        if applied {
+                            self.set_status(status, false);
+                        } else {
+                            self.set_status(
+                                "Could not apply geodesic draft: mesh cell count mismatch".to_owned(),
+                                true,
+                            );
+                        }
                     }
                     IoJobResult::SavedCreatorDraft { is_pixel, status } => {
                         if is_pixel {
@@ -2548,6 +2882,10 @@ impl AppModel {
         let mut sim_cfg = world.climate_sim_cfg.clone();
         let hydro_cfg = world.hydrology_cfg.clone();
         let cryo_cfg = world.cryosphere_cfg.clone();
+        let geo_cfg = world.geology_cfg.clone();
+        let food_cfg = world.food_cfg;
+        let existing_geo = world.geology.clone();
+        let tec_clone = world.tectonics.clone();
         let biome_smooth = world.biome_smooth_passes;
         // Full World pipeline always requires a complete planetary year!
         if run_full_pipeline && !sim_cfg.interval.is_full_year() {
@@ -2621,11 +2959,51 @@ impl AppModel {
                 .sim_mesh
                 .build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
 
-            let (hydrology, cryosphere, biome_map) = if run_full_pipeline
+            let (geology, hydrology, cryosphere, biome_map, food) = if run_full_pipeline
                 && !cancelled
                 && climate.covers_full_year(planet.year_length_earth_days)
             {
-                let hy = solve_hydrology(&mesh, &planet, &terrain, &climate, &hydro_cfg);
+                let (bk_u8, hs_units): (Vec<u8>, Vec<DVec3>) = if let Some(ref tec) = tec_clone {
+                    (
+                        tec.boundary_kind.iter().map(|&b| b as u8).collect(),
+                        tec.hotspots
+                            .iter()
+                            .filter(|h| h.enabled)
+                            .map(|h| h.pos_unit)
+                            .collect(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let tec_hints = tec_clone.as_ref().map(|tec| GeologyTectonicHints {
+                    boundary_kind_u8: &bk_u8,
+                    boundary_stress: &tec.boundary_stress,
+                    crust_thickness_km: &tec.crust_thickness_km,
+                    crust_age_ma: &tec.crust_age_ma,
+                    hotspot_units: &hs_units,
+                });
+                // 1. Surface Geology (use existing if already solved, else solve first)
+                let pre_geo = existing_geo.unwrap_or_else(|| {
+                    solve_geology(
+                        &mesh,
+                        &planet,
+                        &terrain,
+                        Some(&climate),
+                        None,
+                        None,
+                        tec_hints.as_ref(),
+                        &geo_cfg,
+                    )
+                });
+                // 2. Geology-coupled Hydrology & SIA Cryosphere & Biomes
+                let hy = solve_hydrology_with_geology(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    &climate,
+                    Some(&pre_geo),
+                    &hydro_cfg,
+                );
                 let cr = solve_cryosphere(&mesh, &planet, &terrain, &climate, &cryo_cfg);
                 let bm = classify_biomes_with_smoothing(
                     &mesh,
@@ -2637,9 +3015,31 @@ impl AppModel {
                     &forcing_cfg.custom_biomes,
                     biome_smooth,
                 );
-                (Some(hy), Some(cr), Some(bm))
+                // 3. Refresh Geology downstream alluvial river placers with solved rivers
+                let final_geo = solve_geology(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    Some(&climate),
+                    Some(&hy),
+                    Some(&cr),
+                    tec_hints.as_ref(),
+                    &geo_cfg,
+                );
+                // 4. Soils, Staples, Lifestyles & Carrying Capacity
+                let fd = solve_food(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    Some(&climate),
+                    Some(&hy),
+                    Some(&cr),
+                    Some(&final_geo),
+                    &food_cfg,
+                );
+                (Some(final_geo), Some(hy), Some(cr), Some(bm), Some(fd))
             } else {
-                (None, None, None)
+                (None, None, None, None, None)
             };
 
             let elapsed = t0.elapsed().as_secs_f32();
@@ -2682,9 +3082,11 @@ impl AppModel {
             let _ = tx.send(ClimateBuildOutput {
                 climate,
                 equirect_lut: lut,
+                geology,
                 hydrology,
                 cryosphere,
                 biome_map,
+                food,
                 inverse_report: None,
                 status,
                 cancelled,
@@ -2812,9 +3214,11 @@ impl AppModel {
             let _ = tx.send(ClimateBuildOutput {
                 climate,
                 equirect_lut: lut,
+                geology: None,
                 hydrology: None,
                 cryosphere: None,
                 biome_map: None,
+                food: None,
                 inverse_report: Some(report),
                 status,
                 cancelled,
@@ -2869,6 +3273,12 @@ impl AppModel {
                                 world.inverse_report = Some(rep);
                             } else {
                                 world.inverse_report = None;
+                            }
+                            if let Some(g) = out.geology {
+                                world.geology = Some(g);
+                            }
+                            if let Some(f) = out.food {
+                                world.food = Some(f);
                             }
                             if let Some(bm) = out.biome_map {
                                 world.biome_map = Some(bm);

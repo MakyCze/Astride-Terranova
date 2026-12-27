@@ -646,6 +646,583 @@ fn lerp_u8(a: f32, b: f32, t: f32) -> u8 {
     (a + (b - a) * t).clamp(0.0, 255.0) as u8
 }
 
+/// Which Food / Habitability layer to export as a high-resolution equirectangular PNG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoodExportLayer {
+    SoilFertility,
+    Farmland,
+    Staples,
+    Lifestyles,
+    Population,
+}
+
+/// Exports the Surface Geology (14 bedrock & surficial rock classes) as an equirectangular RGB PNG.
+pub fn export_geology_png(
+    path: &Path,
+    mesh: &GeodesicMesh,
+    terrain: &PlanetTerrain,
+    geology: &terranova_climate::GeologyState,
+    resolution: ExportResolution,
+) -> Result<(), String> {
+    let (w, h) = resolution.dims();
+    let wi = w as usize;
+    let hi = h as usize;
+    let mut rgb = vec![0u8; wi * hi * 3];
+    rgb.par_chunks_mut(wi * 3).enumerate().for_each(|(y, row)| {
+        let v = (y as f64 + 0.5) / hi as f64;
+        for x in 0..wi {
+            let u = (x as f64 + 0.5) / wi as f64;
+            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
+            let col = if terrain.land_mask[cell] {
+                geology.rock_class[cell].map_rgb()
+            } else {
+                [26, 46, 76]
+            };
+            let off = x * 3;
+            row[off] = col[0];
+            row[off + 1] = col[1];
+            row[off + 2] = col[2];
+        }
+    });
+    let img = image::RgbImage::from_raw(w, h, rgb)
+        .ok_or_else(|| "Failed to construct geology PNG buffer".to_owned())?;
+    img.save(path)
+        .map_err(|e| format!("Failed to save '{}': {e}", path.display()))
+}
+
+/// Exports Mineral / Fuel / Tech-Age Resource Deposits as an equirectangular RGB PNG.
+pub fn export_resources_png(
+    path: &Path,
+    mesh: &GeodesicMesh,
+    terrain: &PlanetTerrain,
+    geology: &terranova_climate::GeologyState,
+    mode: terranova_climate::ResourceViewMode,
+    resolution: ExportResolution,
+) -> Result<(), String> {
+    let (w, h) = resolution.dims();
+    let wi = w as usize;
+    let hi = h as usize;
+    let mut rgb = vec![0u8; wi * hi * 3];
+    rgb.par_chunks_mut(wi * 3).enumerate().for_each(|(y, row)| {
+        let v = (y as f64 + 0.5) / hi as f64;
+        for x in 0..wi {
+            let u = (x as f64 + 0.5) / wi as f64;
+            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
+            let col = geology.resource_overlay_rgb(cell, terrain.land_mask[cell], mode);
+            let off = x * 3;
+            row[off] = col[0];
+            row[off + 1] = col[1];
+            row[off + 2] = col[2];
+        }
+    });
+    let img = image::RgbImage::from_raw(w, h, rgb)
+        .ok_or_else(|| "Failed to construct resources PNG buffer".to_owned())?;
+    img.save(path)
+        .map_err(|e| format!("Failed to save '{}': {e}", path.display()))
+}
+
+/// Exports Soils, Farmland, Staples, Lifestyles, or Population Capacity as an equirectangular RGB PNG.
+pub fn export_food_map_png(
+    path: &Path,
+    mesh: &GeodesicMesh,
+    terrain: &PlanetTerrain,
+    food: &terranova_climate::FoodState,
+    layer: FoodExportLayer,
+    resolution: ExportResolution,
+) -> Result<(), String> {
+    let (w, h) = resolution.dims();
+    let wi = w as usize;
+    let hi = h as usize;
+    let mut rgb = vec![0u8; wi * hi * 3];
+    rgb.par_chunks_mut(wi * 3).enumerate().for_each(|(y, row)| {
+        let v = (y as f64 + 0.5) / hi as f64;
+        for x in 0..wi {
+            let u = (x as f64 + 0.5) / wi as f64;
+            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
+            let is_l = terrain.land_mask[cell];
+            let col = match layer {
+                FoodExportLayer::SoilFertility => food.soil_overlay_rgb(cell, is_l),
+                FoodExportLayer::Farmland => food.farmland_overlay_rgb(cell, is_l),
+                FoodExportLayer::Staples => {
+                    if is_l { food.best_staple[cell].map_rgb() } else { [20, 36, 58] }
+                }
+                FoodExportLayer::Lifestyles => {
+                    if is_l { food.primary_lifestyle[cell].map_rgb() } else { [20, 36, 58] }
+                }
+                FoodExportLayer::Population => food.population_overlay_rgb(cell, is_l),
+            };
+            let off = x * 3;
+            row[off] = col[0];
+            row[off + 1] = col[1];
+            row[off + 2] = col[2];
+        }
+    });
+    let img = image::RgbImage::from_raw(w, h, rgb)
+        .ok_or_else(|| "Failed to construct food PNG buffer".to_owned())?;
+    img.save(path)
+        .map_err(|e| format!("Failed to save '{}': {e}", path.display()))
+}
+
+/// Exports named Mineral Districts (coordinates, commodity, richness, rock host & origin story) as CSV.
+pub fn export_mineral_districts_csv(
+    path: &Path,
+    geology: &terranova_climate::GeologyState,
+) -> Result<(), String> {
+    let mut out = String::from("name,resource,lat_deg,lon_deg,richness,rock_host,origin_story\n");
+    for d in &geology.districts {
+        out.push_str(&format!(
+            "\"{}\",\"{}\",{:.3},{:.3},{:.3},\"{}\",\"{}\"\n",
+            d.name.replace('"', "'"),
+            d.resource.label(),
+            d.lat_deg,
+            d.lon_deg,
+            d.peak_richness,
+            d.rock_host.label(),
+            d.origin_story.replace('"', "'"),
+        ));
+    }
+    std::fs::write(path, out).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+}
+
+/// Exports named Mineral Districts as a GeoJSON FeatureCollection for GIS / worldbuilding tools.
+pub fn export_mineral_districts_geojson(
+    path: &Path,
+    geology: &terranova_climate::GeologyState,
+) -> Result<(), String> {
+    let features: Vec<serde_json::Value> = geology
+        .districts
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [d.lon_deg, d.lat_deg]
+                },
+                "properties": {
+                    "name": d.name,
+                    "resource": d.resource.label(),
+                    "richness": d.peak_richness,
+                    "rock_host": d.rock_host.label(),
+                    "origin_story": d.origin_story
+                }
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "type": "FeatureCollection",
+        "features": features
+    });
+    let text = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("Failed to serialize GeoJSON: {e}"))?;
+    std::fs::write(path, text).map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+}
+
+/// Export presentation style for single-asset & pack exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapExportStyle {
+    #[default]
+    ColoredVisual,
+    RawDataMask,
+}
+
+impl MapExportStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ColoredVisual => "Colored Visual PNG (RGB)",
+            Self::RawDataMask => "Raw Data / Mask PNG (8-bit Grayscale)",
+        }
+    }
+}
+
+/// Raw 8-bit grayscale/indexed data-mask layers for Surface Geology & Mineral Deposits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeologyMaskLayer {
+    /// Exact categorical `RockClass as u8` (`0..=13`) for shader/engine ID lookup.
+    RockClassId,
+    /// Climate-adjusted mechanical rock hardness (`0..255` = `0.0..1.0`).
+    RockHardness,
+    /// Chemical/karst solubility (`0..255` = `0.0..1.0`).
+    RockSolubility,
+    /// Composite Bronze Age potential (`0..255` = `0.0..1.0`).
+    BronzePotential,
+    /// Composite Iron Age potential (`0..255` = `0.0..1.0`).
+    IronPotential,
+    /// Composite Fuel potential (`0..255` = `0.0..1.0`).
+    FuelPotential,
+    /// Individual deposit richness (`0..255` = `0.0..1.0`) for any of the 15 resources.
+    SingleResource(terranova_climate::ResourceKind),
+}
+
+impl GeologyMaskLayer {
+    pub fn file_stem(self) -> String {
+        match self {
+            Self::RockClassId => "geology_rock_class_id".to_owned(),
+            Self::RockHardness => "geology_rock_hardness".to_owned(),
+            Self::RockSolubility => "geology_rock_solubility".to_owned(),
+            Self::BronzePotential => "geology_bronze_potential".to_owned(),
+            Self::IronPotential => "geology_iron_potential".to_owned(),
+            Self::FuelPotential => "geology_fuel_potential".to_owned(),
+            Self::SingleResource(rk) => {
+                let slug: String = rk
+                    .label()
+                    .to_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                format!("resource_{slug}")
+            }
+        }
+    }
+}
+
+/// Raw 8-bit grayscale/indexed data-mask layers for Soils, Food & Population Capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoodMaskLayer {
+    /// Exact categorical `SoilKind as u8` (`0..=10`).
+    SoilKindId,
+    /// Continuous soil fertility (`0..255` = `0.0..1.0`).
+    SoilFertility,
+    /// Continuous farmland suitability (`0..255` = `0.0..1.0`).
+    FarmlandSuitability,
+    /// Growing-season length (`0..255` normalized against `12 * year_length_scale` months).
+    GrowingMonths,
+    /// Annual harvests (`0..255` = `0.0..=3.0` harvests/yr).
+    HarvestsPerYear,
+    /// Exact categorical `StapleKind as u8` (`0..=7`).
+    StapleKindId,
+    /// Exact categorical `LifestyleKind as u8` (`0..=3`).
+    LifestyleKindId,
+    /// Log-normalized pre-industrial population density (`ln(1 + people_per_km2) / ln(1 + 250)`).
+    PopulationDensityLog,
+}
+
+impl FoodMaskLayer {
+    pub const ALL: [Self; 8] = [
+        Self::SoilKindId,
+        Self::SoilFertility,
+        Self::FarmlandSuitability,
+        Self::GrowingMonths,
+        Self::HarvestsPerYear,
+        Self::StapleKindId,
+        Self::LifestyleKindId,
+        Self::PopulationDensityLog,
+    ];
+
+    pub fn file_stem(self) -> &'static str {
+        match self {
+            Self::SoilKindId => "food_soil_kind_id",
+            Self::SoilFertility => "food_soil_fertility",
+            Self::FarmlandSuitability => "food_farmland_suitability",
+            Self::GrowingMonths => "food_growing_months",
+            Self::HarvestsPerYear => "food_harvests_per_year",
+            Self::StapleKindId => "food_staple_kind_id",
+            Self::LifestyleKindId => "food_lifestyle_kind_id",
+            Self::PopulationDensityLog => "food_population_density_log",
+        }
+    }
+}
+
+/// Exports a single 8-bit grayscale/indexed data mask PNG for Surface Geology or any Mineral Resource.
+pub fn export_geology_mask_png(
+    path: &Path,
+    mesh: &GeodesicMesh,
+    geology: &terranova_climate::GeologyState,
+    layer: GeologyMaskLayer,
+    resolution: ExportResolution,
+) -> Result<(), String> {
+    let (w, h) = resolution.dims();
+    let wi = w as usize;
+    let hi = h as usize;
+    let mut gray = vec![0u8; wi * hi];
+    gray.par_chunks_mut(wi).enumerate().for_each(|(y, row)| {
+        let v = (y as f64 + 0.5) / hi as f64;
+        for (x, px) in row.iter_mut().enumerate() {
+            let u = (x as f64 + 0.5) / wi as f64;
+            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
+            *px = match layer {
+                GeologyMaskLayer::RockClassId => geology.rock_class[cell] as u8,
+                GeologyMaskLayer::RockHardness => {
+                    (geology.hardness[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+                GeologyMaskLayer::RockSolubility => {
+                    (geology.solubility[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+                GeologyMaskLayer::BronzePotential => {
+                    (geology.bronze_potential[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+                GeologyMaskLayer::IronPotential => {
+                    (geology.iron_potential[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+                GeologyMaskLayer::FuelPotential => {
+                    (geology.fuel_potential[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+                GeologyMaskLayer::SingleResource(rk) => {
+                    (geology.resource_richness[rk.idx()][cell].clamp(0.0, 1.0) * 255.0).round()
+                        as u8
+                }
+            };
+        }
+    });
+    let img = image::GrayImage::from_raw(w, h, gray)
+        .ok_or_else(|| "Failed to construct geology mask PNG buffer".to_owned())?;
+    img.save(path)
+        .map_err(|e| format!("Failed to save '{}': {e}", path.display()))
+}
+
+/// Exports a single 8-bit grayscale/indexed data mask PNG for Soils, Food, Staples, Lifestyles, or Population.
+pub fn export_food_mask_png(
+    path: &Path,
+    mesh: &GeodesicMesh,
+    terrain: &PlanetTerrain,
+    food: &terranova_climate::FoodState,
+    layer: FoodMaskLayer,
+    resolution: ExportResolution,
+) -> Result<(), String> {
+    let (w, h) = resolution.dims();
+    let wi = w as usize;
+    let hi = h as usize;
+    let max_months = (12.0 * food.year_length_scale).max(1.0);
+    let pop_denom = (1.0_f32 + 250.0).ln();
+    let mut gray = vec![0u8; wi * hi];
+    gray.par_chunks_mut(wi).enumerate().for_each(|(y, row)| {
+        let v = (y as f64 + 0.5) / hi as f64;
+        for (x, px) in row.iter_mut().enumerate() {
+            let u = (x as f64 + 0.5) / wi as f64;
+            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
+            let is_l = terrain.land_mask[cell];
+            *px = if !is_l {
+                0
+            } else {
+                match layer {
+                    FoodMaskLayer::SoilKindId => food.soil_kind[cell] as u8,
+                    FoodMaskLayer::SoilFertility => {
+                        (food.soil_fertility[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                    }
+                    FoodMaskLayer::FarmlandSuitability => {
+                        (food.farmland_score[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                    }
+                    FoodMaskLayer::GrowingMonths => {
+                        ((food.growing_months_watered[cell] / max_months).clamp(0.0, 1.0) * 255.0)
+                            .round() as u8
+                    }
+                    FoodMaskLayer::HarvestsPerYear => {
+                        ((food.harvests_per_year[cell] / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8
+                    }
+                    FoodMaskLayer::StapleKindId => food.best_staple[cell] as u8,
+                    FoodMaskLayer::LifestyleKindId => food.primary_lifestyle[cell] as u8,
+                    FoodMaskLayer::PopulationDensityLog => {
+                        let d = food.people_per_km2[cell].max(0.0);
+                        (((1.0 + d).ln() / pop_denom).clamp(0.0, 1.0) * 255.0).round() as u8
+                    }
+                }
+            };
+        }
+    });
+    let img = image::GrayImage::from_raw(w, h, gray)
+        .ok_or_else(|| "Failed to construct food mask PNG buffer".to_owned())?;
+    img.save(path)
+        .map_err(|e| format!("Failed to save '{}': {e}", path.display()))
+}
+
+/// Exports a complete organized folder pack of Geology, Minerals (all 15 resources) & Food/Habitability maps,
+/// raw 8-bit data masks, and Mineral Districts CSV/GeoJSON + `pack_manifest.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_geology_food_pack(
+    dir: &Path,
+    mesh: &GeodesicMesh,
+    terrain: &PlanetTerrain,
+    geology: Option<&terranova_climate::GeologyState>,
+    food: Option<&terranova_climate::FoodState>,
+    resolution: ExportResolution,
+    include_colored: bool,
+    include_masks: bool,
+) -> Result<usize, String> {
+    if geology.is_none() && food.is_none() {
+        return Err("Solve Surface Geology or Soils & Food before exporting a pack".to_owned());
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create folder '{}': {e}", dir.display()))?;
+    let colored_dir = dir.join("colored");
+    let masks_dir = dir.join("masks");
+    let res_masks_dir = masks_dir.join("resources");
+    let data_dir = dir.join("data");
+    if include_colored {
+        std::fs::create_dir_all(&colored_dir).map_err(|e| e.to_string())?;
+    }
+    if include_masks {
+        std::fs::create_dir_all(&masks_dir).map_err(|e| e.to_string())?;
+        if geology.is_some() {
+            std::fs::create_dir_all(&res_masks_dir).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+
+    let mut written = 0usize;
+
+    if let Some(geo) = geology {
+        if include_colored {
+            export_geology_png(&colored_dir.join("surface_geology.png"), mesh, terrain, geo, resolution)?;
+            written += 1;
+            for (fname, mode) in [
+                ("resources_all.png", terranova_climate::ResourceViewMode::ByTechAge(terranova_climate::TechAge::AllResources)),
+                ("resources_bronze_age.png", terranova_climate::ResourceViewMode::ByTechAge(terranova_climate::TechAge::Bronze)),
+                ("resources_iron_age.png", terranova_climate::ResourceViewMode::ByTechAge(terranova_climate::TechAge::Iron)),
+                ("potential_bronze.png", terranova_climate::ResourceViewMode::BronzePotential),
+                ("potential_iron.png", terranova_climate::ResourceViewMode::IronPotential),
+                ("potential_fuel.png", terranova_climate::ResourceViewMode::FuelPotential),
+            ] {
+                export_resources_png(&colored_dir.join(fname), mesh, terrain, geo, mode, resolution)?;
+                written += 1;
+            }
+        }
+        if include_masks {
+            for layer in [
+                GeologyMaskLayer::RockClassId,
+                GeologyMaskLayer::RockHardness,
+                GeologyMaskLayer::RockSolubility,
+                GeologyMaskLayer::BronzePotential,
+                GeologyMaskLayer::IronPotential,
+                GeologyMaskLayer::FuelPotential,
+            ] {
+                let p = masks_dir.join(format!("{}.png", layer.file_stem()));
+                export_geology_mask_png(&p, mesh, geo, layer, resolution)?;
+                written += 1;
+            }
+            for rk in terranova_climate::ResourceKind::ALL {
+                let layer = GeologyMaskLayer::SingleResource(rk);
+                let p = res_masks_dir.join(format!("{}.png", layer.file_stem()));
+                export_geology_mask_png(&p, mesh, geo, layer, resolution)?;
+                written += 1;
+            }
+        }
+        export_mineral_districts_csv(&data_dir.join("mineral_districts.csv"), geo)?;
+        export_mineral_districts_geojson(&data_dir.join("mineral_districts.geojson"), geo)?;
+        written += 2;
+    }
+
+    if let Some(fd) = food
+        && fd.is_water_world
+    {
+        if include_colored {
+            for (fname, layer) in [
+                ("soil_fertility.png", FoodExportLayer::SoilFertility),
+                ("farmland_suitability.png", FoodExportLayer::Farmland),
+                ("staple_foods.png", FoodExportLayer::Staples),
+                ("primary_lifestyles.png", FoodExportLayer::Lifestyles),
+                ("population_capacity.png", FoodExportLayer::Population),
+            ] {
+                export_food_map_png(&colored_dir.join(fname), mesh, terrain, fd, layer, resolution)?;
+                written += 1;
+            }
+        }
+        if include_masks {
+            for layer in FoodMaskLayer::ALL {
+                let p = masks_dir.join(format!("{}.png", layer.file_stem()));
+                export_food_mask_png(&p, mesh, terrain, fd, layer, resolution)?;
+                written += 1;
+            }
+        }
+    }
+
+    let (w, h) = resolution.dims();
+    let manifest = serde_json::json!({
+        "generator": format!("Astride-Terranova {}", env!("CARGO_PKG_VERSION")),
+        "resolution": [w, h],
+        "projection": "Equirectangular 2:1 (u=0 -> -180 lon, v=0 -> +90 lat)",
+        "include_colored": include_colored,
+        "include_masks": include_masks,
+        "has_geology": geology.is_some(),
+        "has_food": food.is_some_and(|f| f.is_water_world),
+        "rock_class_ids": terranova_climate::RockClass::ALL.iter().enumerate().map(|(i, r)| (i, r.label())).collect::<Vec<_>>(),
+        "soil_kind_ids": terranova_climate::SoilKind::ALL.iter().enumerate().map(|(i, s)| (i, s.label())).collect::<Vec<_>>(),
+        "staple_kind_ids": terranova_climate::StapleKind::ALL.iter().enumerate().map(|(i, s)| (i, s.label())).collect::<Vec<_>>(),
+        "lifestyle_kind_ids": terranova_climate::LifestyleKind::ALL.iter().enumerate().map(|(i, l)| (i, l.label())).collect::<Vec<_>>(),
+        "files_written": written + 1
+    });
+    let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join("pack_manifest.json"), text).map_err(|e| e.to_string())?;
+    Ok(written + 1)
+}
+
+/// Exports a full planetary map pack (Terrain + Biomes/Hydrology/Cryosphere + Geology & Food + CSV/GeoJSON) into `dir`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_full_world_pack(
+    dir: &Path,
+    mesh: &GeodesicMesh,
+    params: &PlanetParams,
+    terrain: &PlanetTerrain,
+    hydrology: Option<&terranova_climate::HydrologyState>,
+    cryosphere: Option<&terranova_climate::CryosphereState>,
+    biome_map: Option<&terranova_climate::BiomeMap>,
+    custom_biomes: &[terranova_climate::CustomBiomeDef],
+    biome_palette: BiomePalette,
+    geology: Option<&terranova_climate::GeologyState>,
+    food: Option<&terranova_climate::FoodState>,
+    resolution: ExportResolution,
+    include_colored: bool,
+    include_masks: bool,
+) -> Result<usize, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create folder '{}': {e}", dir.display()))?;
+    let terrain_dir = dir.join("terrain");
+    std::fs::create_dir_all(&terrain_dir).map_err(|e| e.to_string())?;
+    let mut written = 0usize;
+
+    let hm_opts = HeightmapExportOptions {
+        resolution,
+        format: HeightmapFormat::Png16,
+        include_bathymetry: true,
+    };
+    export_heightmap(&terrain_dir.join("heightmap_16bit.png"), mesh, params, terrain, &hm_opts)?;
+    export_shaded_color_png(&terrain_dir.join("shaded_color.png"), mesh, params, terrain, resolution)?;
+    export_landmask_png(&terrain_dir.join("landmask.png"), mesh, terrain, resolution)?;
+    export_normal_map_png(&terrain_dir.join("normal_map.png"), mesh, params, terrain, resolution, 2.0)?;
+    export_shoreline_mask_png(&terrain_dir.join("shoreline_mask.png"), mesh, terrain, resolution)?;
+    written += 5;
+
+    if biome_map.is_some() || hydrology.is_some() || cryosphere.is_some() {
+        let clim_dir = dir.join("climate_and_biomes");
+        std::fs::create_dir_all(&clim_dir).map_err(|e| e.to_string())?;
+        if let Some(bm) = biome_map {
+            export_biomes_png(
+                &clim_dir.join("biomes.png"),
+                mesh,
+                bm,
+                custom_biomes,
+                biome_palette,
+                resolution,
+            )?;
+            written += 1;
+        }
+        if let Some(hy) = hydrology {
+            export_rivers_and_lakes_png(&clim_dir.join("rivers_and_lakes.png"), mesh, terrain, hy, resolution)?;
+            export_rainfall_basins_png(&clim_dir.join("rainfall_and_basins.png"), mesh, terrain, hy, resolution)?;
+            written += 2;
+        }
+        if let Some(cr) = cryosphere {
+            export_cryosphere_png(&clim_dir.join("cryosphere.png"), mesh, terrain, cr, resolution)?;
+            written += 1;
+        }
+    }
+
+    if geology.is_some() || food.is_some() {
+        let gf_dir = dir.join("geology_and_food");
+        written += export_geology_food_pack(
+            &gf_dir,
+            mesh,
+            terrain,
+            geology,
+            food,
+            resolution,
+            include_colored,
+            include_masks,
+        )?;
+    }
+
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

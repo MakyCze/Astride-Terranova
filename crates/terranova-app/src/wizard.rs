@@ -7,8 +7,11 @@ use terranova_core::{
     RingBandProfile, RingPreset, RingReferenceFrame, StarSystem, StarSystemPreset,
 };
 use terranova_format::{GrayscaleConversion, MapImportKind, PreviewRenderMode};
+use terranova_tectonics::ScratchGenMode;
 
-use crate::creator_screens::{draw_altitude_bounds_editor, draw_planet_physics_editor};
+use crate::creator_screens::{
+    draw_altitude_bounds_editor, draw_planet_physics_editor, draw_relief_synth_controls,
+};
 use crate::state::{
     AppModel, AppScreen, CreationSource, CreatorCanvasResolution, CreatorTectonicMode,
     CreatorTectonicResolution, mesh_level_description,
@@ -117,6 +120,27 @@ pub fn draw_start_screen(ui: &mut egui::Ui, app: &mut AppModel) {
                     }
                 }
 
+                ui.add_space(10.0);
+
+                let draft_btn = egui::Button::new(
+                    RichText::new("📂  Load Creator Draft (.tnpx)")
+                        .size(14.5)
+                        .strong()
+                        .color(Color32::from_rgb(206, 232, 224)),
+                )
+                .min_size(Vec2::new(320.0, 38.0))
+                .fill(Color32::from_rgb(20, 36, 44))
+                .stroke(Stroke::new(1.1, Color32::from_rgb(62, 114, 118)));
+
+                if ui.add(draft_btn).clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Terranova Pixel Draft (.tnpx)", &["tnpx"])
+                        .pick_file()
+                    {
+                        app.start_load_pixel_draft(path);
+                    }
+                }
+
                 if app.world.is_some() {
                     ui.add_space(16.0);
                     if ui
@@ -161,6 +185,7 @@ pub fn draw_create_project_screen(
     app: &mut AppModel,
     import_preview_tex: Option<&TextureHandle>,
     editor_preview_tex: Option<&TextureHandle>,
+    tectonic_preview_tex: Option<&TextureHandle>,
 ) {
     egui::Panel::top("wizard_header")
         .exact_size(48.0)
@@ -275,7 +300,13 @@ pub fn draw_create_project_screen(
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.columns(2, |cols| {
                     draw_wizard_planet_column(&mut cols[0], app);
-                    draw_wizard_map_column(&mut cols[1], app, import_preview_tex, editor_preview_tex);
+                    draw_wizard_map_column(
+                        &mut cols[1],
+                        app,
+                        import_preview_tex,
+                        editor_preview_tex,
+                        tectonic_preview_tex,
+                    );
                 });
             });
         });
@@ -527,6 +558,7 @@ fn draw_wizard_map_column(
     app: &mut AppModel,
     import_preview_tex: Option<&TextureHandle>,
     editor_preview_tex: Option<&TextureHandle>,
+    tectonic_preview_tex: Option<&TextureHandle>,
 ) {
     wizard_card(ui, "4. Initial Map Source, Live Full-Screen Editor & Import Visualizer", |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -648,6 +680,18 @@ fn draw_wizard_map_column(
                     if ui.add(open_btn).clicked() {
                         app.open_creator_map_editor(false);
                     }
+                    if ui
+                        .button("📂 Load Draft (.tnpx)")
+                        .on_hover_text("Load a previously saved .tnpx pixel map & mask draft directly into the editor")
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Terranova Pixel Draft (.tnpx)", &["tnpx"])
+                            .pick_file()
+                        {
+                            app.start_load_pixel_draft(path);
+                        }
+                    }
                     if has_edits && ui.button("Reset Canvas").clicked() {
                         app.clear_creator_editor();
                     }
@@ -710,17 +754,7 @@ fn draw_wizard_map_column(
                         "Synthesize Non-Tectonic Terrain from Two-Tone & Relief Masks on Creation",
                     );
                     if app.draft.synthesize_nontectonic_on_create {
-                        ui.add(
-                            egui::Slider::new(&mut app.draft.relief_synth_cfg.blend_passes, 1..=16)
-                                .text("Mask Transition Blend Passes"),
-                        );
-                        ui.add(
-                            egui::Slider::new(
-                                &mut app.draft.relief_synth_cfg.detail_ruggedness,
-                                0.0..=1.0,
-                            )
-                            .text("Terrain Detail Ruggedness"),
-                        );
+                        draw_relief_synth_controls(ui, &mut app.draft.relief_synth_cfg, "wiz_tt_rel");
                     }
                 }
             }
@@ -826,6 +860,16 @@ fn draw_wizard_map_column(
                     );
                 } else {
                     let cfg = &mut app.draft.scratch_cfg;
+                    ui.horizontal(|ui| {
+                        ui.label("Generator:");
+                        egui::ComboBox::from_id_salt("wizard_scratch_mode_cb")
+                            .selected_text(cfg.mode.label())
+                            .show_ui(ui, |ui| {
+                                for m in ScratchGenMode::ALL {
+                                    ui.selectable_value(&mut cfg.mode, m, m.label());
+                                }
+                            });
+                    });
                     ui.horizontal(|ui| {
                         ui.label("Seed:");
                         ui.add(egui::DragValue::new(&mut cfg.seed));
@@ -1041,16 +1085,10 @@ fn draw_wizard_map_column(
                             "Auto-Synthesize Non-Tectonic Terrain from Two-Tone Mask on Creation",
                         );
                         if app.draft.synthesize_nontectonic_on_create {
-                            ui.add(
-                                egui::Slider::new(&mut app.draft.relief_synth_cfg.blend_passes, 1..=16)
-                                    .text("Mask Blend Passes"),
-                            );
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut app.draft.relief_synth_cfg.detail_ruggedness,
-                                    0.0..=1.0,
-                                )
-                                .text("Terrain Ruggedness"),
+                            draw_relief_synth_controls(
+                                ui,
+                                &mut app.draft.relief_synth_cfg,
+                                "wiz_imp_rel",
                             );
                         }
                     }
@@ -1160,10 +1198,60 @@ fn draw_wizard_map_column(
                                 .text("Initial Drift Spin-Up (Ma)"),
                         );
                         ui.label(
-                            RichText::new("Runs forward plate collision, subduction, mid-ocean ridges & erosion before opening the workbench.")
+                            RichText::new("Runs forward plate collision, subduction, rifting, mid-ocean ridges & erosion before opening the workbench.")
                                 .size(11.0)
                                 .color(Color32::from_rgb(148, 178, 210)),
                         );
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("🌍 Preview Tectonic Genesis (Fast L5)").strong(),
+                                    )
+                                    .fill(Color32::from_rgb(38, 92, 118)),
+                                )
+                                .clicked()
+                            {
+                                app.generate_tectonic_creator_preview();
+                            }
+                            if ui.button("🎲 Randomize & Preview").clicked() {
+                                app.draft.plate_gen_cfg.seed = app
+                                    .draft
+                                    .plate_gen_cfg
+                                    .seed
+                                    .wrapping_mul(6364136223846793005)
+                                    .wrapping_add(1442695040888963407)
+                                    & 0xFFFF_FFFF;
+                                app.generate_tectonic_creator_preview();
+                            }
+                        });
+                        if let Some(tex) = tectonic_preview_tex {
+                            ui.add_space(4.0);
+                            let avail_w = ui.available_width().clamp(220.0, 500.0);
+                            let prev_h = avail_w * 0.5;
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(avail_w, prev_h), Sense::hover());
+                            ui.painter_at(rect).image(
+                                tex.id(),
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                            ui.painter_at(rect).rect_stroke(
+                                rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, Color32::from_rgb(64, 96, 134)),
+                                egui::StrokeKind::Inside,
+                            );
+                            if !app.tectonic_preview_summary.is_empty() {
+                                ui.label(
+                                    RichText::new(&app.tectonic_preview_summary)
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(154, 224, 194)),
+                                );
+                            }
+                        }
                     }
                     CreatorTectonicMode::PreFitToTerrain => {
                         ui.add(

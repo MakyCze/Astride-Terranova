@@ -13,8 +13,9 @@ use glam::DVec3;
 use terranova_climate::{
     AnnualClimate, BackwardBiomeMode, BiomeKind, BiomePalette, ClimateResolutionStrategy,
     ComputeBackend, CustomBiomeDef, ForcedJetStream, ForcedSwirlVortex, ForcedTemperatureSource,
-    ForcedVerticalAirZone, LakeKind, OceanForcingCoupling, StationClimograph, TempSourceLayer,
-    TempSourceMode, VerticalForcingDir, WeatherTimeInterval, WindForcingLayer, WindForcingMode,
+    ForcedVerticalAirZone, LakeKind, LifestyleKind, OceanForcingCoupling, ResourceKind,
+    ResourceViewMode, StationClimograph, TechAge, TempSourceLayer, TempSourceMode,
+    VerticalForcingDir, WeatherTimeInterval, WindForcingLayer, WindForcingMode,
     biome_color_and_name, biome_color_and_name_with_palette, estimate_climate_resources,
     evaluate_temp_source_c, gpu_device_summary, resolve_biome_override, sample_temp_source_curve,
 };
@@ -26,29 +27,35 @@ use terranova_core::{
 };
 use terranova_format::{
     AspectFitMode, AwxEquirectResolution, AwxGridSpec, AwxStormKind, AwxWeatherRuntime,
-    ExportResolution, GrayscaleConversion, HeightmapAdjustments, HeightmapFormat, ImageInspectInfo,
-    MapImportKind, MapImportOptions, SunsetGifMode, SunsetGifProjection, WeatherGifLayer,
-    export_awx_equirect, export_awxm_geodesic, export_biomes_png, export_cryosphere_png,
-    export_heightmap, export_landmask_png, export_normal_map_png, export_planetary_almanac_json,
-    export_rainfall_basins_png, export_rivers_and_lakes_png, export_shaded_color_png,
-    export_shoreline_mask_png, export_sunset_gif, export_tectonic_drift_gif,
-    export_vectors_geojson, export_vectors_svg, export_weather_gif, export_weather_stations_csv,
-    import_map_to_terrain, inspect_image_info,
+    CoastSmoothCurve, CoastSmoothTarget, ExportResolution, FoodExportLayer, FoodMaskLayer,
+    GeologyMaskLayer, GrayscaleConversion,
+    HeightmapAdjustments, HeightmapFormat, ImageInspectInfo, MapExportStyle, MapImportKind,
+    MapImportOptions, SunsetGifMode, SunsetGifProjection, WeatherGifLayer, export_awx_equirect,
+    export_awxm_geodesic, export_biomes_png, export_cryosphere_png, export_food_map_png,
+    export_food_mask_png, export_full_world_pack, export_geology_food_pack,
+    export_geology_mask_png, export_geology_png, export_heightmap, export_landmask_png,
+    export_mineral_districts_csv, export_mineral_districts_geojson, export_normal_map_png,
+    export_planetary_almanac_json, export_rainfall_basins_png, export_resources_png,
+    export_rivers_and_lakes_png, export_shaded_color_png, export_shoreline_mask_png,
+    export_sunset_gif, export_tectonic_drift_gif, export_vectors_geojson, export_vectors_svg,
+    export_weather_gif, export_weather_stations_csv, import_map_to_terrain, inspect_image_info,
 };
 use terranova_tectonics::{
-    BrushKind, BrushShape, MantleHotspot, PlateKind, TectonicState, apply_brush,
+    BrushKind, BrushShape, MantleHotspot, PlateKind, ScratchGenMode, TectonicState, apply_brush,
     apply_coastline_processing, apply_geological_erosion, apply_shoreline_modifiers_to_elevation,
     apply_shoreline_to_landmass, erase_landmass, infer_tectonics_from_relief_masks,
     keep_only_landmass, shift_landmass_elevation, synthesize_nontectonic_terrain_from_masks,
 };
 
-use crate::creator_screens::{draw_altitude_bounds_editor, draw_planet_physics_editor};
+use crate::creator_screens::{
+    draw_altitude_bounds_editor, draw_planet_physics_editor, draw_relief_synth_controls,
+};
 use crate::render_2d::show_2d_viewport;
 use crate::render_3d::show_3d_viewport;
 use crate::state::{
     ActiveWeatherView, AppModel, AppScreen, InspectorTab, IoJobResult, JetDrawMode, LiveAwxMapMode,
-    MapOverlay, OrbitPlayMode, PREVIEW_TEX_H, PREVIEW_TEX_W, Projection2D, ViewMode, WorldState,
-    mesh_level_description,
+    MapOverlay, OrbitPlayMode, PREVIEW_TEX_H, PREVIEW_TEX_W, PipelinePrereqDialog,
+    PipelinePrereqItem, Projection2D, ViewMode, WorldState, mesh_level_description,
 };
 use crate::system_ui::draw_star_system_editor;
 
@@ -56,6 +63,7 @@ use crate::system_ui::draw_star_system_editor;
 pub enum WorkbenchAction {
     None,
     OpenCreateNewProject,
+    OpenSystemOverview,
     OpenProjectFile(PathBuf),
     SwitchMeshLevel(u8),
     SimulateClimate(bool),
@@ -613,6 +621,117 @@ pub fn draw_map_import_controls(
         }
     });
 
+    if matches!(import_opts.kind, MapImportKind::Heightmap { .. }) {
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Slider::new(&mut import_opts.coast_smooth_km, 0.0..=1500.0)
+                        .clamping(egui::SliderClamping::Never)
+                        .fixed_decimals(0)
+                        .suffix(" km")
+                        .text("Land–Ocean Smooth"),
+                )
+                .on_hover_text(
+                    "Uncapped distance from shoreline to feather abrupt coastal cliffs & sheer shelf drop-offs toward sea level (type any value, 0 = off).",
+                )
+                .changed()
+            {
+                if import_opts.coast_smooth_km < 0.0 {
+                    import_opts.coast_smooth_km = 0.0;
+                }
+                changed = true;
+            }
+            if import_opts.coast_smooth_km > 0.5 && ui.small_button("Off").clicked() {
+                import_opts.coast_smooth_km = 0.0;
+                changed = true;
+            }
+        });
+        if import_opts.coast_smooth_km > 0.5 {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(16, 23, 36))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(egui::Margin::same(6))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(42, 62, 90)))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Apply:").size(10.5));
+                        for t in CoastSmoothTarget::ALL {
+                            if ui
+                                .selectable_value(&mut import_opts.coast_smooth_target, t, t.label())
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut import_opts.coast_smooth_strength, 0.0..=1.0)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                .text("Strength"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Curve:").size(10.5));
+                        for c in CoastSmoothCurve::ALL {
+                            if ui
+                                .selectable_value(&mut import_opts.coast_smooth_curve, c, c.label())
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut import_opts.coast_smooth_shape, 0.25..=4.0)
+                                    .logarithmic(true)
+                                    .fixed_decimals(2)
+                                    .text("Shape"),
+                            )
+                            .on_hover_text(
+                                "< 1.0 = steep coastal rise/drop, 1.0 = preset default, > 1.0 = wide flat shelf/beach",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        // Live mini curve profile plot (0 km shore -> coast_smooth_km)
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(104.0, 30.0), Sense::hover());
+                        let p = ui.painter_at(rect);
+                        p.rect_filled(rect, CornerRadius::same(3), Color32::from_rgb(10, 15, 24));
+                        p.rect_stroke(
+                            rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0, Color32::from_rgb(46, 68, 98)),
+                            egui::StrokeKind::Inside,
+                        );
+                        let mut pts = Vec::with_capacity(25);
+                        let s = import_opts.coast_smooth_strength;
+                        for k in 0..=24 {
+                            let u = k as f32 / 24.0;
+                            let r = import_opts
+                                .coast_smooth_curve
+                                .eval(u, import_opts.coast_smooth_shape);
+                            let eff = (1.0 - s) + s * r;
+                            let px = rect.left() + 3.0 + u * (rect.width() - 6.0);
+                            let py = rect.bottom() - 3.0 - eff * (rect.height() - 6.0);
+                            pts.push(Pos2::new(px, py));
+                        }
+                        p.add(egui::Shape::line(
+                            pts,
+                            Stroke::new(1.8, Color32::from_rgb(112, 224, 188)),
+                        ));
+                    });
+                });
+        }
+    }
+
     egui::ComboBox::from_id_salt(format!("{id_prefix}_aspect_fit"))
         .selected_text(format!("Aspect / Stretch: {}", import_opts.aspect_fit.label()))
         .show_ui(ui, |ui| {
@@ -758,8 +877,8 @@ pub fn draw_workbench(
         egui::Panel::right("right_inspector")
             .resizable(true)
             .default_size(400.0)
-            .min_size(350.0)
-            .max_size(640.0)
+            .min_size(280.0)
+            .max_size(720.0)
             .frame(
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(17, 22, 34))
@@ -1094,10 +1213,17 @@ pub fn draw_workbench(
 
     app.steady_refresh = steady_refresh;
 
+    if let Some(ref mut world) = app.world {
+        draw_pipeline_prereq_dialog(ui.ctx(), world);
+    }
+
     match action {
         WorkbenchAction::None => {}
         WorkbenchAction::OpenCreateNewProject => {
             app.screen = AppScreen::CreateProject;
+        }
+        WorkbenchAction::OpenSystemOverview => {
+            app.open_stellar_from_workbench();
         }
         WorkbenchAction::OpenProjectFile(path) => {
             app.start_load_project_file(path);
@@ -1106,10 +1232,22 @@ pub fn draw_workbench(
             app.start_switch_mesh_level(lvl);
         }
         WorkbenchAction::SimulateClimate(continue_from_existing) => {
-            app.start_simulate_climate(continue_from_existing, false);
+            let ok = app
+                .world
+                .as_mut()
+                .is_some_and(|w| ensure_climate_prereqs(w, "Simulate Climate & Weather"));
+            if ok {
+                app.start_simulate_climate(continue_from_existing, false);
+            }
         }
         WorkbenchAction::FinishYearClimate => {
-            app.start_finish_year_simulation();
+            let ok = app
+                .world
+                .as_mut()
+                .is_some_and(|w| ensure_climate_prereqs(w, "Finish Year Climate Simulation"));
+            if ok {
+                app.start_finish_year_simulation();
+            }
         }
         WorkbenchAction::SimulateFullWorld => {
             app.start_simulate_climate(false, true);
@@ -1770,45 +1908,53 @@ fn draw_right_inspector(
     world: &mut WorldState,
     action: &mut WorkbenchAction,
 ) {
-    // Wrapped tab bar so it NEVER forces the panel wider than its frame or clips the left edge!
-    ui.horizontal_wrapped(|ui| {
-        for tab in [
-            InspectorTab::PointInfo,
-            InspectorTab::TerrainAndCoast,
-            InspectorTab::Tectonics,
-            InspectorTab::Insolation,
-            InspectorTab::Climate,
-            InspectorTab::WeatherStations,
-            InspectorTab::HydrologyAndBiomes,
-            InspectorTab::PlanetAndRings,
-            InspectorTab::Landmasses,
-            InspectorTab::ImportExport,
-        ] {
-            if ui.selectable_label(world.active_tab == tab, tab.label()).clicked() {
-                world.active_tab = tab;
+    let panel_w = ui.available_width().max(200.0);
+    // Wrapped tab bar constrained strictly to current panel width so it never pushes Panel::right wider
+    ui.scope(|ui| {
+        ui.set_max_width(panel_w);
+        ui.horizontal_wrapped(|ui| {
+            for tab in [
+                InspectorTab::PointInfo,
+                InspectorTab::PlanetAndRings,
+                InspectorTab::TerrainAndCoast,
+                InspectorTab::Tectonics,
+                InspectorTab::Geology,
+                InspectorTab::Insolation,
+                InspectorTab::Climate,
+                InspectorTab::HydrologyAndBiomes,
+                InspectorTab::Food,
+                InspectorTab::LiveWeather,
+                InspectorTab::WeatherStations,
+                InspectorTab::ImportExport,
+            ] {
+                if ui.selectable_label(world.active_tab == tab, tab.label()).clicked() {
+                    world.active_tab = tab;
+                }
             }
-        }
+        });
     });
     ui.separator();
 
-    let scroll_w = ui.available_width().max(200.0);
-    egui::ScrollArea::vertical()
+    // `ScrollArea::both()` decouples Panel::right's resize width from wide non-wrapping widgets
+    // (like CollapsingHeader titles, ComboBoxes & Sliders) so the panel NEVER snaps back when shrunk!
+    egui::ScrollArea::both()
+        .id_salt("right_inspector_scroll")
         .auto_shrink([false, false])
-        .max_width(scroll_w)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
-            // Constrain inner content strictly to the panel width (minus scrollbar margin) so wide
-            // cards/TextEdits never push `Panel::right` wider than its clip rect and clip the left edge!
-            ui.set_max_width((scroll_w - 12.0).max(180.0));
+            ui.set_max_width((panel_w - 14.0).max(180.0));
             match world.active_tab {
                 InspectorTab::PointInfo => draw_point_info_tab(ui, world),
                 InspectorTab::PlanetAndRings => draw_planet_and_rings_tab(ui, world, action),
                 InspectorTab::TerrainAndCoast => draw_terrain_and_coast_tab(ui, world, action),
                 InspectorTab::Tectonics => draw_tectonics_tab(ui, world, action),
+                InspectorTab::Geology => draw_geology_tab(ui, world, action),
                 InspectorTab::Insolation => draw_insolation_tab(ui, world, action),
                 InspectorTab::Climate => draw_climate_tab(ui, world, action),
-                InspectorTab::WeatherStations => draw_weather_stations_tab(ui, world),
                 InspectorTab::HydrologyAndBiomes => draw_hydrology_biomes_tab(ui, world, action),
-                InspectorTab::Landmasses => draw_landmasses_tab(ui, world),
+                InspectorTab::Food => draw_food_tab(ui, world, action),
+                InspectorTab::LiveWeather => draw_live_weather_tab(ui, world, action),
+                InspectorTab::WeatherStations => draw_weather_stations_tab(ui, world),
                 InspectorTab::ImportExport => draw_import_export_tab(ui, world, action),
             }
         });
@@ -2052,6 +2198,107 @@ fn draw_weather_stations_tab(ui: &mut egui::Ui, world: &mut WorldState) {
         }
     });
 
+    // 3b. Surrounding Geology, Local Deposits & Nearest Named Mineral District
+    if let Some(ref geo) = world.geology {
+        info_section(ui, "SURROUNDING GEOLOGY & MINERALS", |ui| {
+            if cell < geo.rock_class.len() {
+                stat_row(ui, "Bedrock Class:", geo.rock_class[cell].label());
+                stat_row(
+                    ui,
+                    "Hardness / Solubility:",
+                    format!(
+                        "{:.0}%  /  {:.0}%",
+                        geo.hardness[cell] * 100.0,
+                        geo.solubility[cell] * 100.0
+                    ),
+                );
+                let local_res = geo.cell_resources(cell);
+                if !local_res.is_empty() {
+                    let top_str = local_res
+                        .iter()
+                        .take(3)
+                        .map(|(rk, v)| format!("{} ({:.0}%)", rk.label(), v * 100.0))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    stat_row(ui, "Local Deposits:", top_str);
+                } else {
+                    stat_row(ui, "Local Deposits:", "None above threshold");
+                }
+                // Find nearest named Mineral District on the sphere
+                let r_km = world.planet.radius_km();
+                let mut nearest: Option<(&terranova_climate::ResourceDistrict, f64)> = None;
+                for d in &geo.districts {
+                    let du = terranova_core::unit_from_lat_lon(
+                        d.lat_deg.to_radians(),
+                        d.lon_deg.to_radians(),
+                    );
+                    let dist_km = unit.dot(du).clamp(-1.0, 1.0).acos() * r_km;
+                    if nearest.map_or(true, |(_, best)| dist_km < best) {
+                        nearest = Some((d, dist_km));
+                    }
+                }
+                if let Some((d, dist_km)) = nearest {
+                    stat_row(
+                        ui,
+                        "Nearest District:",
+                        format!("{} ({}) — {:.0} km", d.name, d.resource.label(), dist_km),
+                    );
+                }
+            }
+        });
+    }
+
+    // 3c. Food, Soils, Staples & Habitability Status
+    if let Some(ref fd) = world.food {
+        info_section(ui, "FOOD & HABITABILITY STATUS", |ui| {
+            if let Some(ref reason) = fd.unavailable_reason {
+                ui.label(
+                    RichText::new(format!("⚠ {reason}"))
+                        .size(11.0)
+                        .color(Color32::from_rgb(248, 198, 108)),
+                );
+            } else if cell < fd.soil_kind.len() {
+                stat_row(
+                    ui,
+                    "Soil & Fertility:",
+                    format!(
+                        "{} ({:.0}%)",
+                        fd.soil_kind[cell].label(),
+                        fd.soil_fertility[cell] * 100.0
+                    ),
+                );
+                let irr_tag = if fd.irrigated_only[cell] {
+                    "Irrigated"
+                } else {
+                    "Rain-Fed"
+                };
+                stat_row(
+                    ui,
+                    "Farmland:",
+                    format!("{:.0}% ({irr_tag})", fd.farmland_score[cell] * 100.0),
+                );
+                stat_row(
+                    ui,
+                    "Growing / Harvests:",
+                    format!(
+                        "{:.1} mo  •  {:.1}× / planet yr",
+                        fd.growing_months_watered[cell], fd.harvests_per_year[cell]
+                    ),
+                );
+                stat_row(ui, "Dominant Staple:", fd.best_staple[cell].label());
+                stat_row(
+                    ui,
+                    "Lifestyle / Capacity:",
+                    format!(
+                        "{}  •  {:.1} ppl/km²",
+                        fd.primary_lifestyle[cell].label(),
+                        fd.people_per_km2[cell]
+                    ),
+                );
+            }
+        });
+    }
+
     // 4. Climate, Current Weather, Climograph & Wind Rose
     let cur_yf = world.preview_year_frac;
     info_section(ui, "CLIMATE, CLIMOGRAPH & WIND ROSE", |ui| {
@@ -2227,24 +2474,226 @@ fn compass_label(deg_cw_from_n: f32) -> &'static str {
     DIRS[idx]
 }
 
-fn info_section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn collapsible_section(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    default_open: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let max_w = ui.available_width().max(120.0);
     egui::Frame::NONE
         .fill(Color32::from_rgb(20, 27, 42))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(egui::Margin::same(8))
         .stroke(Stroke::new(1.0, Color32::from_rgb(44, 62, 88)))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
+            // Constrain max width ONLY (never set_min_width(available_width), which locks Panel::right from shrinking!)
+            ui.set_max_width((max_w - 16.0).max(120.0));
+            egui::CollapsingHeader::new(
                 RichText::new(title)
                     .strong()
                     .size(12.0)
                     .color(Color32::from_rgb(154, 212, 248)),
-            );
-            ui.add_space(3.0);
-            add_contents(ui);
+            )
+            .id_salt(id_salt)
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.add_space(3.0);
+                add_contents(ui);
+            });
         });
     ui.add_space(6.0);
+}
+
+fn info_section(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    collapsible_section(ui, title, title, true, add_contents);
+}
+
+fn ensure_climate_prereqs(world: &mut WorldState, action_title: &str) -> bool {
+    if world.geology.is_some() {
+        return true;
+    }
+    world.prereq_dialog = Some(PipelinePrereqDialog {
+        action_title: action_title.to_owned(),
+        items: vec![
+            PipelinePrereqItem {
+                label: "2. Tectonics (Plates & Drift)".to_owned(),
+                met: world.tectonics.is_some(),
+                optional: true,
+                target_tab: InspectorTab::Tectonics,
+                detail: "Optional — can be skipped for imported or hand-painted terrain.".to_owned(),
+            },
+            PipelinePrereqItem {
+                label: "3. Surface Geology (Bedrock & Hardness)".to_owned(),
+                met: false,
+                optional: false,
+                target_tab: InspectorTab::Geology,
+                detail: "Solve Surface Geology (+ optional Lithology Relief Feedback) before Climate so terrain & bedrock are finalized.".to_owned(),
+            },
+        ],
+    });
+    false
+}
+
+fn ensure_hydro_cryo_prereqs(world: &mut WorldState, action_title: &str) -> bool {
+    if world.geology.is_some() && world.annual_climate.is_some() {
+        return true;
+    }
+    world.prereq_dialog = Some(PipelinePrereqDialog {
+        action_title: action_title.to_owned(),
+        items: vec![
+            PipelinePrereqItem {
+                label: "2. Tectonics (Plates & Drift)".to_owned(),
+                met: world.tectonics.is_some(),
+                optional: true,
+                target_tab: InspectorTab::Tectonics,
+                detail: "Optional — can be skipped for imported or hand-painted terrain.".to_owned(),
+            },
+            PipelinePrereqItem {
+                label: "3. Surface Geology (Bedrock & Permeability)".to_owned(),
+                met: world.geology.is_some(),
+                optional: false,
+                target_tab: InspectorTab::Geology,
+                detail: "Provides bedrock permeability, karst drainage, and finalized lithology relief.".to_owned(),
+            },
+            PipelinePrereqItem {
+                label: "5. Full-Year Climate & Weather".to_owned(),
+                met: world.annual_climate.is_some(),
+                optional: false,
+                target_tab: InspectorTab::Climate,
+                detail: "Provides annual rainfall, evaporation, and temperature needed for rivers, lakes & glaciers.".to_owned(),
+            },
+        ],
+    });
+    false
+}
+
+fn ensure_food_prereqs(world: &mut WorldState, action_title: &str) -> bool {
+    if world.geology.is_some()
+        && world.annual_climate.is_some()
+        && world.hydrology.is_some()
+        && world.cryosphere.is_some()
+    {
+        return true;
+    }
+    world.prereq_dialog = Some(PipelinePrereqDialog {
+        action_title: action_title.to_owned(),
+        items: vec![
+            PipelinePrereqItem {
+                label: "2. Tectonics (Plates & Drift)".to_owned(),
+                met: world.tectonics.is_some(),
+                optional: true,
+                target_tab: InspectorTab::Tectonics,
+                detail: "Optional — can be skipped for imported or hand-painted terrain.".to_owned(),
+            },
+            PipelinePrereqItem {
+                label: "3. Surface Geology (Bedrock & Parent Soil)".to_owned(),
+                met: world.geology.is_some(),
+                optional: false,
+                target_tab: InspectorTab::Geology,
+                detail: "Provides bedrock fertility, volcanic ash, alluvium, and loess.".to_owned(),
+            },
+            PipelinePrereqItem {
+                label: "5. Full-Year Climate & Weather".to_owned(),
+                met: world.annual_climate.is_some(),
+                optional: false,
+                target_tab: InspectorTab::Climate,
+                detail: "Provides monthly temperatures, growing season, and precipitation.".to_owned(),
+            },
+            PipelinePrereqItem {
+                label: "6. Hydrology (Rivers, Floodplains & Lakes)".to_owned(),
+                met: world.hydrology.is_some(),
+                optional: false,
+                target_tab: InspectorTab::HydrologyAndBiomes,
+                detail: "Provides flood-recession valleys and freshwater irrigation canals.".to_owned(),
+            },
+            PipelinePrereqItem {
+                label: "6. Cryosphere (Glaciers & Permafrost)".to_owned(),
+                met: world.cryosphere.is_some(),
+                optional: false,
+                target_tab: InspectorTab::HydrologyAndBiomes,
+                detail: "Identifies glaciated & frozen regions uninhabitable for crops.".to_owned(),
+            },
+        ],
+    });
+    false
+}
+
+fn draw_pipeline_prereq_dialog(ctx: &egui::Context, world: &mut WorldState) {
+    let Some(dlg) = world.prereq_dialog.clone() else {
+        return;
+    };
+    let mut close_dialog = false;
+    let mut jump_tab: Option<InspectorTab> = None;
+
+    egui::Window::new("⚠ Simulation Prerequisites Required")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(470.0)
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Before running \"{}\", complete the required upstream steps in physical order:",
+                    dlg.action_title
+                ))
+                .strong()
+                .size(12.5)
+                .color(Color32::from_rgb(245, 224, 168)),
+            );
+            ui.add_space(6.0);
+
+            for item in &dlg.items {
+                let (badge, col) = if item.met {
+                    ("✓ Done", Color32::from_rgb(122, 232, 164))
+                } else if item.optional {
+                    ("○ Optional", Color32::from_rgb(164, 188, 214))
+                } else {
+                    ("✗ Required", Color32::from_rgb(252, 142, 132))
+                };
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(18, 25, 38))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::same(7))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(44, 62, 88)))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(badge).strong().color(col));
+                            ui.label(RichText::new(&item.label).strong().size(12.0));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let btn_lbl = format!("Go to {} →", item.target_tab.label());
+                                if ui.small_button(btn_lbl).clicked() {
+                                    jump_tab = Some(item.target_tab);
+                                    close_dialog = true;
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new(&item.detail)
+                                .size(10.5)
+                                .color(Color32::from_rgb(158, 180, 206)),
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close_dialog = true;
+                    }
+                });
+            });
+        });
+
+    if let Some(tab) = jump_tab {
+        world.active_tab = tab;
+    }
+    if close_dialog {
+        world.prereq_dialog = None;
+    }
 }
 
 fn stat_row(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
@@ -2722,6 +3171,87 @@ fn draw_point_info_tab(ui: &mut egui::Ui, world: &mut WorldState) {
         });
     }
 
+    // 5b. Milestone 7: Surface Geology, Resource Deposits & Food / Habitability
+    if world.geology.is_some() || world.food.is_some() {
+        info_section(ui, "SURFACE GEOLOGY, DEPOSITS & FOOD", |ui| {
+            if let Some(ref geo) = world.geology {
+                if cell < geo.rock_class.len() {
+                    let rc = geo.rock_class[cell];
+                    stat_row(ui, "Bedrock / Surface:", rc.label());
+                    stat_row(
+                        ui,
+                        "Column / Hardness:",
+                        format!(
+                            "Cover {:.1} km • Worn {:.1} km • Hard {:.2}",
+                            geo.sediment_cover_km[cell],
+                            geo.exhumation_km[cell],
+                            geo.hardness[cell]
+                        ),
+                    );
+                    let cell_res = geo.cell_resources(cell);
+                    if !cell_res.is_empty() {
+                        let summary: String = cell_res
+                            .iter()
+                            .take(3)
+                            .map(|(rk, v)| {
+                                format!(
+                                    "{} ({:.0}%)",
+                                    rk.label().split(' ').next().unwrap_or("Ore"),
+                                    v * 100.0
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" • ");
+                        stat_row(ui, "Local Deposits:", summary);
+                    }
+                }
+            }
+            if let Some(ref fd) = world.food {
+                if let Some(ref reason) = fd.unavailable_reason {
+                    stat_row(ui, "Agriculture:", reason.clone());
+                } else if cell < fd.soil_fertility.len() && is_land {
+                    stat_row(
+                        ui,
+                        "Soil:",
+                        format!(
+                            "{} ({:.0}% fertility)",
+                            fd.soil_kind[cell].label(),
+                            fd.soil_fertility[cell] * 100.0
+                        ),
+                    );
+                    stat_row(
+                        ui,
+                        "Growing Season:",
+                        format!(
+                            "{:.1} mo rain / {:.1} mo watered (yr {:.2}×)",
+                            fd.growing_months_rain[cell],
+                            fd.growing_months_watered[cell],
+                            fd.year_length_scale
+                        ),
+                    );
+                    stat_row(
+                        ui,
+                        "Best Staple:",
+                        format!(
+                            "{} ({:.1} harvests/yr)",
+                            fd.best_staple[cell].label(),
+                            fd.harvests_per_year[cell]
+                        ),
+                    );
+                    stat_row(
+                        ui,
+                        "Lifestyle / Capacity:",
+                        format!(
+                            "{} • {:.1} people/km²",
+                            fd.primary_lifestyle[cell].label(),
+                            fd.people_per_km2[cell]
+                        ),
+                    );
+                }
+            }
+        });
+    }
+
     // 6. Active Forced Weather Sources covering this point
     let r_km = world.planet.radius_km().max(1.0);
     let mut hits: Vec<String> = Vec::new();
@@ -3116,7 +3646,7 @@ fn draw_hydrology_biomes_tab(
     if ui
         .add(
             egui::Button::new(
-                RichText::new("🌍  Simulate Full World (Weather → Rivers → Glaciers → Biomes)")
+                RichText::new("🌍  Simulate Full World (Geology → Climate → Rivers/Ice → Biomes → Food)")
                     .strong()
                     .color(Color32::from_rgb(244, 252, 255)),
             )
@@ -3125,7 +3655,7 @@ fn draw_hydrology_biomes_tab(
             .stroke(Stroke::new(1.2, Color32::from_rgb(92, 224, 198))),
         )
         .on_hover_text(
-            "Runs the 5-layer GCM, Priority-Flood Hydrology & Lakes, SIA Glaciers & Sea Ice, and Planetary Biomes automatically in one step!",
+            "Runs the complete physical pipeline in exact order: Surface Geology → 5-Layer GCM → Geology-Coupled Hydrology & SIA Cryosphere → Biomes → Placer Refresh → Soils & Food!",
         )
         .clicked()
     {
@@ -3276,7 +3806,9 @@ fn draw_hydrology_biomes_tab(
                     .color(Color32::from_rgb(242, 250, 255)),
             )
             .fill(Color32::from_rgb(28, 94, 144));
-            if ui.add_enabled(has_climate, btn).clicked() {
+            if ui.add(btn).clicked()
+                && ensure_hydro_cryo_prereqs(world, "Simulate Hydrology, Lakes & Basins")
+            {
                 match world.run_hydrology() {
                     Ok(msg) => {
                         world.overlay = MapOverlay::RiversAndLakes;
@@ -3368,7 +3900,9 @@ fn draw_hydrology_biomes_tab(
         )
         .min_size(Vec2::new((full_w - 20.0).max(160.0), 26.0))
         .fill(Color32::from_rgb(38, 102, 138));
-        if ui.add_enabled(has_climate, cryo_btn).clicked() {
+        if ui.add(cryo_btn).clicked()
+            && ensure_hydro_cryo_prereqs(world, "Simulate SIA Glaciers & Sea Ice")
+        {
             match world.run_cryosphere() {
                 Ok(msg) => {
                     world.overlay = MapOverlay::GlaciersAndSeaIce;
@@ -4228,7 +4762,7 @@ fn draw_climate_tab(
     if ui
         .add(
             egui::Button::new(
-                RichText::new("🌍  Simulate Full World (Weather → Rivers → Glaciers → Biomes)")
+                RichText::new("🌍  Simulate Full World (Geology → Climate → Rivers/Ice → Biomes → Food)")
                     .strong()
                     .color(Color32::from_rgb(242, 252, 248)),
             )
@@ -6603,6 +7137,13 @@ fn draw_tectonics_tab(
             .size(11.0)
             .color(Color32::from_rgb(156, 184, 214)),
     );
+    ui.checkbox(
+        &mut tec.sim_cfg.autonomous_wilson_cycle,
+        "Autonomous Wilson-Cycle Torque Balance (Slab Pull, Ridge Push, Back-Arcs)",
+    )
+    .on_hover_text(
+        "Solves physical 3×3 spherical torque balance (basal drag, cold slab pull, ridge push, collision lock), opens back-arc seas behind old slabs, splits oversized ocean plates & captures microplates.",
+    );
 
     ui.add(egui::Slider::new(&mut tec.sim_cfg.uplift_scale, 0.2..=2.5).text("Orogeny Uplift"));
     ui.add(egui::Slider::new(&mut tec.sim_cfg.isostasy_rate, 0.1..=1.0).text("Airy Isostasy"));
@@ -6741,6 +7282,23 @@ fn draw_planet_and_rings_tab(
     world: &mut WorldState,
     action: &mut WorkbenchAction,
 ) {
+    let full_w = ui.available_width().max(180.0);
+    if ui
+        .add(
+            egui::Button::new(
+                RichText::new("🌌  Open Full-Screen Star System Overview")
+                    .strong()
+                    .color(Color32::from_rgb(242, 250, 255)),
+            )
+            .min_size(Vec2::new(full_w, 28.0))
+            .fill(Color32::from_rgb(38, 66, 114)),
+        )
+        .clicked()
+    {
+        *action = WorkbenchAction::OpenSystemOverview;
+    }
+    ui.add_space(6.0);
+
     // Star System & 2D Top-Down Orrery (Multi-Planet & Co-Orbital Manager)
     egui::CollapsingHeader::new(
         RichText::new("🪐 Star System & 2D Top-Down Orrery")
@@ -7068,258 +7626,262 @@ fn draw_terrain_and_coast_tab(
     world: &mut WorldState,
     action: &mut WorkbenchAction,
 ) {
-    let full_w = ui.available_width().max(160.0);
+    // Use 0-min-width justified buttons so the resizable right panel can shrink freely!
+    let full_w = 0.0_f32;
 
-    ui.label(RichText::new("Regenerate or Clear Canvas").strong());
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Blank Heightmap Ocean").clicked() {
-            world.new_empty_canvas(false);
-            *action = WorkbenchAction::SetStatus("Cleared to blank heightmap ocean".to_owned(), false);
-        }
-        if ui.button("Blank Two-Tone Canvas").clicked() {
-            world.new_empty_canvas(true);
-            *action = WorkbenchAction::SetStatus("Cleared to blank two-tone ocean".to_owned(), false);
-        }
-    });
-
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label("Seed:");
-        ui.add(egui::DragValue::new(&mut world.scratch_cfg.seed));
-        if ui.button("Random").clicked() {
-            world.scratch_cfg.seed = world
-                .scratch_cfg
-                .seed
-                .wrapping_mul(1664525)
-                .wrapping_add(1013904223);
-        }
-    });
-    ui.add(egui::Slider::new(&mut world.scratch_cfg.land_fraction, 0.08..=0.85).text("Land %"));
-    ui.add(egui::Slider::new(&mut world.scratch_cfg.continent_freq, 0.9..=5.0).text("Scale"));
-    ui.add(
-        egui::Slider::new(&mut world.scratch_cfg.mountain_ruggedness, 0.0..=1.0).text("Ruggedness"),
-    );
-    ui.add(
-        egui::Slider::new(&mut world.scratch_cfg.archipelago_amount, 0.0..=1.0).text("Islands"),
-    );
-    ui.checkbox(
-        &mut world.scratch_cfg.two_tone_only,
-        "Generate as Two-Tone (no heightmap)",
-    );
-
-    if ui
-        .add(
-            egui::Button::new(RichText::new("Regenerate Planet").strong())
-                .min_size(Vec2::new(full_w, 28.0))
-                .fill(Color32::from_rgb(35, 76, 126)),
-        )
-        .clicked()
-    {
-        world.regenerate_from_scratch();
-        *action = WorkbenchAction::SetStatus(
-            format!(
-                "Regenerated planet (seed {}, {} landmasses, {:.1}% land)",
-                world.scratch_cfg.seed,
-                world.terrain.landmasses.len(),
-                world.terrain.land_area_fraction(&world.mesh) * 100.0
-            ),
-            false,
-        );
-    }
-
-    ui.add_space(8.0);
-    ui.separator();
-    let mode_str = if world.terrain.two_tone_mode {
-        "Active Mode: Two-Tone Landmask (Flat — No Heightmap)"
-    } else {
-        "Active Mode: Full 3D Elevation Heightmap"
-    };
-    ui.label(RichText::new(mode_str).color(Color32::from_rgb(225, 210, 145)));
-    if world.terrain.two_tone_mode && ui.button("Convert Two-Tone → Sculptable Heightmap").clicked() {
-        world.push_undo_snapshot();
-        world.terrain.two_tone_mode = false;
-        apply_shoreline_modifiers_to_elevation(
-            &world.mesh,
-            &world.planet,
-            &mut world.terrain,
-            world.coastline_opts.shoreline_zone_km,
-        );
-        world.resegment_and_mark_dirty();
-        *action = WorkbenchAction::SetStatus(
-            "Converted Two-Tone map into sculptable elevation field".to_owned(),
-            false,
-        );
-    }
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.label(
-        RichText::new("Non-Tectonic Terrain Synthesis & Relief Biome Masks")
-            .strong()
-            .color(Color32::from_rgb(160, 216, 248)),
-    );
-    ui.label(
-        RichText::new("Generate custom terrain directly on any Two-Tone landmass mask — automatically OR guided by painted height-biome masks (Mountains, Cliffs, Highlands, Lowlands, Hills, Flatlands, Rifts, Ridges, Trenches) — and optionally infer tectonics backwards!")
-            .size(11.0)
-            .color(Color32::from_rgb(154, 180, 210)),
-    );
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("🎨 Paint Relief Masks").clicked() {
-            world.brush.kind = BrushKind::PaintReliefMask;
-            world.overlay = MapOverlay::ReliefMasks;
-            world.mark_dirty();
-        }
-        if ui.button("Clear Relief Masks").clicked() {
-            world.push_undo_snapshot();
-            world.terrain.ensure_relief_mask_len();
-            world.terrain.relief_mask.fill(TerrainRegionKind::Auto);
-            world.mark_dirty();
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Seed:");
-        ui.add(egui::DragValue::new(&mut world.relief_synth_cfg.seed));
-        if ui.small_button("🎲").clicked() {
-            world.relief_synth_cfg.seed = world
-                .relief_synth_cfg
-                .seed
-                .wrapping_mul(1664525)
-                .wrapping_add(1013904223);
-        }
-    });
-    ui.add(
-        egui::Slider::new(&mut world.relief_synth_cfg.blend_passes, 1..=16)
-            .text("Transition Blend Passes"),
-    );
-    ui.add(
-        egui::Slider::new(&mut world.relief_synth_cfg.detail_ruggedness, 0.0..=1.0)
-            .text("Detail Ruggedness"),
-    );
-    ui.checkbox(
-        &mut world.relief_synth_cfg.preserve_coastlines,
-        "Preserve Exact Two-Tone Coastlines",
-    );
-    if ui
-        .add(
-            egui::Button::new(
-                RichText::new("✦  Synthesize Non-Tectonic Terrain (from Masks)")
-                    .strong()
-                    .color(Color32::from_rgb(245, 252, 255)),
-            )
-            .min_size(Vec2::new(full_w, 28.0))
-            .fill(Color32::from_rgb(42, 102, 76)),
-        )
-        .clicked()
-    {
-        world.push_undo_snapshot();
-        synthesize_nontectonic_terrain_from_masks(
-            &world.mesh,
-            &world.planet,
-            &mut world.terrain,
-            &world.relief_synth_cfg,
-        );
-        world.overlay = MapOverlay::Elevation;
-        world.resegment_and_mark_dirty();
-        *action = WorkbenchAction::SetStatus(
-            "Synthesized non-tectonic elevation from Two-Tone mask & painted relief bands!"
-                .to_owned(),
-            false,
-        );
-    }
-    if ui
-        .add(
-            egui::Button::new(RichText::new("↺  Infer Backward Tectonics from Relief Masks").strong())
-                .min_size(Vec2::new(full_w, 26.0))
-                .fill(Color32::from_rgb(76, 56, 114)),
-        )
-        .clicked()
-    {
-        world.push_undo_snapshot();
-        world.tectonic_playing = false;
-        let tec = infer_tectonics_from_relief_masks(
-            &world.mesh,
-            &world.planet,
-            &mut world.terrain,
-            world.plate_gen_cfg.clone(),
-        );
-        let n_p = tec.plates.len();
-        world.tectonics = Some(tec);
-        world.selected_plate_id = None;
-        world.overlay = MapOverlay::TectonicPlates;
-        world.mark_dirty();
-        *action = WorkbenchAction::SetStatus(
-            format!("Inferred {n_p} tectonic plates backwards from painted relief masks!"),
-            false,
-        );
-    }
-
-    ui.add_space(8.0);
-    ui.separator();
-    ui.label(RichText::new("Coastline Naturalizer & Shoreline Relief").strong());
-
-    ui.checkbox(
-        &mut world.coastline_opts.macro_smooth_enabled,
-        "Macro Coastline Smoothing (fix blocky strokes)",
-    );
-    if world.coastline_opts.macro_smooth_enabled {
-        ui.add(
-            egui::Slider::new(&mut world.coastline_opts.macro_smooth_iterations, 1..=16)
-                .text("Passes"),
-        );
-        ui.add(
-            egui::Slider::new(&mut world.coastline_opts.macro_smooth_strength, 0.1..=1.0)
-                .text("Strength"),
-        );
-    }
-
-    ui.checkbox(
-        &mut world.coastline_opts.fractal_detail_enabled,
-        "Scale-Aware Fractal Bays & Headlands",
-    );
-    if world.coastline_opts.fractal_detail_enabled {
-        ui.add(
-            egui::Slider::new(&mut world.coastline_opts.fractal_amplitude, 0.05..=1.0)
-                .text("Fractal Detail"),
-        );
-        ui.horizontal(|ui| {
-            ui.label("Fractal Seed:");
-            ui.add(egui::DragValue::new(&mut world.coastline_opts.fractal_seed));
+    collapsible_section(ui, "terrain_regen_sec", "Regenerate or Clear Canvas", true, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Blank Heightmap Ocean").clicked() {
+                world.new_empty_canvas(false);
+                *action = WorkbenchAction::SetStatus("Cleared to blank heightmap ocean".to_owned(), false);
+            }
+            if ui.button("Blank Two-Tone Canvas").clicked() {
+                world.new_empty_canvas(true);
+                *action = WorkbenchAction::SetStatus("Cleared to blank two-tone ocean".to_owned(), false);
+            }
         });
-    }
 
-    ui.checkbox(
-        &mut world.coastline_opts.apply_shoreline_relief,
-        "Sculpt Painted Shoreline Modifiers",
-    );
-    if world.coastline_opts.apply_shoreline_relief {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Mode:");
+            egui::ComboBox::from_id_salt("wb_scratch_mode_cb")
+                .selected_text(world.scratch_cfg.mode.label())
+                .show_ui(ui, |ui| {
+                    for m in ScratchGenMode::ALL {
+                        ui.selectable_value(&mut world.scratch_cfg.mode, m, m.label());
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Seed:");
+            ui.add(egui::DragValue::new(&mut world.scratch_cfg.seed));
+            if ui.button("Random").clicked() {
+                world.scratch_cfg.seed = world
+                    .scratch_cfg
+                    .seed
+                    .wrapping_mul(1664525)
+                    .wrapping_add(1013904223);
+            }
+        });
+        ui.add(egui::Slider::new(&mut world.scratch_cfg.land_fraction, 0.08..=0.85).text("Land %"));
+        ui.add(egui::Slider::new(&mut world.scratch_cfg.continent_freq, 0.9..=5.0).text("Scale"));
         ui.add(
-            egui::Slider::new(&mut world.coastline_opts.shoreline_zone_km, 40.0..=800.0)
-                .text("Coast Zone km"),
+            egui::Slider::new(&mut world.scratch_cfg.mountain_ruggedness, 0.0..=1.0).text("Ruggedness"),
         );
-    }
+        ui.add(
+            egui::Slider::new(&mut world.scratch_cfg.archipelago_amount, 0.0..=1.0).text("Islands"),
+        );
+        ui.checkbox(
+            &mut world.scratch_cfg.two_tone_only,
+            "Generate as Two-Tone (no heightmap)",
+        );
 
-    ui.add_space(4.0);
-    if ui
-        .add(
-            egui::Button::new(RichText::new("Apply Coastline Processing Pass").strong())
-                .min_size(Vec2::new(full_w, 26.0))
-                .fill(Color32::from_rgb(42, 92, 86)),
-        )
-        .clicked()
-    {
-        world.push_undo_snapshot();
-        apply_coastline_processing(
-            &world.mesh,
-            &world.planet,
-            &mut world.terrain,
-            &world.coastline_opts,
-        );
-        world.mark_dirty();
-        *action = WorkbenchAction::SetStatus(
-            "Applied coastline smoothing, fractal detail & shoreline relief".to_owned(),
-            false,
-        );
-    }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Regenerate Planet").strong())
+                    .min_size(Vec2::new(full_w, 28.0))
+                    .fill(Color32::from_rgb(35, 76, 126)),
+            )
+            .clicked()
+        {
+            world.regenerate_from_scratch();
+            *action = WorkbenchAction::SetStatus(
+                format!(
+                    "Regenerated planet (seed {}, {} landmasses, {:.1}% land)",
+                    world.scratch_cfg.seed,
+                    world.terrain.landmasses.len(),
+                    world.terrain.land_area_fraction(&world.mesh) * 100.0
+                ),
+                false,
+            );
+        }
+
+        ui.add_space(6.0);
+        let mode_str = if world.terrain.two_tone_mode {
+            "Active Mode: Two-Tone Landmask (Flat — No Heightmap)"
+        } else {
+            "Active Mode: Full 3D Elevation Heightmap"
+        };
+        ui.label(RichText::new(mode_str).color(Color32::from_rgb(225, 210, 145)));
+        if world.terrain.two_tone_mode && ui.button("Convert Two-Tone → Sculptable Heightmap").clicked() {
+            world.push_undo_snapshot();
+            world.terrain.two_tone_mode = false;
+            apply_shoreline_modifiers_to_elevation(
+                &world.mesh,
+                &world.planet,
+                &mut world.terrain,
+                world.coastline_opts.shoreline_zone_km,
+            );
+            world.resegment_and_mark_dirty();
+            *action = WorkbenchAction::SetStatus(
+                "Converted Two-Tone map into sculptable elevation field".to_owned(),
+                false,
+            );
+        }
+    });
+
+    collapsible_section(
+        ui,
+        "terrain_relief_synth_sec",
+        "Non-Tectonic Terrain Synthesis & Relief Biome Masks",
+        true,
+        |ui| {
+            ui.label(
+                RichText::new("Generate custom terrain directly on any Two-Tone landmass mask — automatically OR guided by painted height-biome masks (Mountains, Cliffs, Highlands, Lowlands, Hills, Flatlands, Rifts, Ridges, Trenches) — and optionally infer tectonics backwards!")
+                    .size(11.0)
+                    .color(Color32::from_rgb(154, 180, 210)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("🎨 Paint Relief Masks").clicked() {
+                    world.brush.kind = BrushKind::PaintReliefMask;
+                    world.overlay = MapOverlay::ReliefMasks;
+                    world.mark_dirty();
+                }
+                if ui.button("Clear Relief Masks").clicked() {
+                    world.push_undo_snapshot();
+                    world.terrain.ensure_relief_mask_len();
+                    world.terrain.relief_mask.fill(TerrainRegionKind::Auto);
+                    world.mark_dirty();
+                }
+            });
+            draw_relief_synth_controls(ui, &mut world.relief_synth_cfg, "wb_rel");
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("✦  Synthesize Geological Terrain (from Masks)")
+                            .strong()
+                            .color(Color32::from_rgb(245, 252, 255)),
+                    )
+                    .min_size(Vec2::new(full_w, 28.0))
+                    .fill(Color32::from_rgb(42, 102, 76)),
+                )
+                .clicked()
+            {
+                world.push_undo_snapshot();
+                synthesize_nontectonic_terrain_from_masks(
+                    &world.mesh,
+                    &world.planet,
+                    &mut world.terrain,
+                    &world.relief_synth_cfg,
+                );
+                world.overlay = MapOverlay::Elevation;
+                world.resegment_and_mark_dirty();
+                *action = WorkbenchAction::SetStatus(
+                    "Synthesized non-tectonic elevation from Two-Tone mask & painted relief bands!"
+                        .to_owned(),
+                    false,
+                );
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("↺  Infer Backward Tectonics from Relief Masks").strong())
+                        .min_size(Vec2::new(full_w, 26.0))
+                        .fill(Color32::from_rgb(76, 56, 114)),
+                )
+                .clicked()
+            {
+                world.push_undo_snapshot();
+                world.tectonic_playing = false;
+                let tec = infer_tectonics_from_relief_masks(
+                    &world.mesh,
+                    &world.planet,
+                    &mut world.terrain,
+                    world.plate_gen_cfg.clone(),
+                );
+                let n_p = tec.plates.len();
+                world.tectonics = Some(tec);
+                world.selected_plate_id = None;
+                world.overlay = MapOverlay::TectonicPlates;
+                world.mark_dirty();
+                *action = WorkbenchAction::SetStatus(
+                    format!("Inferred {n_p} tectonic plates backwards from painted relief masks!"),
+                    false,
+                );
+            }
+        },
+    );
+
+    collapsible_section(
+        ui,
+        "terrain_coastline_sec",
+        "Coastline Naturalizer & Shoreline Relief",
+        false,
+        |ui| {
+            ui.checkbox(
+                &mut world.coastline_opts.macro_smooth_enabled,
+                "Macro Coastline Smoothing (fix blocky strokes)",
+            );
+            if world.coastline_opts.macro_smooth_enabled {
+                ui.add(
+                    egui::Slider::new(&mut world.coastline_opts.macro_smooth_iterations, 1..=16)
+                        .text("Passes"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut world.coastline_opts.macro_smooth_strength, 0.1..=1.0)
+                        .text("Strength"),
+                );
+            }
+
+            ui.checkbox(
+                &mut world.coastline_opts.fractal_detail_enabled,
+                "Scale-Aware Fractal Bays & Headlands",
+            );
+            if world.coastline_opts.fractal_detail_enabled {
+                ui.add(
+                    egui::Slider::new(&mut world.coastline_opts.fractal_amplitude, 0.05..=1.0)
+                        .text("Fractal Detail"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Fractal Seed:");
+                    ui.add(egui::DragValue::new(&mut world.coastline_opts.fractal_seed));
+                });
+            }
+
+            ui.checkbox(
+                &mut world.coastline_opts.apply_shoreline_relief,
+                "Sculpt Painted Shoreline Modifiers",
+            );
+            if world.coastline_opts.apply_shoreline_relief {
+                ui.add(
+                    egui::Slider::new(&mut world.coastline_opts.shoreline_zone_km, 40.0..=800.0)
+                        .text("Coast Zone km"),
+                );
+            }
+
+            ui.add_space(4.0);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Apply Coastline Processing Pass").strong())
+                        .min_size(Vec2::new(full_w, 26.0))
+                        .fill(Color32::from_rgb(42, 92, 86)),
+                )
+                .clicked()
+            {
+                world.push_undo_snapshot();
+                apply_coastline_processing(
+                    &world.mesh,
+                    &world.planet,
+                    &mut world.terrain,
+                    &world.coastline_opts,
+                );
+                world.mark_dirty();
+                *action = WorkbenchAction::SetStatus(
+                    "Applied coastline smoothing, fractal detail & shoreline relief".to_owned(),
+                    false,
+                );
+            }
+        },
+    );
+
+    collapsible_section(
+        ui,
+        "terrain_landmasses_sec",
+        "Landmasses & Continent Segmentation",
+        false,
+        |ui| {
+            draw_landmasses_tab(ui, world);
+        },
+    );
 }
 
 fn draw_landmasses_tab(ui: &mut egui::Ui, world: &mut WorldState) {
@@ -7805,6 +8367,22 @@ fn draw_import_export_tab(
                 .speed(0.1),
         );
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled(
+            world.geology.is_some(),
+            egui::Checkbox::new(
+                &mut world.awx_export_opts.include_geology,
+                "Include Geology & Minerals (all 15 + districts)",
+            ),
+        );
+        ui.add_enabled(
+            world.food.is_some(),
+            egui::Checkbox::new(
+                &mut world.awx_export_opts.include_food,
+                "Include Soils, Food & Population",
+            ),
+        );
+    });
     let has_clim = world.climate.is_some();
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -7830,6 +8408,8 @@ fn draw_import_export_tab(
                     let hy_c = world.hydrology.clone();
                     let cr_c = world.cryosphere.clone();
                     let bm_c = world.biome_map.clone();
+                    let geo_c = world.geology.clone();
+                    let food_c = world.food.clone();
                     let opts_c = world.awx_export_opts.clone();
                     *action = WorkbenchAction::RunIoJob(
                         "Exporting Equirectangular Weather (.awx)...".to_owned(),
@@ -7845,6 +8425,8 @@ fn draw_import_export_tab(
                                 hy_c.as_ref(),
                                 cr_c.as_ref(),
                                 bm_c.as_ref(),
+                                geo_c.as_ref(),
+                                food_c.as_ref(),
                                 &opts_c,
                             )?;
                             Ok(IoJobResult::Message {
@@ -7882,6 +8464,8 @@ fn draw_import_export_tab(
                     let hy_c = world.hydrology.clone();
                     let cr_c = world.cryosphere.clone();
                     let bm_c = world.biome_map.clone();
+                    let geo_c = world.geology.clone();
+                    let food_c = world.food.clone();
                     let opts_c = world.awx_export_opts.clone();
                     *action = WorkbenchAction::RunIoJob(
                         "Exporting Geodesic Weather (.awxm)...".to_owned(),
@@ -7897,6 +8481,8 @@ fn draw_import_export_tab(
                                 hy_c.as_ref(),
                                 cr_c.as_ref(),
                                 bm_c.as_ref(),
+                                geo_c.as_ref(),
+                                food_c.as_ref(),
                                 &opts_c,
                             )?;
                             Ok(IoJobResult::Message {
@@ -7910,328 +8496,7 @@ fn draw_import_export_tab(
         }
     });
 
-    // Milestone 6: Live Weather Sandbox & `.awx` / `.awxm` Archive Tester
-    ui.add_space(10.0);
-    ui.separator();
-    ui.label(
-        RichText::new("Live Weather Sandbox & .awx / .awxm Tester")
-            .strong()
-            .size(12.5)
-            .color(Color32::from_rgb(124, 244, 198)),
-    );
-    ui.label(
-        RichText::new("Load any exported .awx or .awxm file (or use your active climate sim) to preview real-time AWX radar fronts, diurnal heat waves, gusts, and station forecasts.")
-            .size(10.5)
-            .color(Color32::from_rgb(154, 178, 206)),
-    );
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(
-                egui::Button::new(RichText::new("📂 Load & Test .awx / .awxm").strong())
-                    .fill(Color32::from_rgb(34, 96, 86)),
-            )
-            .clicked()
-        {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Astride Weather Exchange (.awx, .awxm)", &["awx", "awxm"])
-                .pick_file()
-            {
-                match AwxWeatherRuntime::load(&path) {
-                    Ok(rt) => {
-                        let start_d = rt.manifest.sim_start_day;
-                        let name = rt.manifest.planet_name.clone();
-                        let frames = rt.manifest.keyframe_sim_days.len();
-                        world.live_awx_runtime = Some(Arc::new(rt));
-                        world.live_awx_path = Some(path.clone());
-                        world.live_awx_sim_day = start_d;
-                        world.reset_live_storm_cache();
-                        world.overlay = MapOverlay::LiveWeatherAwx;
-                        world.mark_dirty();
-                        *action = WorkbenchAction::SetStatus(
-                            format!("Loaded AWX archive '{name}' ({frames} frames) into Live Weather Sandbox"),
-                            false,
-                        );
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
-            }
-        }
-        if world.live_awx_runtime.is_some() && ui.button("Unload File").clicked() {
-            world.live_awx_runtime = None;
-            world.live_awx_path = None;
-            world.reset_live_storm_cache();
-            world.mark_dirty();
-            *action = WorkbenchAction::SetStatus("Switched Live Weather Sandbox back to active simulation".to_owned(), false);
-        }
-    });
-
-    if let Some(ref rt) = world.live_awx_runtime {
-        let m = &rt.manifest;
-        let grid_str = match m.grid {
-            AwxGridSpec::Equirectangular { width, height } => format!("AWX1 Equirect {width}×{height}"),
-            AwxGridSpec::GeodesicMesh { level, cell_count } => format!("AWXM Geodesic L{level} ({cell_count} cells)"),
-        };
-        egui::Frame::NONE
-            .fill(Color32::from_rgb(16, 28, 36))
-            .corner_radius(CornerRadius::same(5))
-            .inner_margin(egui::Margin::same(6))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 98, 92)))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!("📦 {}  •  {grid_str}", m.planet_name))
-                        .strong()
-                        .size(11.5)
-                        .color(Color32::from_rgb(154, 246, 214)),
-                );
-                if let Some(ref p) = world.live_awx_path {
-                    if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                        ui.label(RichText::new(fname).monospace().size(10.0).color(Color32::from_rgb(142, 174, 198)));
-                    }
-                }
-                ui.label(
-                    RichText::new(format!(
-                        "D={:.0} km • g={:.2} m/s² • Day {:.1}h • Yr {:.1}d • {} frames\nMean Air {:+.1}°C • SST {:+.1}°C • Precip {:.0} mm/yr\nForcings: {} drafts, {} jets, {} swirls, {} thermal",
-                        m.diameter_km,
-                        m.gravity_ms2,
-                        m.day_length_hours,
-                        m.year_length_earth_days,
-                        m.keyframe_sim_days.len(),
-                        m.global_mean_temp_c,
-                        m.global_mean_sst_c,
-                        m.global_mean_precip_mm_yr,
-                        m.forcing_recipes.vertical_zones.len(),
-                        m.forcing_recipes.jet_streams.len(),
-                        m.forcing_recipes.swirl_vortices.len(),
-                        m.forcing_recipes.temp_sources.len(),
-                    ))
-                    .size(10.5)
-                    .color(Color32::from_rgb(198, 224, 238)),
-                );
-            });
-    }
-
-    let can_live = world.live_awx_runtime.is_some() || world.climate.is_some();
-    if can_live {
-        let day_h = world
-            .live_awx_runtime
-            .as_ref()
-            .map(|r| r.manifest.day_length_hours)
-            .unwrap_or(world.planet.day_length_hours)
-            .max(1.0);
-        let yr_days = world
-            .live_awx_runtime
-            .as_ref()
-            .map(|r| r.manifest.year_length_earth_days)
-            .unwrap_or(world.planet.year_length_earth_days)
-            .max(1.0);
-
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            let play_lbl = if world.live_awx_playing {
-                "⏸ Pause Live Clock"
-            } else {
-                "▶ Play Live Clock"
-            };
-            if ui.toggle_value(&mut world.live_awx_playing, play_lbl).clicked()
-                && world.live_awx_playing
-            {
-                world.weather_playing = false;
-                world.orbit_playing = false;
-                world.overlay = MapOverlay::LiveWeatherAwx;
-                world.mark_dirty();
-            }
-            if ui.button("👁 View Live Map").clicked() {
-                world.overlay = MapOverlay::LiveWeatherAwx;
-                world.mark_dirty();
-            }
-            if ui.button("🎲 Re-Roll Seed").clicked() {
-                world.live_weather_seed = world.live_weather_seed.wrapping_add(137);
-                world.mark_dirty();
-            }
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            for m in LiveAwxMapMode::ALL {
-                if ui
-                    .selectable_value(&mut world.live_awx_mode, m, m.label())
-                    .changed()
-                {
-                    world.overlay = MapOverlay::LiveWeatherAwx;
-                    world.mark_dirty();
-                }
-            }
-        });
-
-        ui.add(
-            egui::Slider::new(&mut world.live_awx_speed_hrs_per_sec, 0.5..=48.0)
-                .logarithmic(true)
-                .text("Clock Speed (hr/s)"),
-        );
-        if ui
-            .add(egui::Slider::new(&mut world.live_awx_sim_day, 0.0..=yr_days).text("Live Day"))
-            .changed()
-        {
-            world.preview_year_frac = (world.live_awx_sim_day / yr_days).rem_euclid(1.0);
-            world.mark_dirty();
-        }
-        let mut utc_hr = world.preview_day_frac * day_h;
-        if ui
-            .add(egui::Slider::new(&mut utc_hr, 0.0..=day_h).text("UTC Hour"))
-            .changed()
-        {
-            world.preview_day_frac = (utc_hr / day_h).rem_euclid(1.0);
-            world.mark_dirty();
-        }
-        if world.live_awx_runtime.is_none() {
-            if ui
-                .add(
-                    egui::Slider::new(&mut world.awx_export_opts.markov_params.storm_activity, 0.0..=2.0)
-                        .text("Storm & Merger Activity"),
-                )
-                .on_hover_text("Controls dynamic Tropical Cyclone, Frontal Cyclone & Fujiwhara storm merger intensity")
-                .changed()
-            {
-                world.mark_dirty();
-            }
-        }
-        ui.checkbox(&mut world.show_live_storm_markers, "Show Storm Tracks & Merger Badges on Map");
-
-        // Active Storms & Fujiwhara Mergers Tracker (click any storm to jump Point Info right to its eye!)
-        world.refresh_live_storm_snapshot();
-        let storm_snap = world.live_storm_snapshot.clone();
-        if !storm_snap.storms.is_empty() {
-            let n_trop = storm_snap
-                .storms
-                .iter()
-                .filter(|s| s.kind == AwxStormKind::TropicalCyclone)
-                .count();
-            let n_ext = storm_snap
-                .storms
-                .iter()
-                .filter(|s| s.kind == AwxStormKind::ExtratropicalCyclone)
-                .count();
-            let n_merged = storm_snap.storms.iter().filter(|s| s.merge_count > 0).count();
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "Active Cyclones & Merging Storms ({} total • {} Trop • {} Frontal • {} Merged):",
-                    storm_snap.storms.len(),
-                    n_trop,
-                    n_ext,
-                    n_merged
-                ))
-                .strong()
-                .size(11.0)
-                .color(Color32::from_rgb(252, 206, 128)),
-            );
-            let mut jump_storm: Option<DVec3> = None;
-            for st in storm_snap.storms.iter().take(10) {
-                let m_tag = if st.merge_count > 0 {
-                    format!(" [×{}]", st.merge_count + 1)
-                } else {
-                    String::new()
-                };
-                let row = format!(
-                    "{} {:<14} {:4.0}hPa {:4.0}m/s {:+4.0}°,{:+5.0}°{}",
-                    st.kind.short_icon(),
-                    st.name,
-                    st.central_pressure_hpa,
-                    st.max_wind_ms,
-                    st.lat_deg,
-                    st.lon_deg,
-                    m_tag
-                );
-                let col = if st.merge_count > 0 {
-                    Color32::from_rgb(255, 224, 130)
-                } else if st.kind == AwxStormKind::TropicalCyclone {
-                    Color32::from_rgb(255, 162, 132)
-                } else {
-                    Color32::from_rgb(172, 220, 255)
-                };
-                if ui
-                    .selectable_label(false, RichText::new(row).monospace().size(10.0).color(col))
-                    .on_hover_text(format!(
-                        "{} • Radius {:.0} km • Age {:.1}d • Click to inspect",
-                        st.category_label(),
-                        st.radius_km,
-                        st.age_days
-                    ))
-                    .clicked()
-                {
-                    jump_storm = Some(st.unit);
-                }
-            }
-            if let Some(u) = jump_storm {
-                world.inspected_unit = Some(u);
-                world.overlay = MapOverlay::LiveWeatherAwx;
-                world.active_tab = InspectorTab::PointInfo;
-                world.mark_dirty();
-            }
-        }
-
-        // All-Stations Live Weather Board (click any station to jump Point Info straight to it!)
-        if !world.stations.is_empty() {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Live Station Weather Board (click to inspect):")
-                    .strong()
-                    .size(11.0)
-                    .color(Color32::from_rgb(164, 206, 240)),
-            );
-            let rt_opt = world.live_awx_runtime.clone();
-            let clim_opt = world.climate.clone();
-            let cur_day = world.live_awx_sim_day;
-            let utc_now = world.preview_day_frac * day_h;
-            let seed = world.live_weather_seed;
-            let mut jump_to: Option<DVec3> = None;
-
-            for st in &world.stations {
-                let (lat_deg, lon_deg) = st.lat_lon_deg();
-                let local_hr = (utc_now + (lon_deg / 360.0) * day_h).rem_euclid(day_h);
-                let w = if let Some(ref rt) = rt_opt {
-                    rt.sample_live_weather_with_storms(
-                        Some(&storm_snap),
-                        lat_deg,
-                        lon_deg,
-                        cur_day,
-                        local_hr,
-                        seed,
-                    )
-                } else if let Some(ref c) = clim_opt {
-                    AwxWeatherRuntime::sample_live_from_annual_with_storms(
-                        &world.planet,
-                        c,
-                        &world.climate_cfg,
-                        &world.awx_export_opts.markov_params,
-                        Some(&storm_snap),
-                        lat_deg,
-                        lon_deg,
-                        cur_day,
-                        local_hr,
-                        seed,
-                    )
-                } else {
-                    continue;
-                };
-                let short_name = st.name.split(" (").next().unwrap_or(&st.name);
-                let row_txt = format!(
-                    "{} {:<12} {:+5.1}°C  {:4.1}m/s  {:.1}mm/h  {}",
-                    w.icon, short_name, w.temp_c, w.wind_speed_ms, w.precip_mm_hr, w.condition
-                );
-                if ui
-                    .selectable_label(false, RichText::new(row_txt).monospace().size(10.0))
-                    .clicked()
-                {
-                    jump_to = Some(st.pos_unit);
-                }
-            }
-            if let Some(u) = jump_to {
-                world.inspected_unit = Some(u);
-                world.active_tab = InspectorTab::PointInfo;
-            }
-        }
-    }
-
+    // Live Weather Sandbox moved to standalone Tab `8. Live Weather`
     // Milestone 6: Vector Maps (SVG & GeoJSON) + Planetary Almanac JSON & Weather Stations CSV
     ui.add_space(10.0);
     ui.separator();
@@ -8386,6 +8651,1112 @@ fn draw_import_export_tab(
                             clear_world_unsaved: false,
                         })
                     }),
+                );
+            }
+        }
+    });
+
+    // Milestone 7: Surface Geology, Deposits & Food / Habitability Exports + Folder Packs
+    ui.add_space(10.0);
+    ui.separator();
+    ui.label(
+        RichText::new("Geology, Minerals & Food Exports (Single Asset & Folder Packs)")
+            .strong()
+            .size(12.5)
+            .color(Color32::from_rgb(174, 232, 198)),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Single-Map Style:").size(11.0));
+        ui.selectable_value(
+            &mut world.export_map_style,
+            MapExportStyle::ColoredVisual,
+            "Colored Visual (RGB)",
+        );
+        ui.selectable_value(
+            &mut world.export_map_style,
+            MapExportStyle::RawDataMask,
+            "Raw Data Mask (8-bit)",
+        );
+    });
+
+    let has_geo = world.geology.is_some();
+    let has_food = world.food.as_ref().is_some_and(|f| f.is_water_world);
+
+    match world.export_map_style {
+        MapExportStyle::ColoredVisual => {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(has_geo, egui::Button::new("Geology Rocks PNG"))
+                    .clicked()
+                {
+                    if let Some(ref geo) = world.geology {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("planet_geology.png")
+                            .add_filter("PNG", &["png"])
+                            .save_file()
+                        {
+                            let mesh_c = world.mesh.clone();
+                            let terrain_c = world.terrain.clone();
+                            let geo_c = geo.clone();
+                            let res_c = world.aux_export_res;
+                            *action = WorkbenchAction::RunIoJob(
+                                "Exporting Surface Geology PNG...".to_owned(),
+                                Box::new(move || {
+                                    export_geology_png(&path, &mesh_c, &terrain_c, &geo_c, res_c)?;
+                                    Ok(IoJobResult::Message {
+                                        msg: format!("Exported surface geology to '{}'", path.display()),
+                                        clear_world_unsaved: false,
+                                    })
+                                }),
+                            );
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(has_geo, egui::Button::new("Resources PNG (Active View)"))
+                    .clicked()
+                {
+                    if let Some(ref geo) = world.geology {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("planet_resources.png")
+                            .add_filter("PNG", &["png"])
+                            .save_file()
+                        {
+                            let mesh_c = world.mesh.clone();
+                            let terrain_c = world.terrain.clone();
+                            let geo_c = geo.clone();
+                            let mode_c = world.resource_view_mode;
+                            let res_c = world.aux_export_res;
+                            *action = WorkbenchAction::RunIoJob(
+                                "Exporting Mineral Resources PNG...".to_owned(),
+                                Box::new(move || {
+                                    export_resources_png(
+                                        &path, &mesh_c, &terrain_c, &geo_c, mode_c, res_c,
+                                    )?;
+                                    Ok(IoJobResult::Message {
+                                        msg: format!("Exported mineral resources to '{}'", path.display()),
+                                        clear_world_unsaved: false,
+                                    })
+                                }),
+                            );
+                        }
+                    }
+                }
+                for (btn_lbl, fname, layer) in [
+                    ("Soil PNG", "planet_soil.png", FoodExportLayer::SoilFertility),
+                    ("Farmland PNG", "planet_farmland.png", FoodExportLayer::Farmland),
+                    ("Staples PNG", "planet_staples.png", FoodExportLayer::Staples),
+                    ("Lifestyles PNG", "planet_lifestyles.png", FoodExportLayer::Lifestyles),
+                    ("Population PNG", "planet_population.png", FoodExportLayer::Population),
+                ] {
+                    if ui.add_enabled(has_food, egui::Button::new(btn_lbl)).clicked() {
+                        if let Some(ref fd) = world.food {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name(fname)
+                                .add_filter("PNG", &["png"])
+                                .save_file()
+                            {
+                                let mesh_c = world.mesh.clone();
+                                let terrain_c = world.terrain.clone();
+                                let fd_c = fd.clone();
+                                let res_c = world.aux_export_res;
+                                *action = WorkbenchAction::RunIoJob(
+                                    format!("Exporting {btn_lbl}..."),
+                                    Box::new(move || {
+                                        export_food_map_png(
+                                            &path, &mesh_c, &terrain_c, &fd_c, layer, res_c,
+                                        )?;
+                                        Ok(IoJobResult::Message {
+                                            msg: format!("Exported {btn_lbl} to '{}'", path.display()),
+                                            clear_world_unsaved: false,
+                                        })
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        MapExportStyle::RawDataMask => {
+            ui.label(
+                RichText::new("8-bit grayscale maps for shaders & engines (categorical IDs or 0–255 normalized values).")
+                    .size(10.0)
+                    .color(Color32::from_rgb(154, 178, 206)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, layer) in [
+                    ("Rock ID", GeologyMaskLayer::RockClassId),
+                    ("Hardness", GeologyMaskLayer::RockHardness),
+                    ("Solubility", GeologyMaskLayer::RockSolubility),
+                    ("Bronze Pot.", GeologyMaskLayer::BronzePotential),
+                    ("Iron Pot.", GeologyMaskLayer::IronPotential),
+                    ("Fuel Pot.", GeologyMaskLayer::FuelPotential),
+                ] {
+                    if ui.add_enabled(has_geo, egui::Button::new(lbl)).clicked() {
+                        if let Some(ref geo) = world.geology {
+                            let fname = format!("{}.png", layer.file_stem());
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name(&fname)
+                                .add_filter("8-bit Grayscale PNG", &["png"])
+                                .save_file()
+                            {
+                                let mesh_c = world.mesh.clone();
+                                let geo_c = geo.clone();
+                                let res_c = world.aux_export_res;
+                                *action = WorkbenchAction::RunIoJob(
+                                    format!("Exporting {lbl} Mask..."),
+                                    Box::new(move || {
+                                        export_geology_mask_png(&path, &mesh_c, &geo_c, layer, res_c)?;
+                                        Ok(IoJobResult::Message {
+                                            msg: format!("Exported {lbl} mask to '{}'", path.display()),
+                                            clear_world_unsaved: false,
+                                        })
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("export_single_res_mask_cb")
+                    .selected_text(world.export_single_resource.label())
+                    .show_ui(ui, |ui| {
+                        for rk in ResourceKind::ALL {
+                            ui.selectable_value(&mut world.export_single_resource, rk, rk.label());
+                        }
+                    });
+                if ui
+                    .add_enabled(has_geo, egui::Button::new("Export Resource Mask"))
+                    .clicked()
+                {
+                    if let Some(ref geo) = world.geology {
+                        let layer = GeologyMaskLayer::SingleResource(world.export_single_resource);
+                        let fname = format!("{}.png", layer.file_stem());
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name(&fname)
+                            .add_filter("8-bit Grayscale PNG", &["png"])
+                            .save_file()
+                        {
+                            let mesh_c = world.mesh.clone();
+                            let geo_c = geo.clone();
+                            let res_c = world.aux_export_res;
+                            *action = WorkbenchAction::RunIoJob(
+                                format!("Exporting {} Mask...", world.export_single_resource.label()),
+                                Box::new(move || {
+                                    export_geology_mask_png(&path, &mesh_c, &geo_c, layer, res_c)?;
+                                    Ok(IoJobResult::Message {
+                                        msg: format!("Exported resource mask to '{}'", path.display()),
+                                        clear_world_unsaved: false,
+                                    })
+                                }),
+                            );
+                        }
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, layer) in [
+                    ("Soil ID", FoodMaskLayer::SoilKindId),
+                    ("Soil Fert.", FoodMaskLayer::SoilFertility),
+                    ("Farmland", FoodMaskLayer::FarmlandSuitability),
+                    ("Grow Mo.", FoodMaskLayer::GrowingMonths),
+                    ("Harvests", FoodMaskLayer::HarvestsPerYear),
+                    ("Staple ID", FoodMaskLayer::StapleKindId),
+                    ("Lifestyle ID", FoodMaskLayer::LifestyleKindId),
+                    ("Pop. (Log)", FoodMaskLayer::PopulationDensityLog),
+                ] {
+                    if ui.add_enabled(has_food, egui::Button::new(lbl)).clicked() {
+                        if let Some(ref fd) = world.food {
+                            let fname = format!("{}.png", layer.file_stem());
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name(&fname)
+                                .add_filter("8-bit Grayscale PNG", &["png"])
+                                .save_file()
+                            {
+                                let mesh_c = world.mesh.clone();
+                                let terrain_c = world.terrain.clone();
+                                let fd_c = fd.clone();
+                                let res_c = world.aux_export_res;
+                                *action = WorkbenchAction::RunIoJob(
+                                    format!("Exporting {lbl} Mask..."),
+                                    Box::new(move || {
+                                        export_food_mask_png(
+                                            &path, &mesh_c, &terrain_c, &fd_c, layer, res_c,
+                                        )?;
+                                        Ok(IoJobResult::Message {
+                                            msg: format!("Exported {lbl} mask to '{}'", path.display()),
+                                            clear_world_unsaved: false,
+                                        })
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(has_geo, egui::Button::new("Districts CSV"))
+            .clicked()
+        {
+            if let Some(ref geo) = world.geology {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("mineral_districts.csv")
+                    .add_filter("CSV", &["csv"])
+                    .save_file()
+                {
+                    let geo_c = geo.clone();
+                    *action = WorkbenchAction::RunIoJob(
+                        "Exporting Mineral Districts CSV...".to_owned(),
+                        Box::new(move || {
+                            export_mineral_districts_csv(&path, &geo_c)?;
+                            Ok(IoJobResult::Message {
+                                msg: format!(
+                                    "Exported mineral districts CSV to '{}'",
+                                    path.display()
+                                ),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
+                }
+            }
+        }
+        if ui
+            .add_enabled(has_geo, egui::Button::new("Districts GeoJSON"))
+            .clicked()
+        {
+            if let Some(ref geo) = world.geology {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("mineral_districts.geojson")
+                    .add_filter("GeoJSON", &["geojson", "json"])
+                    .save_file()
+                {
+                    let geo_c = geo.clone();
+                    *action = WorkbenchAction::RunIoJob(
+                        "Exporting Mineral Districts GeoJSON...".to_owned(),
+                        Box::new(move || {
+                            export_mineral_districts_geojson(&path, &geo_c)?;
+                            Ok(IoJobResult::Message {
+                                msg: format!(
+                                    "Exported mineral districts GeoJSON to '{}'",
+                                    path.display()
+                                ),
+                                clear_world_unsaved: false,
+                            })
+                        }),
+                    );
+                }
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(18, 28, 34))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(7))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(48, 92, 86)))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("📦 One-Click Folder Pack Exports")
+                    .strong()
+                    .size(11.5)
+                    .color(Color32::from_rgb(154, 242, 206)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut world.pack_include_colored, "Colored Visual PNGs");
+                ui.checkbox(
+                    &mut world.pack_include_masks,
+                    "Raw 8-bit Masks (incl. all 15 resources)",
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        (has_geo || has_food)
+                            && (world.pack_include_colored || world.pack_include_masks),
+                        egui::Button::new(RichText::new("Export Geology & Food Pack...").strong())
+                            .fill(Color32::from_rgb(38, 102, 78)),
+                    )
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        let mesh_c = world.mesh.clone();
+                        let terrain_c = world.terrain.clone();
+                        let geo_c = world.geology.clone();
+                        let fd_c = world.food.clone();
+                        let res_c = world.aux_export_res;
+                        let inc_col = world.pack_include_colored;
+                        let inc_msk = world.pack_include_masks;
+                        *action = WorkbenchAction::RunIoJob(
+                            "Exporting Geology & Food Folder Pack...".to_owned(),
+                            Box::new(move || {
+                                let count = export_geology_food_pack(
+                                    &dir,
+                                    &mesh_c,
+                                    &terrain_c,
+                                    geo_c.as_ref(),
+                                    fd_c.as_ref(),
+                                    res_c,
+                                    inc_col,
+                                    inc_msk,
+                                )?;
+                                Ok(IoJobResult::Message {
+                                    msg: format!(
+                                        "Exported Geology & Food Pack ({count} files) to '{}'",
+                                        dir.display()
+                                    ),
+                                    clear_world_unsaved: false,
+                                })
+                            }),
+                        );
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("🌍 Export Full World Pack...").strong())
+                            .fill(Color32::from_rgb(44, 84, 126)),
+                    )
+                    .clicked()
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        let mesh_c = world.mesh.clone();
+                        let planet_c = world.planet.clone();
+                        let terrain_c = world.terrain.clone();
+                        let hy_c = world.hydrology.clone();
+                        let cr_c = world.cryosphere.clone();
+                        let bm_c = world.biome_map.clone();
+                        let custom_b = world.climate_cfg.custom_biomes.clone();
+                        let pal_c = world.biome_palette;
+                        let geo_c = world.geology.clone();
+                        let fd_c = world.food.clone();
+                        let res_c = world.aux_export_res;
+                        let inc_col = world.pack_include_colored;
+                        let inc_msk = world.pack_include_masks;
+                        *action = WorkbenchAction::RunIoJob(
+                            "Exporting Full World Map Pack...".to_owned(),
+                            Box::new(move || {
+                                let count = export_full_world_pack(
+                                    &dir,
+                                    &mesh_c,
+                                    &planet_c,
+                                    &terrain_c,
+                                    hy_c.as_ref(),
+                                    cr_c.as_ref(),
+                                    bm_c.as_ref(),
+                                    &custom_b,
+                                    pal_c,
+                                    geo_c.as_ref(),
+                                    fd_c.as_ref(),
+                                    res_c,
+                                    inc_col,
+                                    inc_msk,
+                                )?;
+                                Ok(IoJobResult::Message {
+                                    msg: format!(
+                                        "Exported Full World Pack ({count} files) to '{}'",
+                                        dir.display()
+                                    ),
+                                    clear_world_unsaved: false,
+                                })
+                            }),
+                        );
+                    }
+                }
+            });
+        });
+}
+
+fn draw_live_weather_tab(
+    ui: &mut egui::Ui,
+    world: &mut WorldState,
+    action: &mut WorkbenchAction,
+) {
+    info_section(ui, "LIVE WEATHER SANDBOX & .AWX / .AWXM ARCHIVE TESTER", |ui| {
+        ui.label(
+            RichText::new("Load any exported .awx or .awxm file (or use your active climate sim) to preview real-time AWX radar fronts, diurnal heat waves, merging cyclones, gusts, and station forecasts.")
+                .size(10.5)
+                .color(Color32::from_rgb(154, 178, 206)),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("📂 Load & Test .awx / .awxm").strong())
+                        .fill(Color32::from_rgb(34, 96, 86)),
+                )
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Astride Weather Exchange (.awx, .awxm)", &["awx", "awxm"])
+                    .pick_file()
+                {
+                    match AwxWeatherRuntime::load(&path) {
+                        Ok(rt) => {
+                            let start_d = rt.manifest.sim_start_day;
+                            let name = rt.manifest.planet_name.clone();
+                            let frames = rt.manifest.keyframe_sim_days.len();
+                            world.live_awx_runtime = Some(Arc::new(rt));
+                            world.live_awx_path = Some(path.clone());
+                            world.live_awx_sim_day = start_d;
+                            world.reset_live_storm_cache();
+                            world.overlay = MapOverlay::LiveWeatherAwx;
+                            world.mark_dirty();
+                            *action = WorkbenchAction::SetStatus(
+                                format!("Loaded AWX archive '{name}' ({frames} frames) into Live Weather Sandbox"),
+                                false,
+                            );
+                        }
+                        Err(e) => *action = WorkbenchAction::SetStatus(e, true),
+                    }
+                }
+            }
+            if world.live_awx_runtime.is_some() && ui.button("Unload File").clicked() {
+                world.live_awx_runtime = None;
+                world.live_awx_path = None;
+                world.reset_live_storm_cache();
+                world.mark_dirty();
+                *action = WorkbenchAction::SetStatus(
+                    "Switched Live Weather Sandbox back to active simulation".to_owned(),
+                    false,
+                );
+            }
+        });
+
+        if let Some(ref rt) = world.live_awx_runtime {
+            let m = &rt.manifest;
+            let grid_str = match m.grid {
+                AwxGridSpec::Equirectangular { width, height } => {
+                    format!("AWX1 Equirect {width}×{height}")
+                }
+                AwxGridSpec::GeodesicMesh { level, cell_count } => {
+                    format!("AWXM Geodesic L{level} ({cell_count} cells)")
+                }
+            };
+            ui.add_space(4.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(16, 28, 36))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(egui::Margin::same(6))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(46, 98, 92)))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("📦 {}  •  {grid_str}", m.planet_name))
+                            .strong()
+                            .size(11.5)
+                            .color(Color32::from_rgb(154, 246, 214)),
+                    );
+                    if let Some(ref p) = world.live_awx_path {
+                        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                            ui.label(
+                                RichText::new(fname)
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(142, 174, 198)),
+                            );
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "D={:.0} km • g={:.2} m/s² • Day {:.1}h • Yr {:.1}d • {} frames\nMean Air {:+.1}°C • SST {:+.1}°C • Precip {:.0} mm/yr\nForcings: {} drafts, {} jets, {} swirls, {} thermal\nOptional Layers: Geology={} ({} districts) • Food={}",
+                            m.diameter_km,
+                            m.gravity_ms2,
+                            m.day_length_hours,
+                            m.year_length_earth_days,
+                            m.keyframe_sim_days.len(),
+                            m.global_mean_temp_c,
+                            m.global_mean_sst_c,
+                            m.global_mean_precip_mm_yr,
+                            m.forcing_recipes.vertical_zones.len(),
+                            m.forcing_recipes.jet_streams.len(),
+                            m.forcing_recipes.swirl_vortices.len(),
+                            m.forcing_recipes.temp_sources.len(),
+                            if rt.has_geology() { "Yes" } else { "No" },
+                            m.mineral_districts.len(),
+                            if rt.has_food() { "Yes" } else { "No" },
+                        ))
+                        .size(10.5)
+                        .color(Color32::from_rgb(198, 224, 238)),
+                    );
+                });
+        }
+    });
+
+    let can_live = world.live_awx_runtime.is_some() || world.climate.is_some();
+    if !can_live {
+        info_section(ui, "LIVE WEATHER CONTROLS", |ui| {
+            ui.label(
+                RichText::new("Simulate Climate & Weather (Tab 5) or load an exported .awx / .awxm file above to drive Live Weather.")
+                    .size(11.0)
+                    .color(Color32::from_rgb(192, 208, 228)),
+            );
+            if ui.small_button("Go to 5. Climate & Weather →").clicked() {
+                world.active_tab = InspectorTab::Climate;
+            }
+        });
+        return;
+    }
+
+    let day_h = world
+        .live_awx_runtime
+        .as_ref()
+        .map(|r| r.manifest.day_length_hours)
+        .unwrap_or(world.planet.day_length_hours)
+        .max(1.0);
+    let yr_days = world
+        .live_awx_runtime
+        .as_ref()
+        .map(|r| r.manifest.year_length_earth_days)
+        .unwrap_or(world.planet.year_length_earth_days)
+        .max(1.0);
+
+    info_section(ui, "LIVE WEATHER CLOCK & RADAR MODES", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let play_lbl = if world.live_awx_playing {
+                "⏸ Pause Live Clock"
+            } else {
+                "▶ Play Live Clock"
+            };
+            if ui.toggle_value(&mut world.live_awx_playing, play_lbl).clicked()
+                && world.live_awx_playing
+            {
+                world.weather_playing = false;
+                world.orbit_playing = false;
+                world.overlay = MapOverlay::LiveWeatherAwx;
+                world.mark_dirty();
+            }
+            if ui.button("👁 View Live Map").clicked() {
+                world.overlay = MapOverlay::LiveWeatherAwx;
+                world.mark_dirty();
+            }
+            if ui.button("🎲 Re-Roll Seed").clicked() {
+                world.live_weather_seed = world.live_weather_seed.wrapping_add(137);
+                world.mark_dirty();
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            for m in LiveAwxMapMode::ALL {
+                if ui
+                    .selectable_value(&mut world.live_awx_mode, m, m.label())
+                    .changed()
+                {
+                    world.overlay = MapOverlay::LiveWeatherAwx;
+                    world.mark_dirty();
+                }
+            }
+        });
+
+        ui.add(
+            egui::Slider::new(&mut world.live_awx_speed_hrs_per_sec, 0.5..=48.0)
+                .logarithmic(true)
+                .text("Clock Speed (hr/s)"),
+        );
+        if ui
+            .add(egui::Slider::new(&mut world.live_awx_sim_day, 0.0..=yr_days).text("Live Day"))
+            .changed()
+        {
+            world.preview_year_frac = (world.live_awx_sim_day / yr_days).rem_euclid(1.0);
+            world.mark_dirty();
+        }
+        let mut utc_hr = world.preview_day_frac * day_h;
+        if ui
+            .add(egui::Slider::new(&mut utc_hr, 0.0..=day_h).text("UTC Hour"))
+            .changed()
+        {
+            world.preview_day_frac = (utc_hr / day_h).rem_euclid(1.0);
+            world.mark_dirty();
+        }
+        if world.live_awx_runtime.is_none() {
+            if ui
+                .add(
+                    egui::Slider::new(
+                        &mut world.awx_export_opts.markov_params.storm_activity,
+                        0.0..=2.0,
+                    )
+                    .text("Storm & Merger Activity"),
+                )
+                .on_hover_text(
+                    "Controls dynamic Tropical Cyclone, Frontal Cyclone & Fujiwhara storm merger intensity",
+                )
+                .changed()
+            {
+                world.mark_dirty();
+            }
+        }
+        ui.checkbox(
+            &mut world.show_live_storm_markers,
+            "Show Storm Tracks & Merger Badges on Map",
+        );
+    });
+
+    // Active Storms & Fujiwhara Mergers Tracker
+    world.refresh_live_storm_snapshot();
+    let storm_snap = world.live_storm_snapshot.clone();
+    if !storm_snap.storms.is_empty() {
+        info_section(ui, "ACTIVE CYCLONES & MERGING STORMS", |ui| {
+            let n_trop = storm_snap
+                .storms
+                .iter()
+                .filter(|s| s.kind == AwxStormKind::TropicalCyclone)
+                .count();
+            let n_ext = storm_snap
+                .storms
+                .iter()
+                .filter(|s| s.kind == AwxStormKind::ExtratropicalCyclone)
+                .count();
+            let n_merged = storm_snap.storms.iter().filter(|s| s.merge_count > 0).count();
+            ui.label(
+                RichText::new(format!(
+                    "{} total • {} Trop • {} Frontal • {} Merged (click to inspect):",
+                    storm_snap.storms.len(),
+                    n_trop,
+                    n_ext,
+                    n_merged
+                ))
+                .size(10.5)
+                .color(Color32::from_rgb(252, 206, 128)),
+            );
+            let mut jump_storm: Option<DVec3> = None;
+            for st in storm_snap.storms.iter().take(12) {
+                let m_tag = if st.merge_count > 0 {
+                    format!(" [×{}]", st.merge_count + 1)
+                } else {
+                    String::new()
+                };
+                let row = format!(
+                    "{} {:<14} {:4.0}hPa {:4.0}m/s {:+4.0}°,{:+5.0}°{}",
+                    st.kind.short_icon(),
+                    st.name,
+                    st.central_pressure_hpa,
+                    st.max_wind_ms,
+                    st.lat_deg,
+                    st.lon_deg,
+                    m_tag
+                );
+                let col = if st.merge_count > 0 {
+                    Color32::from_rgb(255, 224, 130)
+                } else if st.kind == AwxStormKind::TropicalCyclone {
+                    Color32::from_rgb(255, 162, 132)
+                } else {
+                    Color32::from_rgb(172, 220, 255)
+                };
+                if ui
+                    .selectable_label(false, RichText::new(row).monospace().size(10.0).color(col))
+                    .on_hover_text(format!(
+                        "{} • Radius {:.0} km • Age {:.1}d • Click to inspect",
+                        st.category_label(),
+                        st.radius_km,
+                        st.age_days
+                    ))
+                    .clicked()
+                {
+                    jump_storm = Some(st.unit);
+                }
+            }
+            if let Some(u) = jump_storm {
+                world.inspected_unit = Some(u);
+                world.overlay = MapOverlay::LiveWeatherAwx;
+                world.active_tab = InspectorTab::PointInfo;
+                world.mark_dirty();
+            }
+        });
+    }
+
+    if !world.stations.is_empty() {
+        info_section(ui, "LIVE STATION WEATHER BOARD", |ui| {
+            let rt_opt = world.live_awx_runtime.clone();
+            let clim_opt = world.climate.clone();
+            let cur_day = world.live_awx_sim_day;
+            let utc_now = world.preview_day_frac * day_h;
+            let seed = world.live_weather_seed;
+            let mut jump_to: Option<DVec3> = None;
+
+            for st in &world.stations {
+                let (lat_deg, lon_deg) = st.lat_lon_deg();
+                let local_hr = (utc_now + (lon_deg / 360.0) * day_h).rem_euclid(day_h);
+                let w = if let Some(ref rt) = rt_opt {
+                    rt.sample_live_weather_with_storms(
+                        Some(&storm_snap),
+                        lat_deg,
+                        lon_deg,
+                        cur_day,
+                        local_hr,
+                        seed,
+                    )
+                } else if let Some(ref c) = clim_opt {
+                    AwxWeatherRuntime::sample_live_from_annual_with_storms(
+                        &world.planet,
+                        c,
+                        &world.climate_cfg,
+                        &world.awx_export_opts.markov_params,
+                        Some(&storm_snap),
+                        lat_deg,
+                        lon_deg,
+                        cur_day,
+                        local_hr,
+                        seed,
+                    )
+                } else {
+                    continue;
+                };
+                let short_name = st.name.split(" (").next().unwrap_or(&st.name);
+                let row_txt = format!(
+                    "{} {:<12} {:+5.1}°C  {:4.1}m/s  {:.1}mm/h  {}",
+                    w.icon, short_name, w.temp_c, w.wind_speed_ms, w.precip_mm_hr, w.condition
+                );
+                if ui
+                    .selectable_label(false, RichText::new(row_txt).monospace().size(10.0))
+                    .clicked()
+                {
+                    jump_to = Some(st.pos_unit);
+                }
+            }
+            if let Some(u) = jump_to {
+                world.inspected_unit = Some(u);
+                world.active_tab = InspectorTab::PointInfo;
+            }
+        });
+    }
+}
+
+fn draw_geology_tab(
+    ui: &mut egui::Ui,
+    world: &mut WorldState,
+    action: &mut WorkbenchAction,
+) {
+    // ── 1. SURFACE GEOLOGY, COMPOSITION & RESOURCE DEPOSITS ──
+    info_section(ui, "SURFACE GEOLOGY & MINERAL DEPOSITS", |ui| {
+        let full_w = 0.0_f32;
+        ui.horizontal(|ui| {
+            ui.label("Seed:");
+            ui.add(egui::DragValue::new(&mut world.geology_cfg.seed));
+            if ui.small_button("🎲").clicked() {
+                world.geology_cfg.seed = world
+                    .geology_cfg
+                    .seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+            }
+        });
+        ui.add(
+            egui::Slider::new(&mut world.geology_cfg.deposit_richness_scale, 0.4..=2.0)
+                .text("Deposit Richness"),
+        );
+        ui.add(
+            egui::Slider::new(&mut world.geology_cfg.placer_reach_km, 15.0..=250.0)
+                .text("River Placer Reach (km)"),
+        );
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("⛰  Solve Surface Geology & Deposits")
+                        .strong()
+                        .color(Color32::from_rgb(245, 252, 255)),
+                )
+                .min_size(Vec2::new(full_w, 28.0))
+                .fill(Color32::from_rgb(56, 86, 128)),
+            )
+            .clicked()
+        {
+            let msg = world.run_geology_solver();
+            world.overlay = MapOverlay::SurfaceGeology;
+            *action = WorkbenchAction::SetStatus(msg, false);
+        }
+
+        ui.add_space(6.0);
+        ui.add(
+            egui::Slider::new(&mut world.geology_cfg.lithology_feedback_strength, 0.0..=1.5)
+                .text("Lithology Relief Strength"),
+        )
+        .on_hover_text(
+            "Hard rock (granite/basalt/sandstone) stands proud as ridges; soft shale & wet karst limestone erode deeper.",
+        );
+        if ui
+            .add(
+                egui::Button::new("⚡ Apply Lithology-to-Terrain Feedback (Undoable)")
+                    .min_size(Vec2::new(full_w, 24.0)),
+            )
+            .clicked()
+        {
+            match world.run_lithology_feedback() {
+                Ok(msg) => {
+                    world.overlay = MapOverlay::Elevation;
+                    *action = WorkbenchAction::SetStatus(msg, false);
+                }
+                Err(e) => *action = WorkbenchAction::SetStatus(e, true),
+            }
+        }
+
+        if world.geology.is_some() {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(world.overlay == MapOverlay::SurfaceGeology, "Bedrock Rocks")
+                    .clicked()
+                {
+                    world.overlay = MapOverlay::SurfaceGeology;
+                    world.mark_dirty();
+                }
+                if ui
+                    .selectable_label(
+                        world.overlay == MapOverlay::MineralResources,
+                        "Mineral Deposits",
+                    )
+                    .clicked()
+                {
+                    world.overlay = MapOverlay::MineralResources;
+                    world.mark_dirty();
+                }
+            });
+
+            ui.add_space(4.0);
+            let cur_lbl = world.resource_view_mode.label();
+            let mut changed_mode = false;
+            egui::ComboBox::from_id_salt("geo_res_mode_cb")
+                .width((full_w - 8.0).max(150.0))
+                .selected_text(cur_lbl)
+                .show_ui(ui, |ui| {
+                    for age in TechAge::ALL {
+                        if ui
+                            .selectable_value(
+                                &mut world.resource_view_mode,
+                                ResourceViewMode::ByTechAge(age),
+                                age.label(),
+                            )
+                            .changed()
+                        {
+                            changed_mode = true;
+                        }
+                    }
+                    ui.separator();
+                    for pot in [
+                        ResourceViewMode::BronzePotential,
+                        ResourceViewMode::IronPotential,
+                        ResourceViewMode::FuelPotential,
+                    ] {
+                        if ui
+                            .selectable_value(&mut world.resource_view_mode, pot, pot.label())
+                            .changed()
+                        {
+                            changed_mode = true;
+                        }
+                    }
+                    ui.separator();
+                    for rk in ResourceKind::ALL {
+                        let m = ResourceViewMode::SingleResource(rk);
+                        if ui
+                            .selectable_value(&mut world.resource_view_mode, m, m.label())
+                            .changed()
+                        {
+                            changed_mode = true;
+                        }
+                    }
+                });
+            if changed_mode {
+                world.overlay = MapOverlay::MineralResources;
+                world.mark_dirty();
+            }
+        }
+
+        if let Some(ref geo) = world.geology {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Exposed Land Rock Composition:")
+                    .size(11.5)
+                    .color(Color32::from_rgb(174, 206, 238)),
+            );
+            for &(rc, pct) in geo.rock_coverage.iter().take(6) {
+                let c = rc.map_rgb();
+                ui.horizontal(|ui| {
+                    let (sw, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        sw,
+                        CornerRadius::same(2),
+                        Color32::from_rgb(c[0], c[1], c[2]),
+                    );
+                    ui.label(RichText::new(format!("{:.1}%  {}", pct, rc.label())).size(11.0));
+                });
+            }
+
+            if !geo.districts.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Notable Mineral Districts ({}):", geo.districts.len()))
+                        .size(11.5)
+                        .color(Color32::from_rgb(248, 212, 128)),
+                );
+                for d in geo.districts.iter().take(8) {
+                    let c = d.resource.map_rgb();
+                    ui.horizontal_wrapped(|ui| {
+                        let (sw, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            sw,
+                            CornerRadius::same(4),
+                            Color32::from_rgb(c[0], c[1], c[2]),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({:+.0}°, {:+.0}°) — {:.0}%",
+                                d.name,
+                                d.lat_deg,
+                                d.lon_deg,
+                                d.peak_richness * 100.0
+                            ))
+                            .size(10.5),
+                        );
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn draw_food_tab(
+    ui: &mut egui::Ui,
+    world: &mut WorldState,
+    action: &mut WorkbenchAction,
+) {
+    // ── SOILS, FARMLAND, STAPLES, LIFESTYLES & CARRYING CAPACITY ──
+    info_section(ui, "SOILS, FOOD, LIFESTYLES & POPULATION", |ui| {
+        let full_w = 0.0_f32;
+        let yr_days = world.planet.year_length_earth_days;
+        let yr_scale = (yr_days / 365.25) as f32;
+        ui.label(
+            RichText::new(format!(
+                "Planet Year: {:.1} Earth days ({:.2}× Earth yr — harvest cycles auto-scaled)",
+                yr_days, yr_scale
+            ))
+            .size(11.0)
+            .color(Color32::from_rgb(164, 208, 238)),
+        );
+
+        ui.add_space(4.0);
+        ui.label(RichText::new("Agricultural Techniques (live toggle):").size(11.5).strong());
+        let mut tech_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            tech_changed |= ui
+                .checkbox(&mut world.food_cfg.tech.flood_farming, "Flood Farming")
+                .changed();
+            tech_changed |= ui
+                .checkbox(&mut world.food_cfg.tech.canals, "Irrigation Canals")
+                .changed();
+            tech_changed |= ui
+                .checkbox(&mut world.food_cfg.tech.terraces, "Hill Terraces")
+                .changed();
+            tech_changed |= ui
+                .checkbox(&mut world.food_cfg.tech.raised_fields, "Raised Fields / Drains")
+                .changed();
+        });
+        tech_changed |= ui
+            .checkbox(
+                &mut world.food_cfg.include_fishing,
+                "Include Coastal & River Fishing (Gathering)",
+            )
+            .changed();
+        tech_changed |= ui
+            .checkbox(
+                &mut world.food_cfg.fallow_cycles,
+                "Ruthenberg Fallow Cycles (realistic tropical soils)",
+            )
+            .changed();
+
+        if tech_changed && world.food.is_some() {
+            let msg = world.run_food_solver();
+            *action = WorkbenchAction::SetStatus(msg, false);
+        }
+
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("🌾  Solve Soils, Staples & Population")
+                        .strong()
+                        .color(Color32::from_rgb(245, 252, 255)),
+                )
+                .min_size(Vec2::new(full_w, 28.0))
+                .fill(Color32::from_rgb(42, 108, 76)),
+            )
+            .clicked()
+            && ensure_food_prereqs(world, "Solve Soils, Staples & Population")
+        {
+            let msg = world.run_food_solver();
+            if world.food.as_ref().is_some_and(|f| f.is_water_world) {
+                world.overlay = MapOverlay::FarmlandSuitability;
+            }
+            *action = WorkbenchAction::SetStatus(msg, false);
+        }
+
+        let food_ready = world
+            .food
+            .as_ref()
+            .is_some_and(|f| f.unavailable_reason.is_none());
+        if food_ready {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (ov, lbl) in [
+                    (MapOverlay::SoilFertility, "Soil"),
+                    (MapOverlay::FarmlandSuitability, "Farmland"),
+                    (MapOverlay::StapleFoods, "Staples"),
+                    (MapOverlay::PrimaryLifestyles, "Lifestyles"),
+                    (MapOverlay::PopulationCapacity, "Population"),
+                ] {
+                    if ui.selectable_label(world.overlay == ov, lbl).clicked() {
+                        world.overlay = ov;
+                        world.mark_dirty();
+                    }
+                }
+            });
+        }
+
+        if let Some(ref fd) = world.food {
+            if let Some(ref reason) = fd.unavailable_reason {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("⚠ {reason}"))
+                        .size(11.5)
+                        .color(Color32::from_rgb(248, 198, 108)),
+                );
+            } else {
+                ui.add_space(6.0);
+                let pop_fmt = |v: f64| -> String {
+                    if v >= 1_000_000_000.0 {
+                        format!("{:.2}B", v / 1_000_000_000.0)
+                    } else if v >= 1_000_000.0 {
+                        format!("{:.1}M", v / 1_000_000.0)
+                    } else if v >= 1_000.0 {
+                        format!("{:.1}K", v / 1_000.0)
+                    } else {
+                        format!("{:.0}", v)
+                    }
+                };
+                stat_row(ui, "Pre-Industrial Capacity:", pop_fmt(fd.total_people));
+                stat_row(
+                    ui,
+                    "Arable Land / Mean Soil:",
+                    format!(
+                        "{:.1}%  •  {:.0}% fertility",
+                        fd.arable_land_fraction * 100.0,
+                        fd.mean_soil_fertility * 100.0
+                    ),
+                );
+                stat_row(
+                    ui,
+                    "Farming / Herding / Gather:",
+                    format!(
+                        "{} / {} / {}",
+                        pop_fmt(fd.people_by_lifestyle[LifestyleKind::Farming as usize]),
+                        pop_fmt(fd.people_by_lifestyle[LifestyleKind::Herding as usize]),
+                        pop_fmt(fd.people_by_lifestyle[LifestyleKind::Gathering as usize]),
+                    ),
                 );
             }
         }

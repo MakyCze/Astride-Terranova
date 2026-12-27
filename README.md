@@ -1,8 +1,8 @@
-# Astride-Terranova v1.0.2b
+# Astride-Terranova v1.3.0
 
-**Astride-Terranova** is a standalone Rust planetary geology, spherical plate tectonics, orbital insolation, hydrology, cryosphere, biome, and GPU-accelerated 5-layer climate studio built for **Project Astride** and fictional worldbuilding.
+**Astride-Terranova** is a standalone Rust planetary geology, spherical plate tectonics, surface lithology & mineral resources, orbital insolation, hydrology, cryosphere, biome, agricultural habitability, and GPU-accelerated 5-layer climate studio built for **Project Astride** and fictional worldbuilding.
 
-Design custom planets (or multi-body star systems with co-orbital worlds and multi-band planetary rings), sculpt or import terrain up to 16K resolution, simulate tectonic drift, run a hardware GPU-accelerated 5-layer primitive-equation atmosphere & shallow-water ocean solver, carve rivers and glaciers, classify physical biomes (or solve climate backwards from painted biomes!), watch live merging cyclones & hurricanes at 60 FPS, and export everything for game engines, maps, and stories.
+Design custom planets (or multi-body star systems with co-orbital worlds and multi-band planetary rings), sculpt or import terrain up to 16K resolution, simulate autonomous Wilson-cycle plate tectonics, synthesize surface geology & mineral districts, run a hardware GPU-accelerated 5-layer primitive-equation atmosphere & shallow-water ocean solver, carve geology-coupled rivers and glaciers, classify physical biomes & soils/food habitability, watch live merging cyclones & hurricanes at 60 FPS, and export everything for game engines, maps, and stories.
 
 ---
 
@@ -18,12 +18,17 @@ Design custom planets (or multi-body star systems with co-orbital worlds and mul
 ### Terrain, Map Import, Coastlines & Dual 2D/3D Studio
 - **Synchronized 2D Map & 3D Globe Viewports:** 2D Equirectangular & Equal-Area Mollweide views (default) plus toggleable `wgpu` ray-cast 3D Globe with axial tilt, live lighting, animated clouds, and 3D planetary rings (side-by-side or stacked with draggable splitter).
 - **Multiresolution Geodesic Mesh (`L5–L10`) & 16K Pixel Map Editor:** Geodesic icosahedral Voronoi meshes from `10,242` (`L5`) up to `10.49M` (`L10`) cells with zoom-adaptive HD detail tiles, plus a full-screen non-mesh 2D Pixel Map Editor (`512×256` up to `16384×8192`) with sparse-patch undo/redo.
-- **Heightmap & Two-Tone Import:** Arbitrary aspect-ratio import with **Stretch**, **Crop 2:1**, **Ocean Pad**, and **Tile** solvers, color-palette grayscale conversion alerts, R/G/B balance, contrast/gamma/levels preview, and below-sea-level dry-basin bounds.
-- **Relief Masks & Coastline Tools:** 14 paintable land/ocean height-biome relief masks for non-tectonic terrain synthesis, landmass picker & elevation shifter, toggleable coastline macro-smoothing & scale-aware fractalizer, and 5 paintable shoreline modifiers (*Beaches, Cliffs, Fjords, Deltas/Marshes, Coral/Barrier Reefs*).
+- **Heightmap & Two-Tone Import + Land–Ocean Smoothing:** Arbitrary aspect-ratio import with **Stretch**, **Crop 2:1**, **Ocean Pad**, and **Tile** solvers, color-palette grayscale conversion alerts, R/G/B balance, contrast/gamma/levels preview, below-sea-level dry-basin bounds, and uncapped **Land–Ocean Transition Smoothing** (`km`, strength, target, curve presets, power exponent) with live curve graph & live Creator map preview.
+- **Hybrid Generator, Relief Synthesizer v2 & Drafts:** Default **Hybrid Tectonic + Organic** continent generator, 14 paintable land/ocean height-biome relief masks with oriented asymmetric fold ridges, 5 synthesis styles, 1-pass Eurographics 2024 analytical fluvial carving, fractal-feathered soft mask borders, live preview inside the 2D Pixel Editor, and full `.tnpx` Creator draft save/load.
 
 ### Spherical Plate Tectonics & Geological Time
-- **Forward & Pre-Based Tectonics:** Rigid-body spherical plates ($\mathbf{v} = \boldsymbol{\omega}_p \times \mathbf{x}$) with continental sutures, subduction trenches & volcanic arcs, island arcs, mid-ocean ridges, continental rifts, transform faults, mantle hotspots, Airy isostasy, and fluvial/thermal erosion.
-- **Pre-Drawn Map Fitting & Backward Inference:** Slice imported heightmaps or relief masks directly into tectonic plates, with a **Coastline-Lock slider (`0% – 100%`)** and live geological-time playback (`Ma`) + Tectonic Drift GIF export.
+- **Autonomous Wilson-Cycle Tectonics (Tier A + Tier B):** Pure backward semi-Lagrangian per-plate spherical gather (zero continent tearing), exact `3×3` spherical torque-balance plate solver (basal mantle drag, cold slab pull & resistance, mid-ocean ridge push, viscous collision lock), collision welding, dynamic supercontinent rifting, back-arc slab rollback, and ocean plate splitting / microplate capture.
+- **Creator Tectonic Preview & Pre-Drawn Fitting:** Live fast `L5` **Tectonic Genesis Preview** inside Creator Step 6, pre-drawn map/mask fitting with a **Coastline-Lock slider (`0% – 100%`)**, live geological-time playback (`Ma`), and Tectonic Drift GIF export.
+
+### Surface Geology, Mineral Resources & Food / Habitability (Milestone 7)
+- **Surface Lithology & 15 Mineral Resources:** 14 GLiM rock classes, climate-aware bedrock hardness & karst solubility, **15 mineral resources across 5 Tech Ages** (Stone → Bronze → Iron → Industrial → Modern), downstream alluvial river placers, Bronze/Iron/Fuel regional potentials, named `ResourceDistrict`s, and optional **Lithology Relief Feedback** (resistant granite/craton ridges vs. eroded shale/karst lowlands).
+- **Geology-Coupled Hydrology & Food/Habitability:** Bedrock permeability and karst drainage directly feed river runoff; **11 soil types**, **8 staple crops**, **4 subsistence lifestyles**, 4 live **Farming Tech** toggles, Ruthenberg fallow cycles, and custom planetary year-length scaling compute agricultural carrying capacity (automatically guarded for dry/airless worlds).
+- **Ordered Physical Workflow (`0–10`) & Weather Stations:** Collapsible tabs ordered along the physical pipeline (`0. Planet & Rings` → `1. Terrain` → `2. Tectonics` → `3. Geology` → `4. Insolation & Sun` → `5. Climate & Weather` → `6. Hydrology & Cryo` → `7. Food` → `8. Live Weather` → `9. Weather Stations` → `10. Import / Export`), prerequisite guard modal with quick-jump buttons, one-click **`Simulate Full World`**, and dedicated **Weather Stations** tab with surrounding geology, nearest mineral district, and food/habitability telemetry.
 
 ### Orbital Insolation, Sunset/Sundown & Ring Shadows
 - **Multi-Body Light & Occluder Engine:** Multiple stars (distance in km / miles / AU), companion moon/planet eclipses, and tilted planetary ring systems (**Equatorial-locked** or **Inertial-locked**) with auto-generated or paintable 1D multi-band optical-depth gap profiles.
@@ -47,8 +52,8 @@ Design custom planets (or multi-body star systems with co-orbital worlds and mul
 - **Built-in `.awx` / `.awxm` Sandbox Tester:** Load any exported `.awx` or `.awxm` archive back into the app, inspect its manifest, drive the 60 FPS Live Radar & Active Storm Tracker, monitor the clickable **All-Stations Live Board**, and inspect **Point Info** with a **24-Hour Diurnal Temp & Rain Sparkline**, active storm warnings, and **7-Day Local Forecast**.
 
 ### Comprehensive Exports
-- **Custom Weather Behavior Archives:** **`.awx`** (`AWX1` Equirectangular) & **`.awxm`** (`AWXM` Geodesic Mesh) + standalone zero-UI Rust `AwxWeatherRuntime` — see [`docs/AWX_FORMAT.md`](docs/AWX_FORMAT.md).
-- **Raster Maps:** Selectable-resolution Heightmaps (`8/16-bit PNG`, `16-bit TIFF`, raw `.r16`), Landmask, Normal Map, Shaded Relief, Shoreline Mask, Biomes, Rivers & Lakes, Rainfall Basins, and Cryosphere PNGs.
+- **Custom Weather & World Data Archives:** **`.awx`** (`AWX1` Equirectangular) & **`.awxm`** (`AWXM` Geodesic Mesh) with optional **Surface Geology (all 15 resources + districts)** and **Food / Habitability** channels + standalone zero-UI Rust `AwxWeatherRuntime` — see [`docs/AWX_FORMAT.md`](docs/AWX_FORMAT.md).
+- **Raster Maps & 8-Bit Raw Data Masks:** Selectable-resolution Heightmaps (`8/16-bit PNG`, `16-bit TIFF`, raw `.r16`), Landmask, Normal Map, Shaded Relief, Shoreline Mask, Biomes, Rivers & Lakes, Rainfall Basins, Cryosphere, Geology & Food colored/raw 8-bit data masks, plus one-click **Geology & Food Pack** and **Full World Export Pack** folders — see [`docs/EXPORTS_FORMAT.md`](docs/EXPORTS_FORMAT.md).
 - **Vector & Data Exports:** Layered **SVG** and **GeoJSON** (`FeatureCollection` of coastlines, Strahler rivers, watersheds, and tectonic plates), **Planetary Almanac JSON**, **Weather Stations CSV**, and animated **Sunset / Weather / Tectonic Drift GIFs**.
 
 ---
@@ -56,7 +61,7 @@ Design custom planets (or multi-body star systems with co-orbital worlds and mul
 ## Quick-Start & Usage Tutorial
 
 ### Option 1 — Run the Prebuilt Release (Windows)
-Download `Astride-Terranova-v1.0.0-windows-x86_64.zip` from the [GitHub Releases](https://github.com/MakyCze/Astride-Terranova/releases) page, extract it, and launch `terranova-app.exe` (single self-contained executable; no external runtime dependencies required).
+Download `Astride-Terranova-v1.3.0-windows-x86_64.zip` from the [GitHub Releases](https://github.com/MakyCze/Astride-Terranova/releases) page, extract it, and launch `terranova-app.exe` (single self-contained executable; native DirectX 12 on Windows with `WGPU_BACKEND` override; no external runtime dependencies required).
 
 ### Option 2 — Build from Source
 Requires a recent Rust toolchain (`rustc` / `cargo` supporting Rust 2024 edition).
@@ -65,7 +70,7 @@ Requires a recent Rust toolchain (`rustc` / `cargo` supporting Rust 2024 edition
 # Recommended: release build for fast GPU/CPU simulation & 60 FPS painting
 cargo run --release -p terranova-app
 
-# Run the full 52-test workspace verification suite
+# Run the full workspace verification suite
 cargo test --workspace --release
 ```
 
@@ -111,8 +116,9 @@ cargo test --workspace --release
 
 For full binary specifications, channel tables, JSON manifest schemas, Rust `AwxWeatherRuntime` / `StormSimCache` examples, and cross-language implementation guides (Python, C#/Unity, Godot, Unreal/C++), see:
 
-- **[`docs/AWX_FORMAT.md`](docs/AWX_FORMAT.md)** — Complete `.awx` / `.awxm` Weather Exchange Format & Developer Implementation Guide
-- **[`MILESTONES.md`](MILESTONES.md)** — Full feature roadmap (Milestones 1–6)
+- **[`docs/AWX_FORMAT.md`](docs/AWX_FORMAT.md)** — Complete `.awx` / `.awxm` Weather, Geology & Food Exchange Format & Developer Implementation Guide
+- **[`docs/EXPORTS_FORMAT.md`](docs/EXPORTS_FORMAT.md)** — All Raster, 8-Bit Data Mask, Folder Pack, Vector & Almanac Export Specifications
+- **[`MILESTONES.md`](MILESTONES.md)** — Full feature roadmap
 - **[`report.md`](report.md)** — Detailed engineering changelog & verification benchmarks
 
 ---

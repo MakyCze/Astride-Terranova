@@ -17,12 +17,71 @@ use terranova_core::{
     SystemBody, SystemBodyKind, TerrainRegionKind, lat_lon_from_unit,
 };
 use terranova_tectonics::{
-    BrushKind, BrushShape, apply_brush, apply_coastline_processing, generate_from_scratch,
-    synthesize_nontectonic_terrain_from_masks,
+    BrushKind, BrushShape, ReliefSynthConfig, ReliefSynthStyle, apply_brush,
+    apply_coastline_processing, generate_from_scratch, synthesize_nontectonic_terrain_from_masks,
 };
 
 use crate::render_2d::show_2d_viewport;
 use crate::state::{AppModel, AppScreen, MapOverlay, Projection2D, WorldState};
+
+/// Shared UI controls for Geological Relief Synthesis on Two-Tone & Relief Masks
+/// (used in Creator Card 4, Geodesic Creator Editor, 2D Pixel Creator Editor, and Workbench).
+pub fn draw_relief_synth_controls(
+    ui: &mut egui::Ui,
+    cfg: &mut ReliefSynthConfig,
+    id_prefix: &str,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Style:");
+        egui::ComboBox::from_id_salt(format!("{id_prefix}_style"))
+            .selected_text(cfg.style.label())
+            .show_ui(ui, |ui| {
+                for st in ReliefSynthStyle::ALL {
+                    ui.selectable_value(&mut cfg.style, st, st.label());
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        ui.label("Seed:");
+        ui.add(egui::DragValue::new(&mut cfg.seed));
+        if ui.small_button("🎲 Randomize").clicked() {
+            cfg.seed = cfg
+                .seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+        }
+    });
+    ui.add(
+        egui::Slider::new(&mut cfg.auto_variation, 0.0..=1.0)
+            .text("Auto Interior Variation")
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+    )
+    .on_hover_text(
+        "Controls how strongly unpainted Auto land generates randomized mountain belts, craton basins & swells (0% = strict calm interiors respecting painted masks; 100% = full randomized geology).",
+    );
+    ui.add(
+        egui::Slider::new(&mut cfg.fluvial_carving, 0.0..=1.5).text("Analytical River Carving"),
+    )
+    .on_hover_text(
+        "Runs a fast 1-pass Eurographics 2024 analytical stream-power river carving pass to cut realistic dendritic valleys & foothills.",
+    );
+    ui.add(
+        egui::Slider::new(&mut cfg.detail_ruggedness, 0.1..=1.5).text("Ridge & Detail Ruggedness"),
+    );
+    ui.add(egui::Slider::new(&mut cfg.blend_passes, 0..=12).text("Mask Blend Passes"));
+    ui.add(
+        egui::Slider::new(&mut cfg.hypsometric_polish, 0.0..=0.40)
+            .text("Hypsometric Polish")
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+    )
+    .on_hover_text(
+        "Gentle Earth-like bimodal elevation balance (broad coastal lowlands + crisp peaks).",
+    );
+    ui.checkbox(
+        &mut cfg.preserve_coastlines,
+        "Preserve Exact Two-Tone Coastlines",
+    );
+}
 
 /// Reusable Card-1 Planetary Physics, Composition & Bidirectional Reverse-Gravity Editor.
 /// Works standalone (when skipping Star System) AND embedded inside EVERY body in the Stellar Creator!
@@ -989,15 +1048,8 @@ pub fn draw_fullscreen_creator_map_editor(
 
                 ui.add_space(8.0);
                 ui.separator();
-                ui.label(RichText::new("Non-Tectonic Terrain Preview").strong());
-                ui.add(
-                    egui::Slider::new(&mut world.relief_synth_cfg.blend_passes, 1..=16)
-                        .text("Blend Passes"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut world.relief_synth_cfg.detail_ruggedness, 0.0..=1.0)
-                        .text("Ruggedness"),
-                );
+                ui.label(RichText::new("Geological Terrain Synthesis (Two-Tone + Masks)").strong());
+                draw_relief_synth_controls(ui, &mut world.relief_synth_cfg, "cred_geo_rel");
                 if ui
                     .add(
                         egui::Button::new(RichText::new("✦ Synthesize Terrain Preview").strong())
@@ -1016,8 +1068,7 @@ pub fn draw_fullscreen_creator_map_editor(
                     world.overlay = MapOverlay::Elevation;
                     world.resegment_and_mark_dirty();
                     status_update = Some((
-                        "Synthesized terrain from masks (Ctrl+Z to undo back to flat Two-Tone)"
-                            .to_owned(),
+                        "Synthesized geological terrain from masks (Ctrl+Z to undo)".to_owned(),
                         false,
                     ));
                 }
@@ -1098,9 +1149,13 @@ pub fn draw_fullscreen_creator_map_editor(
     }
 
     if create_now {
-        app.start_create_world_from_draft();
+        if app.stellar_return_to_workbench {
+            app.close_stellar_creator();
+        } else {
+            app.start_create_world_from_draft();
+        }
     } else if go_back {
-        app.screen = AppScreen::CreateProject;
+        app.close_stellar_creator();
     }
 
     active_vp_rect
@@ -1629,6 +1684,28 @@ fn draw_fullscreen_pixel_map_editor(
                     }
                 });
 
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    RichText::new("Geological Terrain Preview (Prototype)")
+                        .strong()
+                        .color(Color32::from_rgb(142, 224, 184)),
+                );
+                draw_relief_synth_controls(ui, &mut app.draft.relief_synth_cfg, "cpix_rel");
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("✦ Synthesize Terrain Preview").strong())
+                            .min_size(Vec2::new(full_w, 26.0))
+                            .fill(Color32::from_rgb(38, 96, 72)),
+                    )
+                    .on_hover_text(
+                        "Runs the geological terrain synthesizer directly onto this pixel canvas so you can prototype seeds, styles, and relief masks before creating the world (Ctrl+Z to undo)!",
+                    )
+                    .clicked()
+                {
+                    canvas.synthesize_terrain_preview(&planet, &app.draft.relief_synth_cfg);
+                }
+
                 ui.add_space(10.0);
                 ui.separator();
                 ui.label(
@@ -1661,9 +1738,13 @@ fn draw_fullscreen_pixel_map_editor(
     }
 
     if create_now {
-        app.start_create_world_from_draft();
+        if app.stellar_return_to_workbench {
+            app.close_stellar_creator();
+        } else {
+            app.start_create_world_from_draft();
+        }
     } else if go_back {
-        app.screen = AppScreen::CreateProject;
+        app.close_stellar_creator();
     }
 
     active_vp_rect
@@ -1687,9 +1768,14 @@ pub fn draw_fullscreen_stellar_creator(ui: &mut egui::Ui, app: &mut AppModel) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                let back_lbl = if app.stellar_return_to_workbench {
+                    "← Back to Workbench (Apply)"
+                } else {
+                    "← Back to Project Setup"
+                };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("← Back to Project Setup").strong())
+                        egui::Button::new(RichText::new(back_lbl).strong())
                             .fill(Color32::from_rgb(32, 54, 86)),
                     )
                     .clicked()
@@ -2733,8 +2819,12 @@ pub fn draw_fullscreen_stellar_creator(ui: &mut egui::Ui, app: &mut AppModel) {
     }
 
     if create_now {
-        app.start_create_world_from_draft();
+        if app.stellar_return_to_workbench {
+            app.close_stellar_creator();
+        } else {
+            app.start_create_world_from_draft();
+        }
     } else if go_back {
-        app.screen = AppScreen::CreateProject;
+        app.close_stellar_creator();
     }
 }

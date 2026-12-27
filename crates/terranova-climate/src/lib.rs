@@ -7,7 +7,9 @@ pub mod atmosphere;
 pub mod biomes;
 pub mod climograph;
 pub mod cryosphere;
+pub mod food;
 pub mod forcing;
+pub mod geology;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hydrology;
@@ -27,12 +29,19 @@ pub use biomes::{
 };
 pub use climograph::{MonthlyClimateBin, StationClimograph};
 pub use cryosphere::{CryoClass, CryosphereConfig, CryosphereState, solve_cryosphere};
+pub use food::{
+    FarmingTech, FoodConfig, FoodState, LifestyleKind, SoilKind, StapleKind, solve_food,
+};
 pub use forcing::{
     evaluate_temp_source_c, sample_temp_source_curve, simplify_spherical_polyline,
 };
+pub use geology::{
+    GeologyConfig, GeologyState, GeologyTectonicHints, ResourceDistrict, ResourceKind,
+    ResourceViewMode, RockClass, TechAge, solve_geology,
+};
 pub use hydrology::{
     BasinInfo, HydrologyConfig, HydrologyState, LakeInfo, LakeKind, carve_river_valleys,
-    estimate_pet_mm_yr, solve_hydrology,
+    estimate_pet_mm_yr, solve_hydrology, solve_hydrology_with_geology,
 };
 pub use inverse::{
     BiomeConflictDiagnostic, InverseClimateReport, solve_backward_biome_climate,

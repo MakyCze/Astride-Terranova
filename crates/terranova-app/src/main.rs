@@ -37,7 +37,9 @@ struct TerranovaApp {
     tex_creator_2d: Option<TextureHandle>,
     tex_creator_detail: Option<TextureHandle>,
     tex_import_preview: Option<TextureHandle>,
+    tex_tectonic_preview: Option<TextureHandle>,
     uploaded_import_rev: u64,
+    uploaded_tectonic_preview_rev: u64,
     uploaded_creator_2d_rev: u64,
     uploaded_2d_rev: u64,
     last_2d_viewport_rect: Option<egui::Rect>,
@@ -63,7 +65,9 @@ impl TerranovaApp {
             tex_creator_2d: None,
             tex_creator_detail: None,
             tex_import_preview: None,
+            tex_tectonic_preview: None,
             uploaded_import_rev: u64::MAX,
+            uploaded_tectonic_preview_rev: 0,
             uploaded_creator_2d_rev: u64::MAX,
             uploaded_2d_rev: u64::MAX,
             last_2d_viewport_rect: None,
@@ -419,6 +423,25 @@ impl eframe::App for TerranovaApp {
                 }
                 self.uploaded_import_rev = self.app.draft.import_preview_rev;
             }
+            if self.app.tectonic_preview_rev != 0
+                && self.uploaded_tectonic_preview_rev != self.app.tectonic_preview_rev
+            {
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [IMPORT_PREVIEW_W, IMPORT_PREVIEW_H],
+                    &self.app.tectonic_preview_rgba,
+                );
+                match &mut self.tex_tectonic_preview {
+                    Some(h) => h.set(img, TextureOptions::LINEAR),
+                    None => {
+                        self.tex_tectonic_preview = Some(ctx.load_texture(
+                            "wizard_tectonic_preview",
+                            img,
+                            TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                self.uploaded_tectonic_preview_rev = self.app.tectonic_preview_rev;
+            }
         }
 
         match self.app.screen {
@@ -436,7 +459,12 @@ impl eframe::App for TerranovaApp {
                 } else {
                     None
                 };
-                draw_create_project_screen(ui, &mut self.app, prev_tex, ed_tex);
+                let tec_tex = if self.app.tectonic_preview_rev != 0 {
+                    self.tex_tectonic_preview.as_ref()
+                } else {
+                    None
+                };
+                draw_create_project_screen(ui, &mut self.app, prev_tex, ed_tex, tec_tex);
             }
             AppScreen::CreatorMapEditor => {
                 if let Some(ref tex_ed) = self.tex_creator_2d {
@@ -756,8 +784,8 @@ impl eframe::App for TerranovaApp {
                 });
         }
 
-        // Steady non-blocking VSync pacing (prevents Windows DWM MPO / VRR black-frame flashes
-        // on idle Main Menu and when the 3D wgpu viewport is present)
+        // Steady non-blocking 60 Hz VSync pacing prevents Windows DWM MPO / AMD VRR
+        // low-refresh black-frame flicker on idle screens and 2D/3D viewports.
         if animating_orbit {
             ctx.request_repaint();
         } else if self.app.is_busy() {
@@ -778,9 +806,15 @@ fn apply_studio_theme(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
-    // Strict Fifo VSync + double-buffered frame latency prevents Windows DX12/Vulkan
-    // FifoRelaxed tearing and DWM Multi-Plane Overlay black-frame flashes
+    // Native DX12 on Windows + strict Fifo VSync eliminates AMD Radeon / Windows DWM
+    // Vulkan-DXGI interop full-window black-frame flicker (still overridable via WGPU_BACKEND).
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+            setup.instance_descriptor.backends = eframe::egui_wgpu::wgpu::Backends::DX12;
+        }
+    }
     wgpu_options.surface.present_mode = eframe::egui_wgpu::wgpu::PresentMode::Fifo;
     wgpu_options.surface.desired_maximum_frame_latency = Some(2);
 

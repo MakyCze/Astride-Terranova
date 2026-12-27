@@ -676,3 +676,153 @@ Diagnosed via exact step-by-step global enthalpy budgeting why `L5+` native GCM 
   - **Imports / Loads:** Workbench Map Import (`import_map_to_terrain`), Weather Archive/Stream Load (`.tnwx` / `.tnwxs`), Geodesic Creator Draft Load, and 2D Pixel Creator `.tnpx` Draft Load.
   - **Exports:** Heightmap (PNG/TIFF/R16), Shaded/Landmask/Normal/Shoreline/Biomes/Rivers & Lakes/Rainfall Basins/Cryosphere PNGs, `.awx` & `.awxm` Weather Exchanges, Weather/Sunset/Tectonic Drift Animated GIFs, SVG/GeoJSON Vectors, Planetary Almanac JSON, and Weather Stations CSV.
 - **Verification:** `cargo test -p terranova-app --release` passing with **0 warnings**.
+
+
+## Geological Relief Synthesizer v2, Analytical Fluvial Carving & Terrain Performance Overhaul (Proposals A + B + C)
+
+- **Geological Relief Synthesizer v2 (`terranova-tectonics/src/relief.rs`):**
+  - Replaced flat slab + isotropic noise synthesis on Two-Tone & Relief Masks with true geological structure inspired by World Orogen V1/V2 (`planet_heightmap_generation`):
+    - **Painted Belt Spine & Across-Strike Extraction:** Extracts inward belt distance & smoothed spherical tangent gradients (`belt_across`) to generate **oriented asymmetric phasor fold-and-thrust ridges** running parallel to painted `Mountains`/`ExtremePeaks`/`Hills`/`Midlands` belts, plus **foreland lowland basins** outside mountain fronts, **structured Rift Grabens + raised flanking shoulders**, and **stepped Highland/Cliff plateaus**.
+    - **Randomized Geology on Unpainted `Auto` Land (`auto_variation: 0%..100%`):** Synthesizes sweeping proto-tectonic continental cordilleras (with asymmetric overriding plateaus & foreland basins), coastal Andean ranges along ~35% of shores, craton shield characters (sag basins vs swells vs calm low-noise plains), and optional volcanic cones — controlled smoothly by the **`Auto Interior Variation`** slider.
+    - **Active vs Passive Ocean Margins & Seafloor:** Differentiates margins by shelf/slope **width** (narrow active margin + offshore trench vs wide gentle passive shelf), widened **Mid-Ocean Ridges** with axial notches, and **oceanic fracture-zone lineaments**.
+    - **5 Geological Style Presets (`ReliefSynthStyle`):** `BalancedEarth`, `YoungAlpine`, `AncientCratons`, `RiftedVolcanic`, and `StrictPaintedOnly`.
+    - **Gentle Hypsometric Bimodal Polish (`hypsometric_polish: 0%..40%`):** `O(N)` 256-bin histogram quantile blend keeping broad coastal lowlands and crisp peaks.
+- **One-Pass Analytical Stream-Power River Carving (`terranova-tectonics/src/erosion.rs`):**
+  - Implemented `apply_analytical_fluvial_carving` (Tzathas et al., Eurographics 2024): priority-flood with dendritic flat routing, rain-weighted drainage accumulation, single-pass DFS binary-search analytical wave integration, Leopold–Maddock hydraulic valley width (`∝ √A`), and valley-side widening; upgraded `apply_geological_erosion` to use it + Rayon parallel thermal diffusion.
+- **Terrain Gen Efficiency & Multigrid Overhaul (`relief.rs`, `coastline.rs`, `generator.rs`, `simulation.rs`):**
+  - **Coarse-to-Fine Multigrid (`L6` macro proxy lifted cleanly to `L7–L10`, `L7` river carving lifted to `L9–L10`)** + zero-allocation parallel smoothing in `relief.rs`.
+  - Parallelized `coastline.rs` (deduplicated double SDF BFS), replaced `O(N log N)` sort in `generator.rs` with `O(N)` `select_nth_unstable_by` + fused warp noise, and parallelized `simulation.rs` while adding asymmetric Himalayan collisions, continental rift shoulders, and oceanic transform fracture zones.
+  - **Measured Release Speed:** L6 (`40,962` cells) = **`119.3 ms`** | L7 (`163,842` cells) = **`302.8 ms`** (full geological synthesis + phasor ridges + 1-pass analytical river carving + hypsometric polish).
+- **UI & 2D Pixel Editor Prototyping (`pixel_canvas.rs`, `creator_screens.rs`, `wizard.rs`, `ui.rs`):**
+  - Added shared `draw_relief_synth_controls` (Style, Seed, Auto Interior Variation, Analytical River Carving, Ruggedness, Blend Passes, Hypsometric Polish, Preserve Coastlines) across Creator Card 4, Geodesic Creator Editor, 2D Pixel Creator Editor, and Workbench.
+  - Added live **`✦ Synthesize Terrain Preview`** directly inside the **2D Pixel Map Editor** (`PixelMapCanvas::synthesize_terrain_preview`, undoable with `Ctrl+Z`, preserving exact high-res pixel coastlines).
+- **Verification:** **37 / 37** release tests passing across `terranova-tectonics` (7), `terranova-app` (1), `terranova-core` (16), and `terranova-format` (13) with **0 warnings**.
+
+
+## Milestone 7 — Surface Geology, Mineral Districts, Lithology Relief Feedback & Food/Habitability Engine
+
+- **Surface Geology & Mineral Deposits Engine (`terranova-climate/src/geology.rs`):**
+  - **14 GLiM-Inspired Bedrock & Surficial Rock Classes (`RockClass`):** Differentiates exposed continental and marine lithologies (*Acid Plutonic Granite*, *Acid Volcanic Rhyolite*, *Basic Plutonic Gabbro*, *Basic Volcanic Basalt*, *Intermediate Volcanic Andesite*, *Metamorphic Shield/Schist*, *Carbonate Limestone/Karst*, *Siliciclastic Sandstone*, *Mudstone/Shale*, *Unconsolidated Alluvium*, *Evaporite Salt/Gypsum*, *Coal Measures*, *Oceanic Basalt Crust*, *Deep Marine Sediment*) using elevation, relief, tectonic boundary/age/hotspot hints (`GeologyTectonicHints`), hydrology (river deltas, endorheic playas), and climate.
+  - **Climate-Aware Rock Hardness & Solubility:** Computes per-cell `effective_hardness` (`0.15..1.0`) and karst/salt `solubility` (`0.0..1.0`) — e.g., limestone behaves as hard cliff-forming caprock in arid climates and dissolves into wet karst basins in humid climates — plus `parent_soil_fertility` feeding directly into pedogenesis.
+  - **15 Mineral, Fuel, Stone & Gem Deposit Systems Across 5 Tech Ages (`ResourceKind`, `TechAge`):** Models geologically grounded metallogenic belts & scarcity (*Flint/Chert*, *Obsidian*, *Copper*, *Tin*, *Iron*, *Gold*, *Silver*, *Lead/Zinc*, *Salt*, *Coal*, *Oil & Gas*, *Sulfur*, *Building Stone*, *Gemstones*, *Uranium/Rare Earths*), downstream alluvial **river placer transport** (Gold & Tin carried along `flow_receiver` rivers), **Bronze / Iron / Fuel composite potentials**, and automatic clustering & naming of top **Mineral Districts** (`ResourceDistrict`).
+  - **Works on Any Planet:** Active on rocky, dry, airless, and exotic-liquid worlds alike (not restricted to water worlds).
+- **Optional Lithology-to-Terrain Relief Feedback (`terranova-tectonics/src/erosion.rs`):**
+  - Added `apply_lithology_relief_feedback` so hard granite/metamorphic/basalt outcrops stand proud as ridges and mesas while soft shale, evaporite salt, and wet soluble karst limestone erode selectively deeper while preserving coastlines.
+- **Food, Soils, Staples, Lifestyles & Carrying Capacity Engine (`terranova-climate/src/food.rs`):**
+  - **Planet-Aware Custom Year Scaling & Non-Water Guard:** Automatically scales crop growing seasons and multi-harvest ceilings (`1..=3` harvests per planet year) to `planet.year_length_earth_days` (e.g., Decillon's 675-day year). On non-water, dry, or airless planets, Earth-like agriculture is gracefully flagged (`unavailable_reason`) and disabled while keeping Surface Geology fully operational.
+  - **11 Pedogenesis Soil Classes (`SoilKind`) & Farmland Suitability:** Combines bedrock `parent_soil_fertility`, temperature, rainfall, aridity, slope, river alluvial renewal, and volcanic tephra enrichment into soil fertility (`0..1`) and raw/improved farmland scores.
+  - **4 Independent Live-Toggle Farming Techniques (`FarmingTech`):** *Flood Farming*, *Irrigation Canals*, *Hill Terraces*, and *Raised Fields / Wetland Drains*, plus optional **Ruthenberg Fallow Cycles** (realistic tropical laterite soil exhaustion vs temperate/alluvial permanent cropping).
+  - **8 Archetypal Staple Crops (`StapleKind`), 4 Primary Lifestyles (`LifestyleKind`) & Pre-Industrial Population Capacity:** Resolves dominant staple (*Wheat/Barley*, *Wet Rice*, *Maize/Sorghum*, *Millet*, *Root/Tuber*, *Orchard/Vine*, *Mixed Grains*, *Cold Oats/Rye*), dominant subsistence lifestyle (*Farming*, *Herding*, *Gathering / Marine & River Fishing*, *Uninhabitable*), and per-cell / planetary pre-industrial carrying capacity (`people_per_km2`, `total_people`, `people_by_lifestyle`).
+- **Exporters (`terranova-format/src/export.rs`):**
+  - Added `export_geology_png`, `export_resources_png`, `export_food_map_png` (`FoodExportLayer`: Soil, Farmland, Staples, Lifestyles, Population), `export_mineral_districts_csv`, and `export_mineral_districts_geojson`, all wired to the non-blocking background I/O queue with animated progress bar.
+- **Studio Workbench UI, Overlays & Telemetry (`terranova-app`):**
+  - Added 7 new 2D/3D map overlays with custom bottom-left legends (`SurfaceGeology`, `MineralResources`, `SoilFertility`, `FarmlandSuitability`, `StapleFoods`, `PrimaryLifestyles`, `PopulationCapacity`), dedicated **`Geology & Food`** inspector tab (`InspectorTab::GeologyAndFood`) with tech-age/commodity/potential selectors and live farming-tech toggles, full **Point Info** Geology & Food breakdown, and **Import / Export** buttons.
+- **Verification:** `cargo test --workspace --release` passed: **57 passed, 0 failed, 1 ignored, 0 warnings** (`terranova-climate`: 20/20 including `geology_classifies_rocks_and_keeps_tin_scarcer_than_iron` and `food_scales_with_year_length_and_guards_non_water_worlds`; `terranova-core`: 16/16; `terranova-format`: 13/13; `terranova-tectonics`: 7/7; `terranova-app`: 1/1).
+
+
+## Milestone 7.1 — Optional Geology & Food in `.awx`/`.awxm`, 8-Bit Raw Data Masks, Folder Packs & Export Docs
+
+- **Backward-Compatible Optional `.awx` / `.awxm` Extensions (`terranova-format/src/awx.rs`):**
+  - Added two opt-in trailing gzipped `f16` blocks guarded by `flags` bits `2` (`AWX_FLAG_GEOLOGY = 0x0004`) and `3` (`AWX_FLAG_FOOD = 0x0008`), keeping `version = 1` so older readers remain 100% compatible.
+  - **Geology Block (23 channels):** `rock_class_id`, `effective_hardness`, `solubility`, `bronze_potential`, `iron_potential`, `fuel_potential`, `dominant_resource_id`, `dominant_resource_richness`, plus **all 15 individual resource richness channels** (`ResourceKind::ALL`), alongside manifest `rock_class_names`, `resource_names`, and `mineral_districts` (`AwxMineralDistrict`).
+  - **Food & Habitability Block (8 channels):** `soil_kind_id`, `soil_fertility`, `farmland_suitability`, `growing_months`, `harvests_per_year`, `dominant_staple_id`, `lifestyle_id`, and `people_per_km2`, plus manifest `soil_kind_names`, `staple_kind_names`, `lifestyle_kind_names`, `food_farming_tech`, `food_is_water_world`, `food_unavailable_reason`, and `food_total_people`.
+  - **Runtime Query API (`AwxWeatherRuntime`):** Added `has_geology()`, `has_food()`, `mineral_districts()`, `sample_geology(lat, lon) -> Option<AwxGeologySample>`, and `sample_food(lat, lon) -> Option<AwxFoodSample>` supporting both equirectangular `.awx` and geodesic `.awxm`.
+- **8-Bit Raw Data Masks & One-Click Folder Packs (`terranova-format/src/export.rs`):**
+  - Added `MapExportStyle` (`ColoredVisual` vs `RawDataMask`), `GeologyMaskLayer` (Rock ID, Hardness, Solubility, Bronze/Iron/Fuel Potentials, and any single `ResourceKind` richness), `FoodMaskLayer` (Soil ID, Soil Fertility, Farmland, Growing Months, Harvests/Yr, Staple ID, Lifestyle ID, Log Population Density), `export_geology_mask_png`, and `export_food_mask_png`.
+  - Added `export_geology_food_pack` (`colored/`, `masks/`, `masks/resources/` for all 15 commodities, `data/mineral_districts.csv`, `data/mineral_districts.geojson`, `data/pack_manifest.json`) and `export_full_world_pack` (`terrain/`, `climate_and_biomes/`, `geology_and_food/`).
+- **Revised Import / Export UI (`terranova-app/src/state.rs`, `ui.rs`):**
+  - Added `[x] Include Geology & Minerals (all 15 + districts)` and `[x] Include Soils, Food & Population` checkboxes to `.awx`/`.awxm` exports and surfaced optional layer status in the Live Weather Sandbox inspector card.
+  - Added single-asset **Colored Visual (RGB)** vs **Raw Data Mask (8-bit)** mode switcher (including a per-resource mask selector) plus the **One-Click Folder Pack Exports** card (`Export Geology & Food Pack...` & `Export Full World Pack...`), all running asynchronously via `RunIoJob`.
+- **Developer Documentation:**
+  - Updated `docs/AWX_FORMAT.md` with flag bits 2 & 3, trailing block layouts, 23 Geology + 8 Food channel tables, manifest extensions, and Rust & Python usage examples.
+  - Created `docs/EXPORTS_FORMAT.md` documenting every non-AWX export (Heightmaps, Normal/Landmask/Shoreline, Biomes/Hydrology/Cryosphere, Geology & Food Colored + Raw 8-bit Masks + exact ID lookup tables, Folder Pack layouts, CSV/GeoJSON/SVG, Planetary Almanac JSON, and Animated GIFs).
+- **Verification:** `cargo test -p terranova-format -p terranova-app --release` passed: **15 passed, 0 failed, 0 warnings** (including new `awx_and_awxm_optional_geology_and_food_roundtrip` test).
+
+
+## Tectonic Continents From-Scratch Generator Overhaul & DX12 Staging-Buffer Hardening
+
+- **Realistic Tectonic Continents Generator (`terranova-tectonics/src/generator.rs`):**
+  - Added `ScratchGenMode` (`TectonicContinents` default vs `ClassicNoise` legacy) so newly generated from-scratch planets no longer suffer from heavy `18°` domain-warp "noodle" continents or swirly marble seafloors.
+  - **Plate & Craton Assembly:** Partitions the sphere into `6..=26` tectonic plates (`partition_plates_from_scratch`, moderate `0.34` boundary jaggedness), clusters `2..=4` elongated elliptical craton cores per continental plate with gentle multi-scale fractal coastlines, and places volcanic island arcs along `OceanOceanSubduction` trenches plus hotspot chains (`archipelago_amount`).
+  - **True Geological Relief & Calm Seafloor:** Diffuses `classify_plate_boundaries` belts to concentrate Himalayan collision orogens and Andean coastal subduction cordilleras along active plate margins, keeps continental craton interiors broad and rolling, and builds smooth continental shelves → slopes → calm abyssal plains with crisp Mid-Ocean Ridges and deep narrow subduction trenches.
+  - **Built-In River Carving:** Runs 1-pass Eurographics 2024 analytical fluvial carving (`apply_analytical_fluvial_carving`) on `L <= 7` so continents have dendritic river valleys out of the box.
+- **UI Exposure (`wizard.rs`, `ui.rs`):** Added the `Generator` / `Mode` combo box (`Tectonic Continents (Realistic)` vs `Classic Warped Noise`) in both the Creator Wizard and Workbench Terrain & Coast panel.
+- **DX12 / `egui-wgpu` Idle Staging-Buffer Hardening (`main.rs`):** Reduced idle `steady_refresh` repaint cadence from 60 Hz (`16 ms`) to 4 Hz (`250 ms` on 2D/Menu, `66 ms` when 3D globe is open; full 60 FPS during animations/interaction) to cut idle GPU upload staging-buffer churn by ~15× under heavy parallel system builds.
+- **Verification:** `cargo test -p terranova-tectonics -p terranova-app --release` passed: **9 passed, 0 failed, 0 warnings** (including `tectonic_continents_generator_builds_coherent_continents_and_calm_abyssal_plains`).
+
+
+## Workflow Tab Restructure, Collapsible Sections, Geology-Coupled Hydrology & Pipeline Prerequisite Guard
+
+- **Geology-Coupled Hydrology (`terranova-climate/src/hydrology.rs`, `terranova-app/src/state.rs`):**
+  - Added `solve_hydrology_with_geology` factoring exposed bedrock permeability (`Granite`/`Basalt`/`CratonShield`/`Shale` high runoff vs `Sandstone`/`Alluvium`/`Erg` infiltration), wet `Limestone` karst underground drainage (`solubility`), and `EvaporiteSalt` basins directly into local runoff.
+  - `WorldState::run_hydrology` now passes `self.geology.as_ref()` into `solve_hydrology_with_geology` and automatically refreshes Geology's downstream alluvial river placers right after rivers are solved.
+- **Ordered Right-Inspector Workflow Tabs (`state.rs`, `ui.rs`):**
+  - Reordered and split tabs to match the physical simulation pipeline: `Point Info`, `0. Planet & Rings`, `1. Terrain`, `2. Tectonics`, `3. Geology`, `4. Insolation & Sun`, `5. Climate & Weather`, `6. Hydrology & Cryo`, `7. Food`, `8. Live Weather`, `9. Weather Stations`, and `10. Import / Export`.
+  - Added **`🌌 Open Full-Screen Star System Overview`** directly in `0. Planet & Rings` (`open_stellar_from_workbench` / `close_stellar_creator` in `state.rs` & `creator_screens.rs`), syncing edited star-system/orbital changes seamlessly back to the Workbench.
+  - Moved **Landmasses** into `1. Terrain` as a collapsible sub-section, moved **Live Weather Sandbox** out of `10. Import / Export` into standalone `8. Live Weather`, and split `Geology & Food` into `3. Geology` and `7. Food`.
+- **Collapsible Inspector Sections (`ui.rs`):**
+  - Added `collapsible_section` and upgraded `info_section` to use `egui::CollapsingHeader` so all Terrain, Point Info, Geology, Food, Live Weather, and Weather Station subsections collapse cleanly.
+- **Pipeline Order Prerequisite Dialog (`state.rs`, `ui.rs`):**
+  - Enforced physical simulation order (**Geology → Climate & Weather → Hydrology & Cryosphere → Food**, with **Tectonics** explicitly optional/skippable).
+  - Attempting to run a step before its prerequisites opens a centered **Simulation Prerequisites Required** modal listing every upstream step (`✓ Done`, `○ Optional`, `✗ Required`) with one-click **`Go to <Tab> →`** jump buttons.
+- **Verification:** `cargo test -p terranova-climate --release hydrology` (1/1 passed) and `cargo test -p terranova-app --release` (1/1 passed) with **0 warnings**.
+
+
+## Tier A Tectonics Fix, Hybrid Generator, Relief Mask Smoothing, Creator Tectonic Preview & UX Polish
+
+- **Zero-Tearing Tier A Tectonics (`terranova-tectonics/src/simulation.rs`):**
+  - Replaced forward-scatter plate advection (which punched diagonal geodesic triangle-seam ocean holes through drifting continents) with **pure backward (semi-Lagrangian) per-plate spherical gather** + buoyancy precedence (Continental > Oceanic) so drifting continents stay 100% solid with zero ripping.
+  - Added **Collision Welding** (`apply_collision_welding`, damping relative plate angular velocity across sustained Himalayan sutures) and **Dynamic Continental Rifting** (`maybe_split_supercontinent`, splitting oversized mature continental plates along curved fractures into diverging plates).
+- **Hybrid Tectonic + Organic Coastlines Generator (`terranova-tectonics/src/generator.rs`):**
+  - Added `ScratchGenMode::HybridTectonicOrganic` as the new default (alongside `TectonicContinents` and `ClassicNoise`), blending organic low-warp continent shapes with tectonic plate affinity, active mountain belts, calm abyssal ocean basins + mid-ocean ridges/trenches, and 1-pass analytical river carving.
+- **Relief Mask Blending, Barycentric Lifting & Painted-Mask Detail (`terranova-tectonics/src/relief.rs`):**
+  - Replaced nearest-neighbor `L6 → L7..L10` lifting with smooth **barycentric interpolation** (`locate_barycentric`).
+  - Replaced hard discrete enum elevation jumps at painted mask borders with fractal-feathered soft diffused weights (`rw_mask` × `spine_fac`) and added a high-frequency cross-spur & micro-ridge octave (`spur_n`) inside painted masks.
+- **Heightmap Land–Ocean Transition Smoothing (`terranova-format/src/import.rs`, `terranova-app/src/ui.rs`):**
+  - Added `coast_smooth_km` (`0..=250 km`, default `0`) on `MapImportOptions` with `smooth_heightmap_land_ocean_transition` (preserving exact `land_mask` while feathering abrupt coastal cliffs and sheer shelf drop-offs toward sea level) exposed in Creator Card 4 & Workbench Import.
+- **Live Tectonic Genesis Preview in Creator Step 6 (`state.rs`, `main.rs`, `wizard.rs`):**
+  - Added **`🌍 Preview Tectonic Genesis (Fast L5)`** and **`🎲 Randomize & Preview`** with a live 2:1 hypsometric map preview and Land % / Plate / Landmass / Ma readout before leaving Creator.
+- **Full Physical Pipeline & Workbench Polish (`state.rs`, `ui.rs`):**
+  - Upgraded **`Simulate Full World`** to run **`Surface Geology → 5-Layer Climate → Geology-Coupled Hydrology & SIA Cryosphere → Biomes → Placer Refresh → Soils & Food`** in one background job.
+  - Added **Surrounding Geology & Minerals** (bedrock, hardness/solubility, local deposits, nearest named Mineral District + distance in km) and **Food & Habitability Status** cards to `9. Weather Stations`.
+  - Fixed right-edge clipping in `3. Geology` and `7. Food` tabs by computing button widths inside `info_section`.
+- **Verification:** `cargo test -p terranova-tectonics -p terranova-format -p terranova-app --release` passed: **23 passed, 0 failed, 0 warnings** (`terranova-tectonics`: 8/8 in 0.13s; `terranova-format`: 14/14; `terranova-app`: 1/1).
+
+
+## Tier B Autonomous Wilson-Cycle Tectonics (3×3 Torque Balance, Back-Arc Rollback & Ocean Plate Lifecycle)
+
+- **3×3 Spherical Torque-Balance Plate Solver (`terranova-tectonics/src/simulation.rs`):**
+  - Added `TectonicSimConfig::autonomous_wilson_cycle` (default `true`) and exact `D · ω = T` solver (`update_torque_balance_motion` + `solve_3x3_linear`) inspired by World Orogen V2's `torque-balance.js`:
+    - **Basal Mantle Drag Tensor (`Σ c (I - r rᵀ)`):** 3.2× stronger drag under thick continental roots so continents drift realistically slower (`2–4.5 cm/yr`) than oceanic plates (`5–10 cm/yr`).
+    - **Cold Slab Pull & Resistance:** Subducting oceanic crust (`age > 25 Ma`) pulls toward trenches (`∝ sqrt(age)`) with mantle slab sinking resistance limiting terminal speed.
+    - **Mid-Ocean Ridge & Rift Push:** Elevated spreading axes push flanking plates apart.
+    - **Viscous Collision Lock:** Strong normal resistance across closing continental sutures with weak shear resistance so colliding continents pivot and dock like a zipper.
+    - **Smooth Speed Saturation (`v / sqrt(1 + (v/S)²)`) & 6 Ma Relaxation:** Prevents jerky velocity jumps or runaway plate speeds.
+- **Back-Arc Slab Rollback (`apply_backarc_rollback`):**
+  - Old cold subducting slabs (`age > 85 Ma`) stretch and thin the overriding margin behind volcanic arcs, opening shallow back-arc seas (Sea of Japan / Mariana Trough style).
+- **Ocean Plate Splitting & Microplate Capture (`manage_ocean_plates`):**
+  - Absorbs tiny pure-ocean microplates (`< 1.2%` of planet surface area) into their longest neighbor to prevent spinning specks, and splits oversized pure-ocean plates (`> 24%` of surface area) along fresh mid-ocean ridges so seafloor stays geologically young.
+- **UI Exposure (`terranova-app/src/ui.rs`):** Added the `Autonomous Wilson-Cycle Torque Balance (Slab Pull, Ridge Push, Back-Arcs)` toggle in `2. Tectonics` (automatically active in Creator's Tectonic Genesis & Preview as well).
+- **Verification:** `cargo test -p terranova-tectonics -p terranova-app --release` passed: **10 passed, 0 failed, 0 warnings** (including the 100 Ma `tier_b_autonomous_wilson_cycle_drives_plates_smoothly_for_100_ma` test in `0.14s`).
+
+
+## UI Panel Resize & Windows AMD Flicker Fixes
+
+- **Right Inspector Resize Fix (`terranova-app/src/ui.rs`):** Switched `draw_right_inspector` from `ScrollArea::vertical()` to `ScrollArea::both()` (with `ScrollBarVisibility::VisibleWhenNeeded`), removed `set_min_width(available_width)` from `collapsible_section`, and widened `Panel::right("right_inspector")` to `280..=720 px` so wide headers/ComboBoxes never force the panel to snap back when shrunk.
+- **Windows Full-Window Flicker Fix (`terranova-app/src/main.rs`):** Defaulted `eframe` / `wgpu` on Windows to native `Backends::DX12` (overridable via `WGPU_BACKEND`), eliminating AMD Radeon / Windows DWM Vulkan-DXGI swapchain full-window flashes.
+
+
+## Uncapped Heightmap Land–Ocean Smoothing Curves & Strength Controls
+
+- **Controllable Smoothing Curves (`terranova-format/src/import.rs`, `lib.rs`):**
+  - Uncapped `coast_smooth_km` (`O(N)` BFS across the geodesic mesh regardless of distance, slider `0..=1,500 km` with `SliderClamping::Never` so any value can be typed).
+  - Added `coast_smooth_strength` (`0..=100%`, default `85%`, blending raw vs feathered elevation and scaling coastal Laplacian passes `0..=4`), `CoastSmoothTarget` (`Land & Ocean` / `Land Only` / `Ocean Only`), `CoastSmoothCurve` (`S-Curve`, `Linear`, `Wide Shelf`, `Steep Coast`), and continuous `coast_smooth_shape` power exponent (`0.25..=4.0`).
+- **Live Curve Profile Preview (`terranova-app/src/ui.rs`):** Added a compact live mini-graph inside Creator Card 4 & Workbench Import visualizing the exact elevation transition ramp from shoreline (`0 km`) to `coast_smooth_km`.
+- **Verification:** `cargo test -p terranova-format -p terranova-app --release` passed: **15 passed, 0 failed, 0 warnings**.
+
+
+## Release v1.3.0 — Packaging & Polish
+
+- **Live Creator Heightmap Land–Ocean Smoothing Preview (`terranova-format/src/import.rs`, `terranova-app/src/main.rs`):** Applied `smooth_preview_grid_land_ocean` directly to the Creator Step 4 preview texture so distance, strength, target, curve preset, and power exponent adjustments update the preview map in real time before entering the Workbench.
+- **Creator Draft Load Fix (`terranova-app/src/wizard.rs`, `state.rs`, `main.rs`):** Added `📂 Load Creator Draft (.tnpx)` on the Start Screen and Creator Card 4, synced `LoadedPixelDraft` back into `CreateProjectState`, and added cross-level resampling in `LoadedCreatorTerrain`.
+- **Version Bump & Release Packaging (`Cargo.toml`, `README.md`):** Bumped workspace version to `1.3.0`, updated `README.md` for Milestone 7 (Geology, 15 Minerals, Food/Habitability), Tier A + Tier B Wilson-Cycle Tectonics, Relief Synthesizer v2, `.awx`/`.awxm` extensions, `docs/EXPORTS_FORMAT.md`, and Windows DX12 default backend. Verified `.ref_repos/` (excluded via `.git/info/exclude`) is strictly excluded from git commits and release archives.

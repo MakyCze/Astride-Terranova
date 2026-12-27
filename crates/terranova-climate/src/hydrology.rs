@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use terranova_core::{GeodesicMesh, PlanetParams, PlanetTerrain};
 
+use crate::geology::{GeologyState, RockClass};
 use crate::state::AnnualClimate;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +209,19 @@ pub fn solve_hydrology(
     climate: &AnnualClimate,
     cfg: &HydrologyConfig,
 ) -> HydrologyState {
+    solve_hydrology_with_geology(mesh, params, terrain, climate, None, cfg)
+}
+
+/// Solves global Priority-Flood hydrology with optional Surface Geology bedrock permeability,
+/// karst underground drainage, and evaporite salinity feedback.
+pub fn solve_hydrology_with_geology(
+    mesh: &GeodesicMesh,
+    params: &PlanetParams,
+    terrain: &PlanetTerrain,
+    climate: &AnnualClimate,
+    geology: Option<&GeologyState>,
+    cfg: &HydrologyConfig,
+) -> HydrologyState {
     let n = mesh.cell_count();
     let has_liquid = params.has_surface_liquid() && !climate.sublimation_warning;
 
@@ -309,7 +323,43 @@ pub fn solve_hydrology(
             // Permanent deep-freeze glacier cells hold back part of snow as ice rather than instant liquid runoff
             let warm_max = s_temp[0].max(s_temp[1]).max(s_temp[2]).max(s_temp[3]);
             let melt_frac = ((warm_max - (freeze_c - 4.0)) / 8.0).clamp(0.15, 1.0);
-            let ann_runoff_mm = ((ann_p - aet).max(0.0) * (0.35 + 0.65 * melt_frac)).max(0.0);
+            let geo_runoff_mult = if let Some(geo) = geology {
+                if i < geo.rock_class.len() {
+                    match geo.rock_class[i] {
+                        RockClass::Granite
+                        | RockClass::CratonShield
+                        | RockClass::Gneiss
+                        | RockClass::Greenstone
+                        | RockClass::Ophiolite => 1.14,
+                        RockClass::Basalt
+                        | RockClass::AndesiteRhyolite
+                        | RockClass::SlateSchist
+                        | RockClass::Shale => 1.08,
+                        RockClass::Limestone => {
+                            // Humid karst sinks surface runoff into underground caverns
+                            (1.0 - 0.34 * geo.solubility[i].clamp(0.0, 1.0)).clamp(0.62, 1.0)
+                        }
+                        RockClass::Sandstone => 0.86,
+                        RockClass::YoungSediment => {
+                            if geo.is_erg.get(i).copied().unwrap_or(false) {
+                                0.68
+                            } else {
+                                0.92
+                            }
+                        }
+                        RockClass::EvaporiteSalt => 0.78,
+                        RockClass::OceanFloor => 1.0,
+                    }
+                } else {
+                    1.0
+                }
+            } else {
+                1.0
+            };
+            let ann_runoff_mm = ((ann_p - aet).max(0.0)
+                * (0.35 + 0.65 * melt_frac)
+                * geo_runoff_mult)
+                .max(0.0);
 
             // Distribute snowmelt into the warmest quarters (spring/summer freshet!)
             let mut melt_w = [0.0_f32; 4];

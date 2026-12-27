@@ -10,8 +10,9 @@ use glam::DVec3;
 use rayon::prelude::*;
 use terranova_climate::{
     AnnualClimate, BiomeKind, BiomeMap, BiomePalette, ClimateKeyframe, CryoClass, CryosphereState,
-    CustomBiomeDef, HydrologyState, InstantWeatherSample, InverseClimateReport, LakeKind,
-    OceanForcingCoupling, TempSourceLayer, VerticalForcingDir, WindForcingLayer, WindForcingMode,
+    CustomBiomeDef, FoodState, GeologyState, HydrologyState, InstantWeatherSample,
+    InverseClimateReport, LakeKind, LifestyleKind, OceanForcingCoupling, ResourceViewMode,
+    RockClass, StapleKind, TempSourceLayer, VerticalForcingDir, WindForcingLayer, WindForcingMode,
     biome_color_and_name_with_palette, evaluate_temp_source_c,
     resolve_biome_override_with_palette,
 };
@@ -40,6 +41,9 @@ struct M5RenderCtx<'a> {
     cryosphere: Option<&'a CryosphereState>,
     biome_map: Option<&'a BiomeMap>,
     inverse_report: Option<&'a InverseClimateReport>,
+    geology: Option<&'a GeologyState>,
+    resource_view_mode: ResourceViewMode,
+    food: Option<&'a FoodState>,
     custom_biomes: &'a [CustomBiomeDef],
     biome_override: &'a [u16],
     biome_palette: BiomePalette,
@@ -76,6 +80,9 @@ pub fn rebuild_preview_textures(state: &mut WorldState) {
         cryosphere: state.cryosphere.as_ref(),
         biome_map: state.biome_map.as_ref(),
         inverse_report: state.inverse_report.as_ref(),
+        geology: state.geology.as_ref(),
+        resource_view_mode: state.resource_view_mode,
+        food: state.food.as_ref(),
         custom_biomes: &state.climate_cfg.custom_biomes,
         biome_override: &terrain.biome_override,
         biome_palette: state.biome_palette,
@@ -643,6 +650,9 @@ pub fn rebuild_zoom_detail_tile(state: &mut WorldState, uv_bounds: [f64; 4]) -> 
         cryosphere: state.cryosphere.as_ref(),
         biome_map: state.biome_map.as_ref(),
         inverse_report: state.inverse_report.as_ref(),
+        geology: state.geology.as_ref(),
+        resource_view_mode: state.resource_view_mode,
+        food: state.food.as_ref(),
         custom_biomes: &state.climate_cfg.custom_biomes,
         biome_override: &terrain.biome_override,
         biome_palette: state.biome_palette,
@@ -1414,6 +1424,93 @@ fn shade_base_pixel(
                 }
             }
             base
+        }
+        MapOverlay::SurfaceGeology => {
+            if let Some(geo) = m5.geology {
+                if is_land {
+                    geo.rock_class
+                        .get(cell)
+                        .copied()
+                        .unwrap_or(RockClass::OceanFloor)
+                        .map_rgb()
+                } else {
+                    [26, 46, 76]
+                }
+            } else if is_land {
+                [56, 62, 74]
+            } else {
+                [20, 34, 56]
+            }
+        }
+        MapOverlay::MineralResources => {
+            if let Some(geo) = m5.geology {
+                geo.resource_overlay_rgb(cell, is_land, m5.resource_view_mode)
+            } else if is_land {
+                [48, 54, 66]
+            } else {
+                [18, 30, 48]
+            }
+        }
+        MapOverlay::SoilFertility => {
+            if let Some(fd) = m5.food {
+                fd.soil_overlay_rgb(cell, is_land)
+            } else if is_land {
+                [56, 62, 70]
+            } else {
+                [20, 34, 56]
+            }
+        }
+        MapOverlay::FarmlandSuitability => {
+            if let Some(fd) = m5.food {
+                fd.farmland_overlay_rgb(cell, is_land)
+            } else if is_land {
+                [52, 58, 66]
+            } else {
+                [20, 34, 56]
+            }
+        }
+        MapOverlay::StapleFoods => {
+            if let Some(fd) = m5.food {
+                if is_land {
+                    fd.best_staple
+                        .get(cell)
+                        .copied()
+                        .unwrap_or(StapleKind::None)
+                        .map_rgb()
+                } else {
+                    [20, 36, 58]
+                }
+            } else if is_land {
+                [50, 56, 64]
+            } else {
+                [20, 34, 56]
+            }
+        }
+        MapOverlay::PrimaryLifestyles => {
+            if let Some(fd) = m5.food {
+                if is_land {
+                    fd.primary_lifestyle
+                        .get(cell)
+                        .copied()
+                        .unwrap_or(LifestyleKind::Uninhabited)
+                        .map_rgb()
+                } else {
+                    [20, 36, 58]
+                }
+            } else if is_land {
+                [50, 56, 64]
+            } else {
+                [20, 34, 56]
+            }
+        }
+        MapOverlay::PopulationCapacity => {
+            if let Some(fd) = m5.food {
+                fd.population_overlay_rgb(cell, is_land)
+            } else if is_land {
+                [46, 52, 62]
+            } else {
+                [18, 30, 48]
+            }
         }
         MapOverlay::WeatherComposite
         | MapOverlay::LiveWeatherAwx
@@ -2708,6 +2805,139 @@ pub fn draw_map_legend(painter: &egui::Painter, viewport_rect: Rect, state: &Wor
                     Pos2::new(card_rect.left() + 28.0, y + 6.0),
                     egui::Align2::LEFT_CENTER,
                     *lbl,
+                    egui::FontId::proportional(10.5),
+                    Color32::from_rgb(218, 230, 245),
+                );
+            }
+        }
+        MapOverlay::SurfaceGeology
+        | MapOverlay::MineralResources
+        | MapOverlay::SoilFertility
+        | MapOverlay::FarmlandSuitability
+        | MapOverlay::StapleFoods
+        | MapOverlay::PrimaryLifestyles
+        | MapOverlay::PopulationCapacity => {
+            let (title, rows): (&str, Vec<([u8; 3], String)>) = match state.overlay {
+                MapOverlay::SurfaceGeology => {
+                    let mut r = Vec::new();
+                    if let Some(ref geo) = state.geology {
+                        for &(rc, pct) in geo.rock_coverage.iter().take(8) {
+                            r.push((rc.map_rgb(), format!("{} ({pct:.1}%)", rc.label())));
+                        }
+                    } else {
+                        for rc in [
+                            RockClass::YoungSediment,
+                            RockClass::Sandstone,
+                            RockClass::Limestone,
+                            RockClass::Basalt,
+                            RockClass::Granite,
+                            RockClass::CratonShield,
+                        ] {
+                            r.push((rc.map_rgb(), rc.label().to_owned()));
+                        }
+                    }
+                    ("SURFACE GEOLOGY (BEDROCK)", r)
+                }
+                MapOverlay::MineralResources => {
+                    let mut r = Vec::new();
+                    match state.resource_view_mode {
+                        ResourceViewMode::ByTechAge(age) => {
+                            for &rk in age.active_resources().iter().take(8) {
+                                r.push((rk.map_rgb(), rk.label().to_owned()));
+                            }
+                        }
+                        ResourceViewMode::BronzePotential => {
+                            r.push(([228, 168, 72], "High Bronze Potential (Cu×Sn×Fuel)".to_owned()));
+                        }
+                        ResourceViewMode::IronPotential => {
+                            r.push(([216, 84, 72], "High Iron Potential (Fe×Fuel)".to_owned()));
+                        }
+                        ResourceViewMode::FuelPotential => {
+                            r.push(([96, 198, 112], "High Fuel (Timber / Peat / Coal)".to_owned()));
+                        }
+                        ResourceViewMode::SingleResource(rk) => {
+                            r.push((rk.map_rgb(), rk.label().to_owned()));
+                        }
+                    }
+                    ("MINERAL & FUEL DEPOSITS", r)
+                }
+                MapOverlay::SoilFertility => (
+                    "SOIL FERTILITY",
+                    vec![
+                        ([52, 134, 72], "0.80–1.00  Alluvium / Loess / Chernozem".to_owned()),
+                        ([134, 174, 84], "0.50–0.80  Volcanic / Temperate Loam".to_owned()),
+                        ([186, 152, 98], "0.25–0.50  Leached Laterite / Podzol".to_owned()),
+                        ([126, 118, 108], "0.00–0.25  Arid Sand / Salt / Rock".to_owned()),
+                    ],
+                ),
+                MapOverlay::FarmlandSuitability => (
+                    "FARMLAND SUITABILITY",
+                    vec![
+                        ([74, 214, 96], "Excellent Rain-Fed Cropland".to_owned()),
+                        ([108, 126, 76], "Marginal Rain-Fed Farmland".to_owned()),
+                        ([72, 232, 214], "Irrigated Only (River / Canal Oasis)".to_owned()),
+                        ([54, 58, 64], "Non-Arable / Unfarmable".to_owned()),
+                    ],
+                ),
+                MapOverlay::StapleFoods => (
+                    "ARCHETYPAL STAPLE FOODS",
+                    StapleKind::ALL
+                        .iter()
+                        .skip(1)
+                        .map(|&s| (s.map_rgb(), s.label().to_owned()))
+                        .collect(),
+                ),
+                MapOverlay::PrimaryLifestyles => (
+                    "PRIMARY LIFESTYLES",
+                    LifestyleKind::ALL
+                        .iter()
+                        .map(|&l| (l.map_rgb(), l.label().to_owned()))
+                        .collect(),
+                ),
+                _ => (
+                    "CARRYING CAPACITY (PEOPLE / KM²)",
+                    vec![
+                        ([244, 78, 62], "120+ / km²  Multi-Harvest Heartland".to_owned()),
+                        ([234, 198, 78], "30–80 / km²  Dense Farming".to_owned()),
+                        ([86, 158, 138], "2–15 / km²   Fallow / Herding".to_owned()),
+                        ([48, 68, 98], "0.05–2 / km² Coastal / Wild Foragers".to_owned()),
+                    ],
+                ),
+            };
+            let card_h = 34.0 + rows.len() as f32 * 18.0;
+            let card_rect = Rect::from_min_size(
+                Pos2::new(viewport_rect.left() + 12.0, viewport_rect.bottom() - card_h - 12.0),
+                Vec2::new(244.0, card_h),
+            );
+            painter.rect_filled(
+                card_rect,
+                CornerRadius::same(7),
+                Color32::from_rgba_unmultiplied(12, 17, 28, 226),
+            );
+            painter.rect_stroke(
+                card_rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, Color32::from_rgb(56, 76, 108)),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                Pos2::new(card_rect.left() + 10.0, card_rect.top() + 8.0),
+                egui::Align2::LEFT_TOP,
+                title,
+                egui::FontId::proportional(11.5),
+                Color32::from_rgb(174, 228, 200),
+            );
+            for (idx, (c, lbl)) in rows.iter().enumerate() {
+                let y = card_rect.top() + 28.0 + idx as f32 * 18.0;
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(card_rect.left() + 10.0, y), Vec2::splat(11.0)),
+                    CornerRadius::same(2),
+                    Color32::from_rgb(c[0], c[1], c[2]),
+                );
+                painter.text(
+                    Pos2::new(card_rect.left() + 26.0, y + 5.5),
+                    egui::Align2::LEFT_CENTER,
+                    lbl,
                     egui::FontId::proportional(10.5),
                     Color32::from_rgb(218, 230, 245),
                 );

@@ -21,9 +21,10 @@ pub use coastline::{
     compute_signed_coast_distance_km,
 };
 pub use erosion::{
-    ClimateErosionConfig, ErosionConfig, apply_climate_coupled_erosion, apply_geological_erosion,
+    AnalyticalCarveConfig, ClimateErosionConfig, ErosionConfig, apply_analytical_fluvial_carving,
+    apply_climate_coupled_erosion, apply_geological_erosion, apply_lithology_relief_feedback,
 };
-pub use generator::{ScratchGenConfig, generate_from_scratch};
+pub use generator::{ScratchGenConfig, ScratchGenMode, generate_from_scratch};
 pub use landmass::{
     apply_shoreline_to_landmass, erase_landmass, keep_only_landmass, segment_landmasses,
     shift_landmass_elevation,
@@ -34,6 +35,7 @@ pub use plates::{
     recount_plate_cells,
 };
 pub use relief::{
-    ReliefSynthConfig, infer_tectonics_from_relief_masks, synthesize_nontectonic_terrain_from_masks,
+    ReliefSynthConfig, ReliefSynthStyle, infer_tectonics_from_relief_masks,
+    synthesize_nontectonic_terrain_from_masks,
 };
 pub use simulation::{TectonicSimConfig, TectonicSnapshot, TectonicState, rodrigues_rotate};

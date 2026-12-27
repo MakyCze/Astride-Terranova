@@ -21,7 +21,8 @@ use terranova_format::{
     map_globe_uv_to_source,
 };
 use terranova_tectonics::{
-    BrushKind, BrushSettings, BrushShape, brush_preview_outline_units, segment_landmasses,
+    BrushKind, BrushSettings, BrushShape, ReliefSynthConfig, brush_preview_outline_units,
+    segment_landmasses, synthesize_nontectonic_terrain_from_masks,
 };
 
 use crate::render_2d::{compute_map_rect, visible_uv_window};
@@ -1521,6 +1522,84 @@ impl PixelMapCanvas {
             planet.min_bathymetry_m as f32,
             planet.max_elevation_m as f32,
         )
+    }
+
+    /// Synthesizes full geological 3D terrain (oriented fold-and-thrust ridges, cratons,
+    /// active/passive margins, rifts, and analytical river carving) directly onto this 2D Pixel
+    /// Map Canvas for live prototyping before baking to the final world mesh!
+    pub fn synthesize_terrain_preview(
+        &mut self,
+        planet: &PlanetParams,
+        cfg: &ReliefSynthConfig,
+    ) {
+        self.finish_stroke();
+        self.push_full_undo();
+
+        let proxy_lvl = if self.width > 2048 { 7 } else { 6 };
+        let mesh = GeodesicMesh::build(proxy_lvl);
+        let mut terrain = self.bake_to_geodesic_terrain(&mesh, planet);
+        synthesize_nontectonic_terrain_from_masks(&mesh, planet, &mut terrain, cfg);
+
+        let wi = self.width as usize;
+        let hi = self.height as usize;
+        let sea = planet.sea_level_m as f32;
+        let min_bath = planet.min_bathymetry_m as f32;
+        let min_dry = planet.min_dry_land_m as f32;
+        let max_el = planet.max_elevation_m as f32;
+        let has_liq = planet.has_surface_liquid();
+
+        // Subtle high-freq micro-relief so 64x zoom on high-res pixel maps stays organic
+        let mut micro = FastNoiseLite::with_seed((cfg.seed & 0x7fff_ffff) as i32 ^ 0x5A3C);
+        micro.set_noise_type(Some(NoiseType::OpenSimplex2));
+        micro.set_fractal_type(Some(FractalType::FBm));
+        micro.set_fractal_octaves(Some(3));
+        micro.set_frequency(Some(24.0));
+        let micro_amp = 95.0 * cfg.detail_ruggedness.clamp(0.1, 1.5);
+
+        self.elev_u16
+            .par_chunks_mut(wi)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let v = (y as f64 + 0.5) / hi as f64;
+                for x in 0..wi {
+                    let idx = y * wi + x;
+                    let u = (x as f64 + 0.5) / wi as f64;
+                    let unit = unit_from_uv(u, v);
+                    let (verts, w) = mesh.locate_barycentric(unit);
+                    let mut el = terrain.elevation_m[verts[0]] * (w[0] as f32)
+                        + terrain.elevation_m[verts[1]] * (w[1] as f32)
+                        + terrain.elevation_m[verts[2]] * (w[2] as f32);
+
+                    let is_land = !has_liq || self.land_mask[idx] != 0;
+                    let kind = u8_to_region(self.relief_mask[idx]);
+                    if is_land {
+                        let m_scale = match kind {
+                            TerrainRegionKind::Flatlands | TerrainRegionKind::Lowlands => 0.15,
+                            TerrainRegionKind::Mountains | TerrainRegionKind::ExtremePeaks => 1.35,
+                            _ => 0.55,
+                        };
+                        el += micro.get_noise_3d(unit.x, unit.y, unit.z) * micro_amp * m_scale;
+                        if cfg.preserve_coastlines {
+                            if kind == TerrainRegionKind::RiftValley && min_dry < sea - 10.0 {
+                                el = el.clamp(min_dry, max_el);
+                            } else {
+                                el = el.clamp((sea + 8.0).min(max_el), max_el);
+                            }
+                        } else {
+                            el = el.clamp(min_bath, max_el);
+                        }
+                    } else if cfg.preserve_coastlines {
+                        el = el.clamp(min_bath, (sea - 10.0).max(min_bath));
+                    } else {
+                        el = el.clamp(min_bath, max_el);
+                    }
+                    row[x] = encode_elev(el, min_bath, max_el);
+                }
+            });
+
+        self.two_tone_mode = false;
+        self.overlay = MapOverlay::Elevation;
+        self.mark_dirty();
     }
 
     /// Bakes this native 2D Pixel Map (including all Coast/Shoreline masks, Relief masks &

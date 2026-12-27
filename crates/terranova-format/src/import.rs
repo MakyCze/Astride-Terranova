@@ -30,6 +30,11 @@ pub fn earth_heightmap_import_options() -> MapImportOptions {
         adjustments: HeightmapAdjustments::default(),
         source_projection: SourceProjection::Equirectangular,
         lat_span_deg: 90.0,
+        coast_smooth_km: 0.0,
+        coast_smooth_strength: 0.85,
+        coast_smooth_curve: CoastSmoothCurve::Smoothstep,
+        coast_smooth_shape: 1.0,
+        coast_smooth_target: CoastSmoothTarget::Both,
     }
 }
 
@@ -363,6 +368,82 @@ pub enum MapImportKind {
     },
 }
 
+/// Elevation transition curve profile used by heightmap land-ocean smoothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CoastSmoothCurve {
+    /// Classic S-curve: gentle shoreline + smooth blend into interior/abyss.
+    #[default]
+    Smoothstep,
+    /// Constant-slope linear ramp from shoreline to `coast_smooth_km`.
+    Linear,
+    /// Concave shelf: stays low/shallow near the shore, then rises/drops steeper further out.
+    WideShelf,
+    /// Convex cliff/fjord: rises/drops quickly off the shoreline, then levels out.
+    SteepCoast,
+}
+
+impl CoastSmoothCurve {
+    pub const ALL: [Self; 4] = [
+        Self::Smoothstep,
+        Self::Linear,
+        Self::WideShelf,
+        Self::SteepCoast,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smoothstep => "S-Curve",
+            Self::Linear => "Linear",
+            Self::WideShelf => "Wide Shelf",
+            Self::SteepCoast => "Steep Coast",
+        }
+    }
+
+    /// Evaluates the normalized transition ramp `f(u) ∈ [0, 1]` at normalized distance `u ∈ [0, 1]`
+    /// from the coastline, biased by continuous `shape` exponent (`0.25..=4.0`, `1.0` = neutral).
+    #[inline]
+    pub fn eval(self, u: f32, shape: f32) -> f32 {
+        let u = u.clamp(0.0, 1.0);
+        let base = match self {
+            Self::Smoothstep => u * u * (3.0 - 2.0 * u),
+            Self::Linear => u,
+            Self::WideShelf => u * u,
+            Self::SteepCoast => 1.0 - (1.0 - u) * (1.0 - u),
+        };
+        let exp = shape.clamp(0.25, 4.0);
+        base.powf(exp).clamp(0.0, 1.0)
+    }
+}
+
+/// Which side(s) of the shoreline receive heightmap land-ocean transition smoothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CoastSmoothTarget {
+    #[default]
+    Both,
+    LandOnly,
+    OceanOnly,
+}
+
+impl CoastSmoothTarget {
+    pub const ALL: [Self; 3] = [Self::Both, Self::LandOnly, Self::OceanOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Land & Ocean",
+            Self::LandOnly => "Land Only",
+            Self::OceanOnly => "Ocean Only",
+        }
+    }
+}
+
+fn default_coast_smooth_strength() -> f32 {
+    0.85
+}
+
+fn default_coast_smooth_shape() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapImportOptions {
     pub kind: MapImportKind,
@@ -376,6 +457,22 @@ pub struct MapImportOptions {
     /// are not pinched into the poles.
     #[serde(default = "default_lat_span_deg")]
     pub lat_span_deg: f32,
+    /// Uncapped coastline land-ocean elevation transition smoothing distance in km (`0` = off).
+    /// Smoothly feathers abrupt coastal cliffs and sheer shelf drop-offs toward sea level without moving coastlines.
+    #[serde(default)]
+    pub coast_smooth_km: f32,
+    /// Overall intensity of coastline transition smoothing (`0.0..=1.0`, default `0.85`).
+    #[serde(default = "default_coast_smooth_strength")]
+    pub coast_smooth_strength: f32,
+    /// Shape profile of the transition curve from shoreline (`0 km`) to `coast_smooth_km`.
+    #[serde(default)]
+    pub coast_smooth_curve: CoastSmoothCurve,
+    /// Continuous power-law curve bias (`0.25..=4.0`; `<1` = steeper near coast, `>1` = wider flat shelf).
+    #[serde(default = "default_coast_smooth_shape")]
+    pub coast_smooth_shape: f32,
+    /// Whether to smooth both sides of the shoreline, land only, or ocean only.
+    #[serde(default)]
+    pub coast_smooth_target: CoastSmoothTarget,
 }
 
 impl Default for MapImportOptions {
@@ -391,6 +488,11 @@ impl Default for MapImportOptions {
             adjustments: HeightmapAdjustments::default(),
             source_projection: SourceProjection::Equirectangular,
             lat_span_deg: 90.0,
+            coast_smooth_km: 0.0,
+            coast_smooth_strength: 0.85,
+            coast_smooth_curve: CoastSmoothCurve::Smoothstep,
+            coast_smooth_shape: 1.0,
+            coast_smooth_target: CoastSmoothTarget::Both,
         }
     }
 }
@@ -998,8 +1100,12 @@ impl ImportPreviewSource {
         let adj = opts.adjustments;
 
         let mut rgba = vec![0u8; out_w * out_h * 4];
-        let mut land_px = 0usize;
         let total_px = (out_w * out_h).max(1);
+        let mut elev_buf = vec![0.0_f32; total_px];
+        let mut land_buf = vec![false; total_px];
+        let mut norm_buf = vec![0.0_f32; total_px];
+        let mut mapped_buf = vec![false; total_px];
+        let mut land_px = 0usize;
 
         for y in 0..out_h {
             let v = (y as f64 + 0.5) / out_h as f64;
@@ -1081,45 +1187,215 @@ impl ImportPreviewSource {
                     }
                 };
 
+                let idx = y * out_w + x;
+                elev_buf[idx] = elev;
+                land_buf[idx] = is_land;
+                norm_buf[idx] = norm_v;
+                mapped_buf[idx] = mapped.is_some();
                 if is_land {
                     land_px += 1;
                 }
-
-                let rgb = match mode {
-                    PreviewRenderMode::Hypsometric => hypsometric_rgb(
-                        elev,
-                        is_land,
-                        sea,
-                        min_dry,
-                        min_bath,
-                        max_el,
-                        liquid_rgb,
-                        matches!(opts.kind, MapImportKind::TwoToneLandmask { .. }),
-                    ),
-                    PreviewRenderMode::Grayscale => {
-                        let g = (norm_v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                        [g, g, g]
-                    }
-                    PreviewRenderMode::LandOceanMask => {
-                        if mapped.is_none() {
-                            [14, 24, 42] // Padded ocean margin
-                        } else if is_land {
-                            [132, 198, 124]
-                        } else {
-                            [28, 66, 118]
-                        }
-                    }
-                };
-
-                let off = (y * out_w + x) * 4;
-                rgba[off] = rgb[0];
-                rgba[off + 1] = rgb[1];
-                rgba[off + 2] = rgb[2];
-                rgba[off + 3] = 255;
             }
         }
 
+        // Apply live Land-Ocean Transition Smoothing directly in Creator Heightmap Preview!
+        if let MapImportKind::Heightmap {
+            min_elevation_m,
+            max_elevation_m,
+            ..
+        } = opts.kind
+            && opts.coast_smooth_km > 0.5
+            && opts.coast_smooth_strength > 1e-3
+        {
+            smooth_preview_grid_land_ocean(
+                out_w,
+                out_h,
+                params,
+                opts,
+                &land_buf,
+                &mut elev_buf,
+            );
+            let span = (max_elevation_m - min_elevation_m).max(1.0);
+            for i in 0..total_px {
+                norm_buf[i] = ((elev_buf[i] - min_elevation_m) / span).clamp(0.0, 1.0);
+            }
+        }
+
+        for i in 0..total_px {
+            let elev = elev_buf[i];
+            let is_land = land_buf[i];
+            let norm_v = norm_buf[i];
+            let is_mapped = mapped_buf[i];
+
+            let rgb = match mode {
+                PreviewRenderMode::Hypsometric => hypsometric_rgb(
+                    elev,
+                    is_land,
+                    sea,
+                    min_dry,
+                    min_bath,
+                    max_el,
+                    liquid_rgb,
+                    matches!(opts.kind, MapImportKind::TwoToneLandmask { .. }),
+                ),
+                PreviewRenderMode::Grayscale => {
+                    let g = (norm_v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    [g, g, g]
+                }
+                PreviewRenderMode::LandOceanMask => {
+                    if !is_mapped {
+                        [14, 24, 42] // Padded ocean margin
+                    } else if is_land {
+                        [132, 198, 124]
+                    } else {
+                        [28, 66, 118]
+                    }
+                }
+            };
+
+            let off = i * 4;
+            rgba[off] = rgb[0];
+            rgba[off + 1] = rgb[1];
+            rgba[off + 2] = rgb[2];
+            rgba[off + 3] = 255;
+        }
+
         (rgba, land_px as f32 / total_px as f32)
+    }
+}
+
+/// Fast `O(W*H)` 2D equirectangular coastline distance + curve transition smoothing for live Creator previews.
+fn smooth_preview_grid_land_ocean(
+    w: usize,
+    h: usize,
+    params: &PlanetParams,
+    opts: &MapImportOptions,
+    land_mask: &[bool],
+    elev: &mut [f32],
+) {
+    use std::collections::VecDeque;
+
+    let total = w * h;
+    let r_km = params.radius_km().max(250.0) as f32;
+    let px_km = (std::f32::consts::PI * r_km) / (h.max(1) as f32);
+    let max_km = opts.coast_smooth_km.max(1.0);
+    let max_hops = ((max_km / px_km.max(0.5)).ceil() as u64).clamp(1, total as u64) as u32;
+    let strength = opts.coast_smooth_strength.clamp(0.0, 1.0);
+    let curve = opts.coast_smooth_curve;
+    let shape = opts.coast_smooth_shape.clamp(0.25, 4.0);
+    let do_land = matches!(
+        opts.coast_smooth_target,
+        CoastSmoothTarget::Both | CoastSmoothTarget::LandOnly
+    );
+    let do_ocean = matches!(
+        opts.coast_smooth_target,
+        CoastSmoothTarget::Both | CoastSmoothTarget::OceanOnly
+    );
+
+    let mut hops = vec![u32::MAX; total];
+    let mut queue = VecDeque::with_capacity(total / 16);
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let i = row + x;
+            let is_l = land_mask[i];
+            let xl = if x == 0 { w - 1 } else { x - 1 };
+            let xr = if x + 1 == w { 0 } else { x + 1 };
+            let coast = land_mask[row + xl] != is_l
+                || land_mask[row + xr] != is_l
+                || (y > 0 && land_mask[i - w] != is_l)
+                || (y + 1 < h && land_mask[i + w] != is_l);
+            if coast {
+                hops[i] = 0;
+                queue.push_back(i as u32);
+            }
+        }
+    }
+
+    while let Some(cu) = queue.pop_front() {
+        let c = cu as usize;
+        let nd = hops[c] + 1;
+        if nd > max_hops {
+            continue;
+        }
+        let y = c / w;
+        let x = c % w;
+        let xl = if x == 0 { w - 1 } else { x - 1 };
+        let xr = if x + 1 == w { 0 } else { x + 1 };
+        let nbs = [
+            y * w + xl,
+            y * w + xr,
+            if y > 0 { c - w } else { c },
+            if y + 1 < h { c + w } else { c },
+        ];
+        for nb in nbs {
+            if hops[nb] == u32::MAX {
+                hops[nb] = nd;
+                queue.push_back(nb as u32);
+            }
+        }
+    }
+
+    let sea = params.sea_level_m as f32;
+    let max_el = params.max_elevation_m as f32;
+    let min_bath = params.min_bathymetry_m as f32;
+
+    for i in 0..total {
+        if hops[i] == u32::MAX {
+            continue;
+        }
+        let d_km = (hops[i] as f32 + 0.5) * px_km;
+        if d_km >= max_km {
+            continue;
+        }
+        let u = (d_km / max_km).clamp(0.0, 1.0);
+        let ramp = curve.eval(u, shape);
+        let rel = elev[i] - sea;
+        if land_mask[i] && do_land {
+            if rel > 0.0 {
+                let feathered = sea + rel * (0.04 + 0.96 * ramp);
+                elev[i] = (elev[i] * (1.0 - strength) + feathered * strength).clamp(sea + 2.0, max_el);
+            }
+        } else if !land_mask[i] && do_ocean && rel < 0.0 {
+            let feathered = sea + rel * (0.02 + 0.98 * ramp);
+            elev[i] = (elev[i] * (1.0 - strength) + feathered * strength).clamp(min_bath, sea - 4.0);
+        }
+    }
+
+    let blur_passes = (strength * 2.5).round() as usize;
+    if blur_passes > 0 {
+        let mut buf = elev.to_vec();
+        for _ in 0..blur_passes {
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    let i = row + x;
+                    let is_l = land_mask[i];
+                    if hops[i] == u32::MAX || !((is_l && do_land) || (!is_l && do_ocean)) {
+                        buf[i] = elev[i];
+                        continue;
+                    }
+                    let xl = if x == 0 { w - 1 } else { x - 1 };
+                    let xr = if x + 1 == w { 0 } else { x + 1 };
+                    let mut sum = elev[i] * 2.0;
+                    let mut wt = 2.0_f32;
+                    for nb in [
+                        row + xl,
+                        row + xr,
+                        if y > 0 { i - w } else { i },
+                        if y + 1 < h { i + w } else { i },
+                    ] {
+                        if land_mask[nb] == is_l {
+                            sum += elev[nb];
+                            wt += 1.0;
+                        }
+                    }
+                    buf[i] = sum / wt;
+                }
+            }
+            elev.copy_from_slice(&buf);
+        }
     }
 }
 
@@ -1288,6 +1564,10 @@ fn import_loaded_to_terrain(
         }
     }
 
+    if !terrain.two_tone_mode && opts.coast_smooth_km > 0.5 && opts.coast_smooth_strength > 1e-3 {
+        smooth_heightmap_land_ocean_transition(mesh, params, &mut terrain, opts);
+    }
+
     segment_landmasses(mesh, params, &mut terrain);
     let report = ImportReport {
         src_width: src_w,
@@ -1297,6 +1577,118 @@ fn import_loaded_to_terrain(
         two_tone_mode: terrain.two_tone_mode,
     };
     Ok((terrain, report))
+}
+
+/// Smoothly feathers abrupt land-ocean elevation jumps within `opts.coast_smooth_km` of the coastline
+/// toward `sea_level_m` using a user-controllable curve, exponent bias, strength, and side target
+/// — without flipping a single land or ocean cell. Strictly `O(N)` BFS regardless of distance!
+fn smooth_heightmap_land_ocean_transition(
+    mesh: &GeodesicMesh,
+    params: &PlanetParams,
+    terrain: &mut PlanetTerrain,
+    opts: &MapImportOptions,
+) {
+    use std::collections::VecDeque;
+
+    let n = mesh.cell_count();
+    let r_km = params.radius_km().max(250.0);
+    let step_km = mesh.mean_spacing_km(r_km).max(1.0) as f32;
+    let max_km = opts.coast_smooth_km.max(1.0);
+    // Uncapped BFS (each cell visited at most once -> O(N) even across entire hemispheres!)
+    let max_hops = ((max_km / step_km).ceil() as u64).clamp(1, n as u64) as u32;
+    let strength = opts.coast_smooth_strength.clamp(0.0, 1.0);
+    let curve = opts.coast_smooth_curve;
+    let shape = opts.coast_smooth_shape.clamp(0.25, 4.0);
+    let target = opts.coast_smooth_target;
+
+    let mut hops = vec![u32::MAX; n];
+    let mut queue = VecDeque::with_capacity(n / 16);
+    for i in 0..n {
+        let is_l = terrain.land_mask[i];
+        if mesh
+            .cell_neighbors(i)
+            .iter()
+            .any(|&nb| terrain.land_mask[nb as usize] != is_l)
+        {
+            hops[i] = 0;
+            queue.push_back(i as u32);
+        }
+    }
+    while let Some(cu) = queue.pop_front() {
+        let c = cu as usize;
+        let nd = hops[c] + 1;
+        if nd > max_hops {
+            continue;
+        }
+        for &nbu in mesh.cell_neighbors(c) {
+            let nb = nbu as usize;
+            if hops[nb] == u32::MAX {
+                hops[nb] = nd;
+                queue.push_back(nbu);
+            }
+        }
+    }
+
+    let sea = params.sea_level_m as f32;
+    let max_el = params.max_elevation_m as f32;
+    let min_bath = params.min_bathymetry_m as f32;
+    let land_mask = &terrain.land_mask;
+    let do_land = matches!(target, CoastSmoothTarget::Both | CoastSmoothTarget::LandOnly);
+    let do_ocean = matches!(target, CoastSmoothTarget::Both | CoastSmoothTarget::OceanOnly);
+
+    // 1. Feather elevation smoothly toward sea level via chosen curve + strength
+    terrain
+        .elevation_m
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, e)| {
+            if hops[i] == u32::MAX {
+                return;
+            }
+            let d_km = (hops[i] as f32 + 0.5) * step_km;
+            if d_km >= max_km {
+                return;
+            }
+            let u = (d_km / max_km).clamp(0.0, 1.0);
+            let ramp = curve.eval(u, shape);
+            let rel = *e - sea;
+            if land_mask[i] && do_land {
+                if rel > 0.0 {
+                    let feathered = sea + rel * (0.04 + 0.96 * ramp);
+                    *e = (*e * (1.0 - strength) + feathered * strength).clamp(sea + 2.0, max_el);
+                }
+            } else if !land_mask[i] && do_ocean && rel < 0.0 {
+                let feathered = sea + rel * (0.02 + 0.98 * ramp);
+                *e = (*e * (1.0 - strength) + feathered * strength).clamp(min_bath, sea - 4.0);
+            }
+        });
+
+    // 2. Strength-scaled same-side Laplacian passes inside the coastal band to remove staircasing
+    let blur_passes = (strength * 3.5).round() as usize;
+    if blur_passes > 0 {
+        let mut buf = terrain.elevation_m.clone();
+        for _ in 0..blur_passes {
+            buf.par_iter_mut().enumerate().for_each(|(i, dst)| {
+                let is_l = land_mask[i];
+                let active = hops[i] != u32::MAX && ((is_l && do_land) || (!is_l && do_ocean));
+                if !active {
+                    *dst = terrain.elevation_m[i];
+                    return;
+                }
+                let mut sum = terrain.elevation_m[i] * 2.0;
+                let mut w = 2.0_f32;
+                for &nbu in mesh.cell_neighbors(i) {
+                    let nb = nbu as usize;
+                    if land_mask[nb] == is_l {
+                        sum += terrain.elevation_m[nb];
+                        w += 1.0;
+                    }
+                }
+                *dst = sum / w;
+            });
+            std::mem::swap(&mut terrain.elevation_m, &mut buf);
+        }
+    }
 }
 
 #[cfg(test)]

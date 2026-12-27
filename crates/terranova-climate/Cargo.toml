@@ -9,6 +9,7 @@ gpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 bytemuck.workspace = true
+fastnoise-lite.workspace = true
 flate2.workspace = true
 glam.workspace = true
 pollster = { version = "1.0.3", optional = true }

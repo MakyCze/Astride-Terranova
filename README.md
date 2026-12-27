@@ -1,4 +1,4 @@
-# Astride-Terranova v1.3.0
+# Astride-Terranova v1.3.1
 
 **Astride-Terranova** is a standalone Rust planetary geology, spherical plate tectonics, surface lithology & mineral resources, orbital insolation, hydrology, cryosphere, biome, agricultural habitability, and GPU-accelerated 5-layer climate studio built for **Project Astride** and fictional worldbuilding.
 
@@ -17,7 +17,7 @@ Design custom planets (or multi-body star systems with co-orbital worlds and mul
 
 ### Terrain, Map Import, Coastlines & Dual 2D/3D Studio
 - **Synchronized 2D Map & 3D Globe Viewports:** 2D Equirectangular & Equal-Area Mollweide views (default) plus toggleable `wgpu` ray-cast 3D Globe with axial tilt, live lighting, animated clouds, and 3D planetary rings (side-by-side or stacked with draggable splitter).
-- **Multiresolution Geodesic Mesh (`L5–L10`) & 16K Pixel Map Editor:** Geodesic icosahedral Voronoi meshes from `10,242` (`L5`) up to `10.49M` (`L10`) cells with zoom-adaptive HD detail tiles, plus a full-screen non-mesh 2D Pixel Map Editor (`512×256` up to `16384×8192`) with sparse-patch undo/redo.
+- **Multiresolution Geodesic Mesh (`L5–L11`) & 16K Pixel Map Editor:** Geodesic icosahedral Voronoi meshes from `10,242` (`L5`) up to `41.94M` (`L11`, 32 GB+ RAM) cells with zoom-adaptive HD detail tiles, plus a full-screen non-mesh 2D Pixel Map Editor (`512×256` up to `16384×8192`) with sparse-patch undo/redo.
 - **Heightmap & Two-Tone Import + Land–Ocean Smoothing:** Arbitrary aspect-ratio import with **Stretch**, **Crop 2:1**, **Ocean Pad**, and **Tile** solvers, color-palette grayscale conversion alerts, R/G/B balance, contrast/gamma/levels preview, below-sea-level dry-basin bounds, and uncapped **Land–Ocean Transition Smoothing** (`km`, strength, target, curve presets, power exponent) with live curve graph & live Creator map preview.
 - **Hybrid Generator, Relief Synthesizer v2 & Drafts:** Default **Hybrid Tectonic + Organic** continent generator, 14 paintable land/ocean height-biome relief masks with oriented asymmetric fold ridges, 5 synthesis styles, 1-pass Eurographics 2024 analytical fluvial carving, fractal-feathered soft mask borders, live preview inside the 2D Pixel Editor, and full `.tnpx` Creator draft save/load.
 
@@ -61,7 +61,7 @@ Design custom planets (or multi-body star systems with co-orbital worlds and mul
 ## Quick-Start & Usage Tutorial
 
 ### Option 1 — Run the Prebuilt Release (Windows)
-Download `Astride-Terranova-v1.3.0-windows-x86_64.zip` from the [GitHub Releases](https://github.com/MakyCze/Astride-Terranova/releases) page, extract it, and launch `terranova-app.exe` (single self-contained executable; native DirectX 12 on Windows with `WGPU_BACKEND` override; no external runtime dependencies required).
+Download `Astride-Terranova-v1.3.1-windows-x86_64.zip` from the [GitHub Releases](https://github.com/MakyCze/Astride-Terranova/releases) page, extract it, and launch `terranova-app.exe` (single self-contained executable; native DirectX 12 on Windows with `WGPU_BACKEND` override; no external runtime dependencies required).
 
 ### Option 2 — Build from Source
 Requires a recent Rust toolchain (`rustc` / `cargo` supporting Rust 2024 edition).

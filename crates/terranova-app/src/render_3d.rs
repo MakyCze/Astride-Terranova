@@ -935,6 +935,6 @@ pub fn show_3d_viewport(
     );
 
     if state.show_legend && state.view_mode == ViewMode::Globe3D {
-        draw_map_legend(&painter, viewport_rect, state);
+        draw_map_legend(ui, &painter, viewport_rect, state);
     }
 }

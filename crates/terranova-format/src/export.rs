@@ -92,6 +92,42 @@ impl Default for HeightmapExportOptions {
     }
 }
 
+/// Organic domain-warped geodesic cell lookup: applies a seamless, deterministic 3D
+/// trigonometric micro-perturbation (~0.30× cell angular spacing) before nearest-cell lookup
+/// so exported categorical maps (Biomes, Geology, Soils, Basins, Cryosphere) have natural
+/// organic boundaries instead of geometric hexagonal Voronoi edges.
+#[inline]
+fn locate_cell_organic(mesh: &GeodesicMesh, dir: glam::DVec3) -> usize {
+    let ang_step = 1.107 / (1u64 << mesh.level.min(14)) as f64;
+    let freq = (2.3 / ang_step).min(900.0);
+    let amp = ang_step * 0.30;
+    let px = dir.x * freq;
+    let py = dir.y * freq;
+    let pz = dir.z * freq;
+    let dx = (py * 1.31 + pz * 0.77).sin() * 0.65 + (pz * 2.13 - px * 1.49).cos() * 0.35;
+    let dy = (pz * 1.27 + px * 0.83).sin() * 0.65 + (px * 2.07 - py * 1.53).cos() * 0.35;
+    let dz = (px * 1.37 + py * 0.71).sin() * 0.65 + (py * 2.19 - pz * 1.43).cos() * 0.35;
+    let warped = (dir + glam::DVec3::new(dx * amp, dy * amp, dz * amp)).normalize();
+    mesh.locate_cell(warped)
+}
+
+/// Smooth triangular barycentric RGB sampler across the dual geodesic mesh (zero hex edges).
+#[inline]
+fn sample_barycentric_rgb(
+    mesh: &GeodesicMesh,
+    dir: glam::DVec3,
+    color_fn: impl Fn(usize) -> [u8; 3],
+) -> [u8; 3] {
+    let ([i0, i1, i2], [w0, w1, w2]) = mesh.locate_barycentric(dir);
+    let c0 = color_fn(i0);
+    let c1 = color_fn(i1);
+    let c2 = color_fn(i2);
+    let r = (c0[0] as f64 * w0 + c1[0] as f64 * w1 + c2[0] as f64 * w2).clamp(0.0, 255.0);
+    let g = (c0[1] as f64 * w0 + c1[1] as f64 * w1 + c2[1] as f64 * w2).clamp(0.0, 255.0);
+    let b = (c0[2] as f64 * w0 + c1[2] as f64 * w1 + c2[2] as f64 * w2).clamp(0.0, 255.0);
+    [r.round() as u8, g.round() as u8, b.round() as u8]
+}
+
 /// Exports the planetary elevation field as a 2:1 equirectangular heightmap.
 pub fn export_heightmap(
     path: &Path,
@@ -284,7 +320,7 @@ pub fn export_shaded_color_png(
                 let xp = (x + 1) % wi;
                 let e = elev[y * wi + x];
                 let u_tex = (x as f64 + 0.5) / wi as f64;
-                let cell = mesh.locate_cell(unit_from_uv(u_tex, v_tex));
+                let cell = locate_cell_organic(mesh, unit_from_uv(u_tex, v_tex));
                 let is_land = terrain.land_mask[cell];
                 let base = hypsometric_rgb(
                     e,
@@ -337,7 +373,7 @@ pub fn export_biomes_png(
             let y = idx / wi;
             let u = (x as f64 + 0.5) / wi as f64;
             let v = (y as f64 + 0.5) / hi as f64;
-            let cell = mesh.locate_cell(unit_from_uv(u, v));
+            let cell = locate_cell_organic(mesh, unit_from_uv(u, v));
             let bid = biome_map.biome_id.get(cell).copied().unwrap_or(0);
             biome_color_and_name_with_palette(bid, custom_biomes, palette).0
         })
@@ -367,7 +403,8 @@ pub fn export_rivers_and_lakes_png(
             let y = idx / wi;
             let u = (x as f64 + 0.5) / wi as f64;
             let v = (y as f64 + 0.5) / hi as f64;
-            let cell = mesh.locate_cell(unit_from_uv(u, v));
+            let dir = unit_from_uv(u, v);
+            let cell = locate_cell_organic(mesh, dir);
             if !terrain.land_mask[cell] {
                 return [14u8, 30, 56];
             }
@@ -483,7 +520,7 @@ pub fn export_rainfall_basins_png(
             let y = idx / wi;
             let u = (x as f64 + 0.5) / wi as f64;
             let v = (y as f64 + 0.5) / hi as f64;
-            let cell = mesh.locate_cell(unit_from_uv(u, v));
+            let cell = locate_cell_organic(mesh, unit_from_uv(u, v));
             if !terrain.land_mask[cell] {
                 return [16u8, 28, 48];
             }
@@ -527,7 +564,7 @@ pub fn export_cryosphere_png(
             let y = idx / wi;
             let u = (x as f64 + 0.5) / wi as f64;
             let v = (y as f64 + 0.5) / hi as f64;
-            let cell = mesh.locate_cell(unit_from_uv(u, v));
+            let cell = locate_cell_organic(mesh, unit_from_uv(u, v));
             let cc = cryosphere
                 .cryo_class
                 .get(cell)
@@ -672,7 +709,8 @@ pub fn export_geology_png(
         let v = (y as f64 + 0.5) / hi as f64;
         for x in 0..wi {
             let u = (x as f64 + 0.5) / wi as f64;
-            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
+            let dir = terranova_core::unit_from_uv(u, v);
+            let cell = locate_cell_organic(mesh, dir);
             let col = if terrain.land_mask[cell] {
                 geology.rock_class[cell].map_rgb()
             } else {
@@ -707,8 +745,10 @@ pub fn export_resources_png(
         let v = (y as f64 + 0.5) / hi as f64;
         for x in 0..wi {
             let u = (x as f64 + 0.5) / wi as f64;
-            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
-            let col = geology.resource_overlay_rgb(cell, terrain.land_mask[cell], mode);
+            let dir = terranova_core::unit_from_uv(u, v);
+            let col = sample_barycentric_rgb(mesh, dir, |c| {
+                geology.resource_overlay_rgb(c, terrain.land_mask[c], mode)
+            });
             let off = x * 3;
             row[off] = col[0];
             row[off + 1] = col[1];
@@ -738,18 +778,25 @@ pub fn export_food_map_png(
         let v = (y as f64 + 0.5) / hi as f64;
         for x in 0..wi {
             let u = (x as f64 + 0.5) / wi as f64;
-            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
-            let is_l = terrain.land_mask[cell];
+            let dir = terranova_core::unit_from_uv(u, v);
             let col = match layer {
-                FoodExportLayer::SoilFertility => food.soil_overlay_rgb(cell, is_l),
-                FoodExportLayer::Farmland => food.farmland_overlay_rgb(cell, is_l),
+                FoodExportLayer::SoilFertility => {
+                    sample_barycentric_rgb(mesh, dir, |c| food.soil_overlay_rgb(c, terrain.land_mask[c]))
+                }
+                FoodExportLayer::Farmland => {
+                    sample_barycentric_rgb(mesh, dir, |c| food.farmland_overlay_rgb(c, terrain.land_mask[c]))
+                }
+                FoodExportLayer::Population => {
+                    sample_barycentric_rgb(mesh, dir, |c| food.population_overlay_rgb(c, terrain.land_mask[c]))
+                }
                 FoodExportLayer::Staples => {
-                    if is_l { food.best_staple[cell].map_rgb() } else { [20, 36, 58] }
+                    let cell = locate_cell_organic(mesh, dir);
+                    if terrain.land_mask[cell] { food.best_staple[cell].map_rgb() } else { [20, 36, 58] }
                 }
                 FoodExportLayer::Lifestyles => {
-                    if is_l { food.primary_lifestyle[cell].map_rgb() } else { [20, 36, 58] }
+                    let cell = locate_cell_organic(mesh, dir);
+                    if terrain.land_mask[cell] { food.primary_lifestyle[cell].map_rgb() } else { [20, 36, 58] }
                 }
-                FoodExportLayer::Population => food.population_overlay_rgb(cell, is_l),
             };
             let off = x * 3;
             row[off] = col[0];
@@ -939,26 +986,29 @@ pub fn export_geology_mask_png(
         let v = (y as f64 + 0.5) / hi as f64;
         for (x, px) in row.iter_mut().enumerate() {
             let u = (x as f64 + 0.5) / wi as f64;
-            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
+            let dir = terranova_core::unit_from_uv(u, v);
             *px = match layer {
-                GeologyMaskLayer::RockClassId => geology.rock_class[cell] as u8,
+                GeologyMaskLayer::RockClassId => {
+                    let cell = locate_cell_organic(mesh, dir);
+                    geology.rock_class[cell] as u8
+                }
                 GeologyMaskLayer::RockHardness => {
-                    (geology.hardness[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                    (mesh.sample_f32(&geology.hardness, dir).clamp(0.0, 1.0) * 255.0).round() as u8
                 }
                 GeologyMaskLayer::RockSolubility => {
-                    (geology.solubility[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                    (mesh.sample_f32(&geology.solubility, dir).clamp(0.0, 1.0) * 255.0).round() as u8
                 }
                 GeologyMaskLayer::BronzePotential => {
-                    (geology.bronze_potential[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                    (mesh.sample_f32(&geology.bronze_potential, dir).clamp(0.0, 1.0) * 255.0).round() as u8
                 }
                 GeologyMaskLayer::IronPotential => {
-                    (geology.iron_potential[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                    (mesh.sample_f32(&geology.iron_potential, dir).clamp(0.0, 1.0) * 255.0).round() as u8
                 }
                 GeologyMaskLayer::FuelPotential => {
-                    (geology.fuel_potential[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                    (mesh.sample_f32(&geology.fuel_potential, dir).clamp(0.0, 1.0) * 255.0).round() as u8
                 }
                 GeologyMaskLayer::SingleResource(rk) => {
-                    (geology.resource_richness[rk.idx()][cell].clamp(0.0, 1.0) * 255.0).round()
+                    (mesh.sample_f32(&geology.resource_richness[rk.idx()], dir).clamp(0.0, 1.0) * 255.0).round()
                         as u8
                 }
             };
@@ -989,7 +1039,8 @@ pub fn export_food_mask_png(
         let v = (y as f64 + 0.5) / hi as f64;
         for (x, px) in row.iter_mut().enumerate() {
             let u = (x as f64 + 0.5) / wi as f64;
-            let cell = mesh.locate_cell(terranova_core::unit_from_uv(u, v));
+            let dir = terranova_core::unit_from_uv(u, v);
+            let cell = locate_cell_organic(mesh, dir);
             let is_l = terrain.land_mask[cell];
             *px = if !is_l {
                 0
@@ -997,22 +1048,22 @@ pub fn export_food_mask_png(
                 match layer {
                     FoodMaskLayer::SoilKindId => food.soil_kind[cell] as u8,
                     FoodMaskLayer::SoilFertility => {
-                        (food.soil_fertility[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                        (mesh.sample_f32(&food.soil_fertility, dir).clamp(0.0, 1.0) * 255.0).round() as u8
                     }
                     FoodMaskLayer::FarmlandSuitability => {
-                        (food.farmland_score[cell].clamp(0.0, 1.0) * 255.0).round() as u8
+                        (mesh.sample_f32(&food.farmland_score, dir).clamp(0.0, 1.0) * 255.0).round() as u8
                     }
                     FoodMaskLayer::GrowingMonths => {
-                        ((food.growing_months_watered[cell] / max_months).clamp(0.0, 1.0) * 255.0)
+                        ((mesh.sample_f32(&food.growing_months_watered, dir) / max_months).clamp(0.0, 1.0) * 255.0)
                             .round() as u8
                     }
                     FoodMaskLayer::HarvestsPerYear => {
-                        ((food.harvests_per_year[cell] / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8
+                        ((mesh.sample_f32(&food.harvests_per_year, dir) / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8
                     }
                     FoodMaskLayer::StapleKindId => food.best_staple[cell] as u8,
                     FoodMaskLayer::LifestyleKindId => food.primary_lifestyle[cell] as u8,
                     FoodMaskLayer::PopulationDensityLog => {
-                        let d = food.people_per_km2[cell].max(0.0);
+                        let d = mesh.sample_f32(&food.people_per_km2, dir).max(0.0);
                         (((1.0 + d).ln() / pop_denom).clamp(0.0, 1.0) * 255.0).round() as u8
                     }
                 }

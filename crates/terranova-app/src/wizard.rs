@@ -1097,9 +1097,9 @@ fn draw_wizard_map_column(
         }
     });
 
-    wizard_card(ui, "5. Geodesic Mesh Detail Level (L5 – L10)", |ui| {
+    wizard_card(ui, "5. Geodesic Mesh Detail Level (L5 – L11)", |ui| {
         let r_km = app.draft.planet.radius_km();
-        for lvl in 5u8..=10u8 {
+        for lvl in 5u8..=11u8 {
             let desc = mesh_level_description(lvl, r_km);
             let extra = match lvl {
                 5 => " [Fastest]",
@@ -1108,12 +1108,25 @@ fn draw_wizard_map_column(
                 8 => " [Very High Detail]",
                 9 => " [Ultra — ~2–4s build]",
                 10 => " [Extreme 10.5M — ~8–15s build]",
+                11 => " [⚠ MASSIVE 41.9M — 32 GB+ RAM required]",
                 _ => "",
             };
-            ui.radio_value(&mut app.draft.mesh_level, lvl, format!("{desc}{extra}"));
+            let lbl = if lvl >= 11 {
+                RichText::new(format!("{desc}{extra}")).color(Color32::from_rgb(255, 186, 98))
+            } else {
+                RichText::new(format!("{desc}{extra}"))
+            };
+            ui.radio_value(&mut app.draft.mesh_level, lvl, lbl);
+        }
+        if app.draft.mesh_level >= 11 {
+            ui.label(
+                RichText::new("⚠ High-RAM Warning: L11 (41.9M cells) peaks at ~6–10 GB RAM and takes ~30–60s to build/solve Hydrology. Keep Weather GCM at L5–L7 for fast climate runs.")
+                    .size(11.0)
+                    .color(Color32::from_rgb(255, 186, 98)),
+            );
         }
         ui.label(
-            RichText::new("You can switch cleanly between L5–L10 at any time in the workbench (L8–L10 build asynchronously in the background).")
+            RichText::new("You can switch cleanly between L5–L11 at any time in the workbench (L8–L11 build asynchronously in the background).")
                 .size(11.0)
                 .color(Color32::from_rgb(148, 172, 202)),
         );

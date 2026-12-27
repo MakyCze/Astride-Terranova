@@ -16,6 +16,19 @@ use terranova_core::{GeodesicMesh, PlanetParams, PlanetTerrain};
 use crate::geology::{GeologyState, RockClass};
 use crate::state::AnnualClimate;
 
+fn default_lake_likelihood() -> f32 {
+    0.55
+}
+fn default_min_lake_depth_m() -> f32 {
+    20.0
+}
+fn default_min_lake_cells() -> usize {
+    1
+}
+fn default_mountain_lake_suppression() -> f32 {
+    0.65
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HydrologyConfig {
     /// Multiplier on potential evapotranspiration (`0.2..=2.5`, default `1.0`).
@@ -27,6 +40,18 @@ pub struct HydrologyConfig {
     pub valley_carve_depth_m: f32,
     /// Whether to preserve current coastlines strictly during valley carving.
     pub preserve_coastline: bool,
+    /// Overall lake formation likelihood (`0.0` = none/breach all, `0.55` = Earth-like, `1.0` = maximum lakes).
+    #[serde(default = "default_lake_likelihood")]
+    pub lake_likelihood: f32,
+    /// Minimum depression depth (m) required to form a lake instead of breaching into a river (`0..=250 m`).
+    #[serde(default = "default_min_lake_depth_m")]
+    pub min_lake_depth_m: f32,
+    /// Minimum contiguous hex cells required for a lake (`1..=12`; `2+` eliminates single-hex pits).
+    #[serde(default = "default_min_lake_cells")]
+    pub min_lake_cells: usize,
+    /// Suppresses noisy small alpine/mountain lakes by breaching steep high-relief hollows (`0.0..=1.0`).
+    #[serde(default = "default_mountain_lake_suppression")]
+    pub mountain_lake_suppression: f32,
 }
 
 impl Default for HydrologyConfig {
@@ -36,6 +61,10 @@ impl Default for HydrologyConfig {
             river_threshold_m3s: 140.0,
             valley_carve_depth_m: 120.0,
             preserve_coastline: true,
+            lake_likelihood: default_lake_likelihood(),
+            min_lake_depth_m: default_min_lake_depth_m(),
+            min_lake_cells: default_min_lake_cells(),
+            mountain_lake_suppression: default_mountain_lake_suppression(),
         }
     }
 }
@@ -603,6 +632,73 @@ pub fn solve_hydrology_with_geology(
 
         let min_pit = sorted[0];
         let min_pit_e = terrain.elevation_m[min_pit];
+        let max_pit_depth_m = (spill_e - min_pit_e).max(0.0);
+
+        // Evaluate Lake Likelihood, Min Depth, Min Cells & Mountain Slope Breaching:
+        // Steep noisy mountain hollows breach their rim into rivers instead of ponding into giant hex lakes!
+        let likelihood = cfg.lake_likelihood.clamp(0.0, 1.0);
+        if likelihood <= 0.001 || sorted.len() < cfg.min_lake_cells.max(1) {
+            // Breach directly into downstream river flow
+            if q_in > 1.0 {
+                let mut cur = dep_outlet_cell[d_idx];
+                let mut hops = 0usize;
+                while cur != u32::MAX && hops < n {
+                    hops += 1;
+                    let ci = cur as usize;
+                    if !terrain.land_mask[ci] {
+                        break;
+                    }
+                    let d_next = dep_id[ci];
+                    if d_next != 0 && d_next != (d_idx as u32 + 1) {
+                        dep_inflow_m3s[(d_next - 1) as usize] += q_in;
+                        break;
+                    }
+                    cur = flow_receiver[ci];
+                }
+            }
+            continue;
+        }
+
+        // Measure local mountain steepness/elevation around the pit to suppress small noisy alpine pits
+        let mut local_relief_m = 0.0_f32;
+        for &nb in mesh.cell_neighbors(min_pit) {
+            let dh = (terrain.elevation_m[nb as usize] - min_pit_e).abs();
+            local_relief_m = local_relief_m.max(dh);
+        }
+        let sea_lvl = params.sea_level_m as f32;
+        let mtn_elev_fac = ((min_pit_e - (sea_lvl + 700.0)) / 2400.0).clamp(0.0, 1.0);
+        let steep_fac = ((local_relief_m - 220.0) / 1400.0).clamp(0.0, 1.0);
+        let mtn_penalty = cfg.mountain_lake_suppression.clamp(0.0, 1.0)
+            * (0.55 * mtn_elev_fac + 0.65 * steep_fac).clamp(0.0, 1.0);
+
+        // Likelihood scales required depth (at 0.55 -> 1.0x; at 0.15 -> 3.0x; at 1.0 -> 0.35x)
+        let like_depth_mult = (1.65 - 1.30 * likelihood).max(0.25);
+        // Single-cell mountain hollows need much deeper basins to survive breaching; broad basins survive easily
+        let size_relief_factor = 1.0 / (sorted.len() as f32).sqrt();
+        let effective_min_depth_m = cfg.min_lake_depth_m.max(0.0) * like_depth_mult
+            + mtn_penalty * 260.0 * size_relief_factor;
+
+        if max_pit_depth_m < effective_min_depth_m {
+            // Shallow or steep mountain hollow breaches cleanly into an outflow river!
+            if q_in > 1.0 {
+                let mut cur = dep_outlet_cell[d_idx];
+                let mut hops = 0usize;
+                while cur != u32::MAX && hops < n {
+                    hops += 1;
+                    let ci = cur as usize;
+                    if !terrain.land_mask[ci] {
+                        break;
+                    }
+                    let d_next = dep_id[ci];
+                    if d_next != 0 && d_next != (d_idx as u32 + 1) {
+                        dep_inflow_m3s[(d_next - 1) as usize] += q_in;
+                        break;
+                    }
+                    cur = flow_receiver[ci];
+                }
+            }
+            continue;
+        }
 
         if q_in as f64 >= total_spill_evap_m3s && sorted.len() >= 1 {
             // FRESHWATER EXORHEIC LAKE! Fills to spill point and overflows downstream.

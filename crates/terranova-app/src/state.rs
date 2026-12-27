@@ -1,7 +1,7 @@
 //! Application state, Start/Wizard/Workbench screen flow, async background world/mesh
 //! builder (for smooth L5–L10 support), adaptive undo history, and viewport configuration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,9 +29,9 @@ use terranova_climate::{
     solve_geology, solve_hydrology_with_geology,
 };
 use terranova_core::{
-    AnnualSolarProfile, GeodesicMesh, OrbitalSystem, PlanetParams, PlanetPreset, PlanetTerrain,
-    PlanetaryRing, RingBandProfile, RingPreset, SavedSecondaryWorld, SimulationMode, StarSystem,
-    StarSystemPreset, TerranovaProject, WeatherStation, compute_annual_solar_profile,
+    AnnualSolarProfile, GeodesicMesh, LandmassInfo, OrbitalSystem, PlanetParams, PlanetPreset,
+    PlanetTerrain, PlanetaryRing, RingBandProfile, RingPreset, SavedSecondaryWorld, SimulationMode,
+    StarSystem, StarSystemPreset, TerranovaProject, WeatherStation, compute_annual_solar_profile,
     mesh::EquirectLut, unit_from_lat_lon,
 };
 use terranova_format::{
@@ -45,9 +45,9 @@ use terranova_format::{
 use terranova_tectonics::{
     BrushKind, BrushSettings, ClimateErosionConfig, CoastlineOptions, ErosionConfig,
     PlateGenConfig, ReliefSynthConfig, ScratchGenConfig, TectonicState,
-    apply_climate_coupled_erosion, apply_coastline_processing, apply_lithology_relief_feedback,
-    generate_from_scratch, infer_tectonics_from_relief_masks, segment_landmasses,
-    synthesize_nontectonic_terrain_from_masks,
+    apply_climate_coupled_erosion, apply_coastline_processing, apply_geological_erosion,
+    apply_lithology_relief_feedback, generate_from_scratch, infer_tectonics_from_relief_masks,
+    segment_landmasses, synthesize_nontectonic_terrain_from_masks,
 };
 
 pub const PREVIEW_TEX_W: usize = 1024;
@@ -482,7 +482,7 @@ impl Projection2D {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MapOverlay {
     Elevation,
     HeightmapGray,
@@ -698,6 +698,131 @@ pub struct PipelinePrereqDialog {
     pub items: Vec<PipelinePrereqItem>,
 }
 
+/// Ordered physical world-simulation stages tracked by the Top Bar LED strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PipelineStage {
+    Geology = 0,
+    Climate = 1,
+    Hydrology = 2,
+    Cryosphere = 3,
+    Biomes = 4,
+    Food = 5,
+}
+
+impl PipelineStage {
+    pub const ALL: [Self; 6] = [
+        Self::Geology,
+        Self::Climate,
+        Self::Hydrology,
+        Self::Cryosphere,
+        Self::Biomes,
+        Self::Food,
+    ];
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Geology => "Geo",
+            Self::Climate => "Clim",
+            Self::Hydrology => "Hydr",
+            Self::Cryosphere => "Cryo",
+            Self::Biomes => "Bio",
+            Self::Food => "Food",
+        }
+    }
+
+    pub fn full_label(self) -> &'static str {
+        match self {
+            Self::Geology => "Surface Geology",
+            Self::Climate => "Climate & Weather",
+            Self::Hydrology => "Hydrology (Rivers & Lakes)",
+            Self::Cryosphere => "Cryosphere (Glaciers & Ice)",
+            Self::Biomes => "Biomes",
+            Self::Food => "Food & Habitability",
+        }
+    }
+
+    pub fn inspector_tab(self) -> InspectorTab {
+        match self {
+            Self::Geology => InspectorTab::Geology,
+            Self::Climate => InspectorTab::Climate,
+            Self::Hydrology | Self::Cryosphere | Self::Biomes => InspectorTab::HydrologyAndBiomes,
+            Self::Food => InspectorTab::Food,
+        }
+    }
+}
+
+/// Simulation freshness status for a single pipeline stage LED.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageRunState {
+    /// Never simulated yet (Red LED).
+    NotRun,
+    /// Previously simulated, but an upstream stage changed since (Red LED + Stale Data warning).
+    Stale,
+    /// Simulated and up to date with all upstream inputs (Green LED, or Orange LED if last simulated).
+    UpToDate,
+}
+
+/// Shared progress & active-stage tracker for any background calculation job.
+#[derive(Debug)]
+pub struct JobProgress {
+    /// Progress in `0..=1000` (`0.0%` to `100.0%`).
+    pub permille: std::sync::atomic::AtomicU32,
+    /// Currently executing pipeline stage (lights up its top-bar LED in Purple).
+    pub active_stage: std::sync::Mutex<Option<PipelineStage>>,
+    /// Human-readable sub-step description.
+    pub detail: std::sync::Mutex<String>,
+}
+
+impl JobProgress {
+    pub fn new(stage: Option<PipelineStage>, detail: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            permille: std::sync::atomic::AtomicU32::new(0),
+            active_stage: std::sync::Mutex::new(stage),
+            detail: std::sync::Mutex::new(detail.into()),
+        })
+    }
+
+    pub fn set(&self, frac: f32, stage: Option<PipelineStage>, detail: impl Into<String>) {
+        let pm = (frac.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        self.permille
+            .store(pm, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut st) = self.active_stage.lock() {
+            *st = stage;
+        }
+        if let Ok(mut dt) = self.detail.lock() {
+            *dt = detail.into();
+        }
+    }
+
+    pub fn fraction(&self) -> f32 {
+        self.permille.load(std::sync::atomic::Ordering::Relaxed) as f32 * 0.001
+    }
+
+    pub fn active_stage(&self) -> Option<PipelineStage> {
+        self.active_stage.lock().ok().and_then(|g| *g)
+    }
+
+    pub fn detail(&self) -> String {
+        self.detail
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Unified progress snapshot rendered by both the minimizable modal and the top-bar mini bar.
+#[derive(Debug, Clone)]
+pub struct ActiveProgressSnapshot {
+    pub title: String,
+    pub detail: String,
+    /// `Some(0.0..=1.0)` for determinate progress; `None` for indeterminate pulse bar.
+    pub fraction: Option<f32>,
+    pub active_stage: Option<PipelineStage>,
+    pub can_cancel: bool,
+    pub cancelling: bool,
+    pub elapsed_secs: f32,
+}
+
 pub struct ClimateBuildOutput {
     pub climate: AnnualClimate,
     pub equirect_lut: EquirectLut,
@@ -709,15 +834,92 @@ pub struct ClimateBuildOutput {
     pub inverse_report: Option<InverseClimateReport>,
     pub status: String,
     pub cancelled: bool,
+    pub ran_geology_first: bool,
 }
 
 pub struct PendingClimateJob {
     pub label: String,
     pub rx: Receiver<ClimateBuildOutput>,
     pub progress: Arc<ClimateProgressTracker>,
+    pub stage_progress: Arc<JobProgress>,
     pub started_at: std::time::Instant,
     pub world_epoch: u64,
     pub expected_cells: usize,
+}
+
+/// Completed output of any non-climate heavy background calculation (`PendingComputeJob`).
+pub enum ComputeJobResult {
+    /// Terrain replaced or modified (Regenerate, Relief Synthesis, Coastline Ops, Lithology Relief, River Carving, Climate Erosion).
+    TerrainUpdate {
+        terrain: PlanetTerrain,
+        push_undo: bool,
+        clear_tectonics: bool,
+        clear_m5: bool,
+        invalidate_from: Option<PipelineStage>,
+        overlay: Option<MapOverlay>,
+        status: String,
+    },
+    /// Landmass segmentation finished.
+    Landmasses {
+        landmass_ids: Vec<u32>,
+        landmasses: Vec<LandmassInfo>,
+        status: String,
+    },
+    /// Tectonic partition, backward inference, drift step, or geological erosion finished.
+    TectonicsUpdate {
+        terrain: Option<PlanetTerrain>,
+        tectonics: TectonicState,
+        push_undo: bool,
+        invalidate_geology: bool,
+        overlay: Option<MapOverlay>,
+        status: String,
+    },
+    /// Surface Geology solver finished.
+    Geology {
+        geology: GeologyState,
+        overlay: Option<MapOverlay>,
+        status: String,
+    },
+    /// Hydrology solver finished (+ optional refreshed Geology placers).
+    Hydrology {
+        hydrology: HydrologyState,
+        refreshed_geology: Option<GeologyState>,
+        status: String,
+    },
+    /// Cryosphere solver finished.
+    Cryosphere {
+        cryosphere: CryosphereState,
+        status: String,
+    },
+    /// Biome classification finished.
+    Biomes {
+        biome_map: BiomeMap,
+        status: String,
+    },
+    /// Food & Habitability solver finished.
+    Food {
+        food: FoodState,
+        status: String,
+    },
+    /// Cascade from Hydrology → Cryosphere → Biomes → Placer Refresh → Food finished.
+    HydrologyToFoodCascade {
+        hydrology: HydrologyState,
+        cryosphere: CryosphereState,
+        biome_map: BiomeMap,
+        refreshed_geology: Option<GeologyState>,
+        food: FoodState,
+        status: String,
+    },
+}
+
+/// Non-blocking background compute job for Terrain, Tectonics, Geology, Hydrology, Cryosphere, Biomes & Food.
+pub struct PendingComputeJob {
+    pub label: String,
+    pub progress: Arc<JobProgress>,
+    pub started_at: std::time::Instant,
+    pub world_epoch: u64,
+    pub expected_cells: usize,
+    pub rx: Receiver<Result<ComputeJobResult, String>>,
 }
 
 /// Result returned asynchronously when building a new world or switching mesh level (L5–L10).
@@ -737,6 +939,9 @@ pub struct WorldBuildOutput {
     pub coastline_opts: CoastlineOptions,
     pub plate_gen_cfg: PlateGenConfig,
     pub tectonics: Option<TectonicState>,
+    pub loaded_project_path: Option<PathBuf>,
+    pub loaded_pipeline_stages: Option<[u8; 6]>,
+    pub loaded_last_stage: Option<u8>,
     pub status: String,
 }
 
@@ -751,6 +956,11 @@ pub enum IoJobResult {
     Message {
         msg: String,
         clear_world_unsaved: bool,
+    },
+    /// Workbench `.terranova` project saved cleanly (remembers path for direct future `Save` / `Ctrl+S`).
+    SavedProject {
+        path: PathBuf,
+        msg: String,
     },
     /// Workbench map import (`import_map_to_terrain`) finished.
     ImportedTerrain {
@@ -1011,6 +1221,14 @@ pub struct WorldState {
     pub stroke_in_progress: bool,
     /// Tracks whether this world (or Creator geodesic draft) has unsaved edits since last Save.
     pub has_unsaved_changes: bool,
+    /// Last opened or saved `.terranova` file path so `Save` / `Ctrl+S` saves directly without prompting.
+    pub current_project_path: Option<PathBuf>,
+    /// Pipeline pass tracker LED states (`Geo, Clim, Hydr, Cryo, Bio, Food`).
+    pub pipeline_stages: [StageRunState; 6],
+    /// Most recently completed pipeline stage (highlighted Orange in the LED strip).
+    pub last_simulated_stage: Option<PipelineStage>,
+    /// Per-overlay muted legend category keys (clicked swatches turn gray on both legend & map).
+    pub muted_legend_keys: HashMap<MapOverlay, HashSet<u32>>,
 }
 
 impl WorldState {
@@ -1207,11 +1425,89 @@ impl WorldState {
             redo_stack: Vec::new(),
             stroke_in_progress: false,
             has_unsaved_changes: !out.status.starts_with("Loaded project "),
+            current_project_path: out.loaded_project_path,
+            pipeline_stages: [StageRunState::NotRun; 6],
+            last_simulated_stage: None,
+            muted_legend_keys: HashMap::new(),
         };
+        let mut has_loaded_clim = false;
         if let Some((clim, lut)) = out.loaded_climate {
             world.install_climate_dataset(clim, lut);
+            has_loaded_clim = true;
+        }
+        if let Some(saved_states) = out.loaded_pipeline_stages {
+            for i in 0..6 {
+                let st = match saved_states[i] {
+                    1 => StageRunState::Stale,
+                    2 => StageRunState::UpToDate,
+                    _ => StageRunState::NotRun,
+                };
+                // Climate is restored from the project; other derived layers (Geo/Hydr/Cryo/Bio/Food)
+                // are not embedded in .terranova so if they were previously simulated, mark them Stale
+                // (Red + Stale warning) so the user knows they need refreshing!
+                world.pipeline_stages[i] = if i == PipelineStage::Climate as usize {
+                    if has_loaded_clim { st } else { StageRunState::NotRun }
+                } else if st == StageRunState::UpToDate {
+                    StageRunState::Stale
+                } else {
+                    st
+                };
+            }
+            if let Some(last_idx) = out.loaded_last_stage {
+                let candidate = PipelineStage::ALL.get(last_idx as usize).copied();
+                if let Some(st) = candidate {
+                    if world.pipeline_stages[st as usize] == StageRunState::UpToDate {
+                        world.last_simulated_stage = Some(st);
+                    }
+                }
+            }
+        } else if has_loaded_clim {
+            world.pipeline_stages[PipelineStage::Climate as usize] = StageRunState::UpToDate;
+            world.last_simulated_stage = Some(PipelineStage::Climate);
         }
         world
+    }
+
+    /// Marks `stage` as freshly simulated (Orange LED), keeps upstream stages Green, and flips
+    /// any previously simulated downstream stages to `Stale` (Red LED + Stale Data warning).
+    pub fn mark_stage_completed(&mut self, stage: PipelineStage) {
+        self.pipeline_stages[stage as usize] = StageRunState::UpToDate;
+        self.last_simulated_stage = Some(stage);
+        // Biomes do not feed into Food; all other stages invalidate downstream stages.
+        if stage != PipelineStage::Biomes {
+            for idx in ((stage as usize) + 1)..6 {
+                if self.pipeline_stages[idx] == StageRunState::UpToDate {
+                    self.pipeline_stages[idx] = StageRunState::Stale;
+                }
+            }
+        }
+    }
+
+    /// Flips every previously simulated stage at or downstream of `first_affected` to `Stale` (Red LED).
+    pub fn invalidate_downstream_from(&mut self, first_affected: PipelineStage) {
+        let start = first_affected as usize;
+        for idx in start..6 {
+            if self.pipeline_stages[idx] == StageRunState::UpToDate {
+                self.pipeline_stages[idx] = StageRunState::Stale;
+            }
+        }
+        if let Some(last) = self.last_simulated_stage {
+            if (last as usize) >= start {
+                self.last_simulated_stage = None;
+            }
+        }
+    }
+
+    /// Returns `true` if `stage` has older simulated data that is now stale due to upstream edits.
+    pub fn is_stage_stale(&self, stage: PipelineStage) -> bool {
+        self.pipeline_stages[stage as usize] == StageRunState::Stale
+    }
+
+    /// Returns `true` if any downstream stage currently holds stale simulated data.
+    pub fn has_any_stale_stage(&self) -> bool {
+        self.pipeline_stages
+            .iter()
+            .any(|&s| s == StageRunState::Stale)
     }
 
     /// Returns the true physical `(solar_year_frac, solar_day_frac)` matching the current timeline position.
@@ -1559,10 +1855,20 @@ impl WorldState {
         self.inverse_report = None;
         self.geology = None;
         self.food = None;
+        self.pipeline_stages[PipelineStage::Geology as usize] = StageRunState::NotRun;
+        self.pipeline_stages[PipelineStage::Hydrology as usize] = StageRunState::NotRun;
+        self.pipeline_stages[PipelineStage::Cryosphere as usize] = StageRunState::NotRun;
+        self.pipeline_stages[PipelineStage::Biomes as usize] = StageRunState::NotRun;
+        self.pipeline_stages[PipelineStage::Food as usize] = StageRunState::NotRun;
+        if self.pipeline_stages[PipelineStage::Climate as usize] == StageRunState::UpToDate {
+            self.pipeline_stages[PipelineStage::Climate as usize] = StageRunState::Stale;
+        }
+        self.last_simulated_stage = None;
     }
 
     /// Computes Surface Geology (14 rock classes, climate-aware hardness, 15 mineral/fuel/stone/gem
     /// systems, downstream river placers & named districts). Works with or without tectonics/climate!
+    #[allow(dead_code)]
     pub fn run_geology_solver(&mut self) -> String {
         let clim_ref = self.annual_climate.as_ref().or(self.climate.as_ref());
         let (bk_u8, hs_units): (Vec<u8>, Vec<DVec3>) = if let Some(ref tec) = self.tectonics {
@@ -1606,6 +1912,7 @@ impl WorldState {
     }
 
     /// Applies optional Lithology-to-Terrain differential weathering & erosion feedback onto terrain!
+    #[allow(dead_code)]
     pub fn run_lithology_feedback(&mut self) -> Result<String, String> {
         if self.geology.is_none() {
             let _ = self.run_geology_solver();
@@ -1633,6 +1940,7 @@ impl WorldState {
     }
 
     /// Computes Soils, Growing Season, Farmland Suitability, Staples, Lifestyles & Carrying Capacity.
+    #[allow(dead_code)]
     pub fn run_food_solver(&mut self) -> String {
         if self.geology.is_none() {
             let _ = self.run_geology_solver();
@@ -1673,6 +1981,7 @@ impl WorldState {
         self.resegment_and_mark_dirty();
     }
 
+    #[allow(dead_code)]
     pub fn regenerate_from_scratch(&mut self) {
         self.push_undo_snapshot();
         self.terrain = generate_from_scratch(&self.mesh, &self.planet, &self.scratch_cfg);
@@ -1708,6 +2017,8 @@ impl WorldState {
             self.secondary_worlds.values().cloned().collect();
         let climate_forcing_json = self.climate_cfg.to_json_string().ok();
         let stations = self.stations.clone();
+        let pipeline_stage_states = Some(self.encode_pipeline_stages_u8());
+        let last_simulated_stage = self.last_simulated_stage.map(|s| s as u8);
 
         Box::new(move || {
             let (weather_checkpoint_bytes, linked_weather_stream_path) =
@@ -1737,6 +2048,8 @@ impl WorldState {
                 secondary_worlds,
                 climate_forcing_json,
                 stations,
+                pipeline_stage_states,
+                last_simulated_stage,
             };
             proj.save_to_file(&path)?;
             if is_creator_draft {
@@ -1745,9 +2058,9 @@ impl WorldState {
                     status: format!("Saved Creator draft to '{}'", path.display()),
                 })
             } else {
-                Ok(IoJobResult::Message {
+                Ok(IoJobResult::SavedProject {
                     msg: format!("Saved project to '{}'", path.display()),
-                    clear_world_unsaved: true,
+                    path,
                 })
             }
         })
@@ -1790,7 +2103,21 @@ impl WorldState {
             secondary_worlds: self.secondary_worlds.values().cloned().collect(),
             climate_forcing_json: self.climate_cfg.to_json_string().ok(),
             stations: self.stations.clone(),
+            pipeline_stage_states: Some(self.encode_pipeline_stages_u8()),
+            last_simulated_stage: self.last_simulated_stage.map(|s| s as u8),
         }
+    }
+
+    pub fn encode_pipeline_stages_u8(&self) -> [u8; 6] {
+        let mut out = [0u8; 6];
+        for i in 0..6 {
+            out[i] = match self.pipeline_stages[i] {
+                StageRunState::NotRun => 0,
+                StageRunState::Stale => 1,
+                StageRunState::UpToDate => 2,
+            };
+        }
+        out
     }
 
     /// Synchronizes the shared Star System orbital clock from the active world's `preview_year_frac`.
@@ -1904,7 +2231,7 @@ impl WorldState {
             };
 
         if new_terrain.cell_count() != self.mesh.cell_count() {
-            let old_m = GeodesicMesh::build(new_terrain.mesh_level.clamp(4, 10));
+            let old_m = GeodesicMesh::build(new_terrain.mesh_level.clamp(4, 11));
             new_terrain =
                 new_terrain.resample_to_mesh(&old_m, &self.mesh, new_planet.sea_level_m as f32);
         }
@@ -1999,6 +2326,7 @@ impl WorldState {
 
     /// Runs Milestone 5 Priority-Flood depression hierarchy, Exorheic/Endorheic lakes,
     /// global rainfall basins, Strahler stream orders, and seasonal river discharge.
+    #[allow(dead_code)]
     pub fn run_hydrology(&mut self) -> Result<String, String> {
         let Some(ref clim) = self.annual_climate else {
             return Err(
@@ -2047,6 +2375,7 @@ impl WorldState {
     }
 
     /// Carves high-order river valleys into terrain elevation and refreshes Hydrology.
+    #[allow(dead_code)]
     pub fn run_carve_river_valleys(&mut self) -> Result<String, String> {
         if self.annual_climate.is_none() {
             return Err("Simulate a Full-Year Climate first".to_owned());
@@ -2077,6 +2406,7 @@ impl WorldState {
 
     /// Runs Milestone 5 Full Cryosphere: SMB (PDD + ring shadows) + nonlinear Glen (n=3) SIA
     /// continental ice sheets, alpine glaciers, iceberg calving / ice shelves, and sea ice.
+    #[allow(dead_code)]
     pub fn run_cryosphere(&mut self) -> Result<String, String> {
         let Some(ref clim) = self.annual_climate else {
             return Err(
@@ -2145,6 +2475,7 @@ impl WorldState {
 
     /// Runs Milestone 5 Climate-Coupled Fluvial & Glacial Erosion Pass driven by simulated
     /// precipitation, river discharge, and SIA glacier ice flux!
+    #[allow(dead_code)]
     pub fn run_climate_coupled_erosion(&mut self) -> Result<String, String> {
         if self.annual_climate.is_none() {
             return Err(
@@ -2267,7 +2598,10 @@ pub struct AppModel {
     pub stellar_speed_days_per_s: f64,
     pub pending_job: Option<PendingJob>,
     pub pending_climate_job: Option<PendingClimateJob>,
+    pub pending_compute_job: Option<PendingComputeJob>,
     pub pending_io_job: Option<PendingIoJob>,
+    /// When true, the blocking center progress modal is minimized into the top-bar mini progress bar.
+    pub progress_minimized: bool,
     /// Monotonic epoch incremented on world replacement/planet switch/level change so stale
     /// background climate jobs can never overwrite a newly opened or switched world!
     pub world_epoch: u64,
@@ -2306,7 +2640,9 @@ impl AppModel {
             stellar_speed_days_per_s: 14.0,
             pending_job: None,
             pending_climate_job: None,
+            pending_compute_job: None,
             pending_io_job: None,
+            progress_minimized: false,
             world_epoch: 1,
             status_message: "Welcome to Astride-Terranova — Create or open a world project."
                 .to_owned(),
@@ -2551,6 +2887,9 @@ impl AppModel {
             coastline_opts: self.draft.coastline_opts.clone(),
             plate_gen_cfg: self.draft.plate_gen_cfg.clone(),
             tectonics: None,
+            loaded_project_path: None,
+            loaded_pipeline_stages: None,
+            loaded_last_stage: None,
             status: String::new(),
         };
         let mut ed_world = WorldState::from_build(out);
@@ -2703,21 +3042,1184 @@ impl AppModel {
     pub fn is_busy(&self) -> bool {
         self.pending_job.is_some()
             || self.pending_climate_job.is_some()
+            || self.pending_compute_job.is_some()
             || self.pending_io_job.is_some()
     }
 
-    pub fn active_job_label(&self) -> Option<&str> {
-        self.pending_io_job
-            .as_ref()
-            .map(|j| j.label.as_str())
-            .or_else(|| self.pending_job.as_ref().map(|j| j.label.as_str()))
-            .or_else(|| self.pending_climate_job.as_ref().map(|j| j.label.as_str()))
+    /// Returns a unified live progress snapshot for both the minimizable center modal and the
+    /// compact top-bar progress bar next to the Pipeline LED strip.
+    pub fn active_progress_summary(&self) -> Option<ActiveProgressSnapshot> {
+        if let Some(ref clim) = self.pending_climate_job {
+            let active_stage = clim.stage_progress.active_stage();
+            let detail_override = clim.stage_progress.detail();
+            let elapsed = clim.started_at.elapsed().as_secs_f32();
+            let cancelling = clim.progress.is_cancelled();
+            let frac = if active_stage == Some(PipelineStage::Climate) || active_stage.is_none() {
+                clim.progress.fraction()
+            } else {
+                clim.stage_progress.fraction()
+            };
+            let detail = if cancelling {
+                "Stopping cleanly...".to_owned()
+            } else if !detail_override.is_empty() && active_stage != Some(PipelineStage::Climate) {
+                format!("{detail_override}  •  {elapsed:.1}s")
+            } else {
+                let rec = clim
+                    .progress
+                    .recording_phase
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let cur_day = clim
+                    .progress
+                    .current_day_x10
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    as f32
+                    * 0.1;
+                let fw = clim
+                    .progress
+                    .frames_written
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let ft = clim
+                    .progress
+                    .frames_total
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let phase_lbl = if rec {
+                    "Recording Climate Frames"
+                } else {
+                    "5-Layer GCM Spin-Up"
+                };
+                format!("{phase_lbl}  •  Day {cur_day:.1}  •  Frames {fw}/{ft}  •  {elapsed:.1}s")
+            };
+            return Some(ActiveProgressSnapshot {
+                title: clim.label.clone(),
+                detail,
+                fraction: Some(frac.clamp(0.0, 1.0)),
+                active_stage,
+                can_cancel: true,
+                cancelling,
+                elapsed_secs: elapsed,
+            });
+        }
+        if let Some(ref comp) = self.pending_compute_job {
+            let elapsed = comp.started_at.elapsed().as_secs_f32();
+            let frac = comp.progress.fraction();
+            let det = comp.progress.detail();
+            let detail = if det.is_empty() {
+                format!("Computing...  •  {elapsed:.1}s")
+            } else {
+                format!("{det}  •  {elapsed:.1}s")
+            };
+            return Some(ActiveProgressSnapshot {
+                title: comp.label.clone(),
+                detail,
+                fraction: Some(frac.clamp(0.0, 1.0)),
+                active_stage: comp.progress.active_stage(),
+                can_cancel: false,
+                cancelling: false,
+                elapsed_secs: elapsed,
+            });
+        }
+        if let Some(ref io) = self.pending_io_job {
+            let elapsed = io.started_at.elapsed().as_secs_f32();
+            return Some(ActiveProgressSnapshot {
+                title: io.label.clone(),
+                detail: format!("Working...  ({elapsed:.1}s)"),
+                fraction: None,
+                active_stage: None,
+                can_cancel: false,
+                cancelling: false,
+                elapsed_secs: elapsed,
+            });
+        }
+        if let Some(ref build) = self.pending_job {
+            return Some(ActiveProgressSnapshot {
+                title: build.label.clone(),
+                detail: "Building world mesh on background threads...".to_owned(),
+                fraction: None,
+                active_stage: None,
+                can_cancel: false,
+                cancelling: false,
+                elapsed_secs: 0.0,
+            });
+        }
+        None
     }
 
-    pub fn active_io_elapsed_secs(&self) -> Option<f32> {
-        self.pending_io_job
+    pub fn cancel_active_job(&mut self) {
+        if let Some(ref clim) = self.pending_climate_job {
+            clim.progress.request_cancel();
+        }
+    }
+
+    /// Launches a non-blocking background computation job with live progress and LED tracking.
+    pub fn start_compute_job(
+        &mut self,
+        label: impl Into<String>,
+        initial_stage: Option<PipelineStage>,
+        initial_detail: impl Into<String>,
+        work: Box<dyn FnOnce(Arc<JobProgress>) -> Result<ComputeJobResult, String> + Send>,
+    ) {
+        if self.is_busy() {
+            self.set_status("Another background task is already running...", true);
+            return;
+        }
+        let expected_cells = self
+            .world
             .as_ref()
-            .map(|j| j.started_at.elapsed().as_secs_f32())
+            .map(|w| w.mesh.cell_count())
+            .unwrap_or(0);
+        let world_epoch = self.world_epoch;
+        let label = label.into();
+        let progress = JobProgress::new(initial_stage, initial_detail);
+        let worker_prog = progress.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = work(worker_prog);
+            let _ = tx.send(res);
+        });
+        self.pending_compute_job = Some(PendingComputeJob {
+            label,
+            progress,
+            started_at: std::time::Instant::now(),
+            world_epoch,
+            expected_cells,
+            rx,
+        });
+    }
+
+    /// Polls any active background compute job and applies its result cleanly on the UI thread.
+    pub fn poll_pending_compute_job(&mut self) -> bool {
+        let Some(ref job) = self.pending_compute_job else {
+            return false;
+        };
+        let job_epoch = job.world_epoch;
+        let job_expected_cells = job.expected_cells;
+        match job.rx.try_recv() {
+            Ok(Ok(res)) => {
+                self.pending_compute_job = None;
+                let world_matches = job_epoch == self.world_epoch
+                    && self
+                        .world
+                        .as_ref()
+                        .is_some_and(|w| w.mesh.cell_count() == job_expected_cells);
+                if !world_matches {
+                    self.set_status(
+                        "Discarded finished calculation from previous world/mesh.".to_owned(),
+                        false,
+                    );
+                    return true;
+                }
+                let mut status_out = String::new();
+                if let Some(ref mut w) = self.world {
+                    match res {
+                        ComputeJobResult::TerrainUpdate {
+                            terrain,
+                            push_undo,
+                            clear_tectonics,
+                            clear_m5,
+                            invalidate_from,
+                            overlay,
+                            status,
+                        } => {
+                            if push_undo {
+                                w.push_undo_snapshot();
+                            }
+                            w.terrain = terrain;
+                            if clear_tectonics {
+                                w.tectonics = None;
+                            }
+                            if clear_m5 {
+                                w.clear_derived_m5_layers();
+                            } else if let Some(stage) = invalidate_from {
+                                w.invalidate_downstream_from(stage);
+                            }
+                            if let Some(ov) = overlay {
+                                w.overlay = ov;
+                            }
+                            w.selected_landmass_id = None;
+                            w.resegment_and_mark_dirty();
+                            status_out = status;
+                        }
+                        ComputeJobResult::Landmasses {
+                            landmass_ids,
+                            landmasses,
+                            status,
+                        } => {
+                            w.terrain.landmass_id = landmass_ids;
+                            w.terrain.landmasses = landmasses;
+                            w.mark_dirty();
+                            status_out = status;
+                        }
+                        ComputeJobResult::TectonicsUpdate {
+                            terrain,
+                            tectonics,
+                            push_undo,
+                            invalidate_geology,
+                            overlay,
+                            status,
+                        } => {
+                            if push_undo {
+                                w.push_undo_snapshot();
+                            }
+                            if let Some(t) = terrain {
+                                w.terrain = t;
+                                w.resegment_and_mark_dirty();
+                            } else {
+                                w.mark_dirty();
+                            }
+                            w.tectonics = Some(tectonics);
+                            if invalidate_geology {
+                                w.invalidate_downstream_from(PipelineStage::Geology);
+                            }
+                            if let Some(ov) = overlay {
+                                w.overlay = ov;
+                            }
+                            status_out = status;
+                        }
+                        ComputeJobResult::Geology {
+                            geology,
+                            overlay,
+                            status,
+                        } => {
+                            w.geology = Some(geology);
+                            w.mark_stage_completed(PipelineStage::Geology);
+                            if let Some(ov) = overlay {
+                                w.overlay = ov;
+                            }
+                            w.mark_dirty();
+                            status_out = status;
+                        }
+                        ComputeJobResult::Hydrology {
+                            hydrology,
+                            refreshed_geology,
+                            status,
+                        } => {
+                            w.hydrology = Some(hydrology);
+                            w.show_rivers_and_lakes = true;
+                            if let Some(geo) = refreshed_geology {
+                                w.geology = Some(geo);
+                            }
+                            w.mark_stage_completed(PipelineStage::Hydrology);
+                            w.overlay = MapOverlay::RiversAndLakes;
+                            w.mark_dirty();
+                            status_out = status;
+                        }
+                        ComputeJobResult::Cryosphere { cryosphere, status } => {
+                            w.cryosphere = Some(cryosphere);
+                            w.mark_stage_completed(PipelineStage::Cryosphere);
+                            w.overlay = MapOverlay::GlaciersAndSeaIce;
+                            w.mark_dirty();
+                            status_out = status;
+                        }
+                        ComputeJobResult::Biomes { biome_map, status } => {
+                            w.biome_map = Some(biome_map);
+                            w.mark_stage_completed(PipelineStage::Biomes);
+                            w.overlay = MapOverlay::Biomes;
+                            w.mark_dirty();
+                            status_out = status;
+                        }
+                        ComputeJobResult::Food { food, status } => {
+                            let is_water = food.is_water_world;
+                            w.food = Some(food);
+                            w.mark_stage_completed(PipelineStage::Food);
+                            if is_water
+                                && !matches!(
+                                    w.overlay,
+                                    MapOverlay::SoilFertility
+                                        | MapOverlay::FarmlandSuitability
+                                        | MapOverlay::StapleFoods
+                                        | MapOverlay::PrimaryLifestyles
+                                        | MapOverlay::PopulationCapacity
+                                )
+                            {
+                                w.overlay = MapOverlay::FarmlandSuitability;
+                            }
+                            w.mark_dirty();
+                            status_out = status;
+                        }
+                        ComputeJobResult::HydrologyToFoodCascade {
+                            hydrology,
+                            cryosphere,
+                            biome_map,
+                            refreshed_geology,
+                            food,
+                            status,
+                        } => {
+                            let is_water = food.is_water_world;
+                            w.hydrology = Some(hydrology);
+                            w.show_rivers_and_lakes = true;
+                            w.cryosphere = Some(cryosphere);
+                            w.biome_map = Some(biome_map);
+                            if let Some(geo) = refreshed_geology {
+                                w.geology = Some(geo);
+                            }
+                            w.food = Some(food);
+                            w.mark_stage_completed(PipelineStage::Hydrology);
+                            w.mark_stage_completed(PipelineStage::Cryosphere);
+                            w.mark_stage_completed(PipelineStage::Biomes);
+                            w.mark_stage_completed(PipelineStage::Food);
+                            w.overlay = if is_water {
+                                MapOverlay::FarmlandSuitability
+                            } else {
+                                MapOverlay::Biomes
+                            };
+                            w.mark_dirty();
+                            status_out = status;
+                        }
+                    }
+                }
+                self.set_status(status_out, false);
+                true
+            }
+            Ok(Err(err)) => {
+                self.pending_compute_job = None;
+                self.set_status(err, true);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_compute_job = None;
+                self.set_status("Background calculation worker exited unexpectedly".to_owned(), true);
+                true
+            }
+        }
+    }
+
+    /// Async Surface Geology solver (lights up Geo LED Purple).
+    pub fn start_geology_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let terrain = w.terrain.clone();
+        let climate = w.annual_climate.clone();
+        let hydro = w.hydrology.clone();
+        let cryo = w.cryosphere.clone();
+        let tec_clone = w.tectonics.clone();
+        let cfg = w.geology_cfg.clone();
+        let cur_ov = w.overlay;
+        self.start_compute_job(
+            "Solving Surface Geology & Mineral Districts...",
+            Some(PipelineStage::Geology),
+            "Classifying 14 bedrock lithologies & 15 mineral deposits...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.18, Some(PipelineStage::Geology), "Extracting tectonic & terrain inputs...");
+                let (bk_u8, hs_units): (Vec<u8>, Vec<DVec3>) = if let Some(ref tec) = tec_clone {
+                    (
+                        tec.boundary_kind.iter().map(|&b| b as u8).collect(),
+                        tec.hotspots.iter().filter(|h| h.enabled).map(|h| h.pos_unit).collect(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let hints = tec_clone.as_ref().map(|tec| GeologyTectonicHints {
+                    boundary_kind_u8: &bk_u8,
+                    boundary_stress: &tec.boundary_stress,
+                    crust_thickness_km: &tec.crust_thickness_km,
+                    crust_age_ma: &tec.crust_age_ma,
+                    hotspot_units: &hs_units,
+                });
+                prog.set(0.45, Some(PipelineStage::Geology), "Solving lithology, hardness & mineral districts...");
+                let geo = solve_geology(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    climate.as_ref(),
+                    hydro.as_ref(),
+                    cryo.as_ref(),
+                    hints.as_ref(),
+                    &cfg,
+                );
+                prog.set(1.0, Some(PipelineStage::Geology), "Surface Geology complete");
+                let status = format!(
+                    "Surface Geology solved in {:.2}s — {} named mineral districts | {} cells classified",
+                    t0.elapsed().as_secs_f32(),
+                    geo.districts.len(),
+                    geo.rock_class.len(),
+                );
+                let overlay = if !matches!(
+                    cur_ov,
+                    MapOverlay::SurfaceGeology | MapOverlay::MineralResources
+                ) {
+                    Some(MapOverlay::SurfaceGeology)
+                } else {
+                    None
+                };
+                Ok(ComputeJobResult::Geology {
+                    geology: geo,
+                    overlay,
+                    status,
+                })
+            }),
+        );
+    }
+
+    /// Async Lithology Relief Feedback pass.
+    pub fn start_lithology_feedback_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let Some(geo) = w.geology.clone() else {
+            self.set_status("Run Surface Geology first before applying lithology relief feedback.", true);
+            return;
+        };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let strength = w.geology_cfg.lithology_feedback_strength;
+        self.start_compute_job(
+            "Applying Lithology Relief Feedback...",
+            Some(PipelineStage::Geology),
+            "Sculpting differential bedrock erosion & karst relief...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.35, Some(PipelineStage::Geology), "Applying hardness & solubility relief...");
+                apply_lithology_relief_feedback(
+                    &mesh,
+                    &planet,
+                    &mut terrain,
+                    &geo.hardness,
+                    &geo.solubility,
+                    strength,
+                    true,
+                );
+                prog.set(1.0, Some(PipelineStage::Geology), "Lithology feedback complete");
+                Ok(ComputeJobResult::TerrainUpdate {
+                    terrain,
+                    push_undo: true,
+                    clear_tectonics: false,
+                    clear_m5: false,
+                    invalidate_from: Some(PipelineStage::Climate),
+                    overlay: None,
+                    status: format!(
+                        "Lithology relief feedback applied in {:.2}s (strength {strength:.2}; Ctrl+Z to undo)",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Geology-Coupled Hydrology solver (+ automatic Geology river placer refresh).
+    pub fn start_hydrology_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let Some(climate) = w.annual_climate.clone() else {
+            self.set_status("Simulate a full planetary year of Climate & Weather first.", true);
+            return;
+        };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let terrain = w.terrain.clone();
+        let geo = w.geology.clone();
+        let hydro_cfg = w.hydrology_cfg.clone();
+        let geo_cfg = w.geology_cfg.clone();
+        let tec_clone = w.tectonics.clone();
+        let cryo = w.cryosphere.clone();
+        self.start_compute_job(
+            "Solving Geology-Coupled Hydrology (Rivers & Lakes)...",
+            Some(PipelineStage::Hydrology),
+            "Running priority-flood depression fill & flow routing...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.25, Some(PipelineStage::Hydrology), "Routing drainage basins, rivers & lakes...");
+                let hy = solve_hydrology_with_geology(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    &climate,
+                    geo.as_ref(),
+                    &hydro_cfg,
+                );
+                let refreshed_geology = if geo.is_some() {
+                    prog.set(0.78, Some(PipelineStage::Hydrology), "Refreshing downstream alluvial river placers...");
+                    let (bk_u8, hs_units): (Vec<u8>, Vec<DVec3>) = if let Some(ref tec) = tec_clone {
+                        (
+                            tec.boundary_kind.iter().map(|&b| b as u8).collect(),
+                            tec.hotspots.iter().filter(|h| h.enabled).map(|h| h.pos_unit).collect(),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    let hints = tec_clone.as_ref().map(|tec| GeologyTectonicHints {
+                        boundary_kind_u8: &bk_u8,
+                        boundary_stress: &tec.boundary_stress,
+                        crust_thickness_km: &tec.crust_thickness_km,
+                        crust_age_ma: &tec.crust_age_ma,
+                        hotspot_units: &hs_units,
+                    });
+                    Some(solve_geology(
+                        &mesh,
+                        &planet,
+                        &terrain,
+                        Some(&climate),
+                        Some(&hy),
+                        cryo.as_ref(),
+                        hints.as_ref(),
+                        &geo_cfg,
+                    ))
+                } else {
+                    None
+                };
+                prog.set(1.0, Some(PipelineStage::Hydrology), "Hydrology complete");
+                let status = format!(
+                    "Hydrology solved in {:.2}s — {} lakes ({} fresh / {} saline), {} basins, max Strahler order {}, peak {:.0} m³/s",
+                    t0.elapsed().as_secs_f32(),
+                    hy.lakes.len(),
+                    hy.freshwater_lake_count,
+                    hy.saline_lake_count,
+                    hy.ocean_basin_count + hy.endorheic_basin_count,
+                    hy.max_strahler,
+                    hy.max_discharge_m3s,
+                );
+                Ok(ComputeJobResult::Hydrology {
+                    hydrology: hy,
+                    refreshed_geology,
+                    status,
+                })
+            }),
+        );
+    }
+
+    /// Async River Valley Carving.
+    pub fn start_carve_rivers_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let Some(climate) = w.annual_climate.clone() else {
+            self.set_status("Simulate a Full-Year Climate first.", true);
+            return;
+        };
+        let Some(hydro) = w.hydrology.clone() else {
+            self.set_status("Solve Hydrology first before carving river valleys.", true);
+            return;
+        };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let hydro_cfg = w.hydrology_cfg.clone();
+        self.start_compute_job(
+            "Carving River Valleys...",
+            Some(PipelineStage::Hydrology),
+            "Incising fluvial channels into terrain...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.4, Some(PipelineStage::Hydrology), "Carving river valleys & refreshing lakes...");
+                let refreshed = carve_river_valleys(
+                    &mesh,
+                    &planet,
+                    &mut terrain,
+                    &climate,
+                    &hydro,
+                    &hydro_cfg,
+                );
+                prog.set(1.0, Some(PipelineStage::Hydrology), "River carving complete");
+                Ok(ComputeJobResult::TerrainUpdate {
+                    terrain,
+                    push_undo: true,
+                    clear_tectonics: false,
+                    clear_m5: false,
+                    invalidate_from: Some(PipelineStage::Cryosphere),
+                    overlay: None,
+                    status: format!(
+                        "Carved river valleys (up to {:.0} m, {} lakes) in {:.2}s",
+                        hydro_cfg.valley_carve_depth_m,
+                        refreshed.lakes.len(),
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async SIA Cryosphere solver.
+    pub fn start_cryosphere_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let Some(climate) = w.annual_climate.clone() else {
+            self.set_status("Simulate a full planetary year of Climate & Weather first.", true);
+            return;
+        };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let terrain = w.terrain.clone();
+        let cryo_cfg = w.cryosphere_cfg.clone();
+        self.start_compute_job(
+            "Solving SIA Cryosphere (Glaciers & Sea Ice)...",
+            Some(PipelineStage::Cryosphere),
+            "Integrating Shallow Ice Approximation & glacial mass balance...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.35, Some(PipelineStage::Cryosphere), "Solving continental ice sheets & alpine glaciers...");
+                let cr = solve_cryosphere(&mesh, &planet, &terrain, &climate, &cryo_cfg);
+                prog.set(1.0, Some(PipelineStage::Cryosphere), "Cryosphere complete");
+                let status = format!(
+                    "Cryosphere solved in {:.2}s — Land Ice {:.2}M km³ (max {:.0} m, {:.1}% land), Sea Ice {:.1}%, Eustatic {:+.1} m",
+                    t0.elapsed().as_secs_f32(),
+                    cr.total_land_ice_volume_km3 / 1e6,
+                    cr.max_ice_thickness_m,
+                    cr.glaciated_land_fraction * 100.0,
+                    cr.perennial_sea_ice_fraction * 100.0,
+                    cr.sea_level_drawdown_m,
+                );
+                Ok(ComputeJobResult::Cryosphere {
+                    cryosphere: cr,
+                    status,
+                })
+            }),
+        );
+    }
+
+    /// Async Climate-Coupled Fluvial & Glacial Erosion.
+    pub fn start_climate_erosion_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let Some(climate) = w.annual_climate.clone() else {
+            self.set_status("Simulate a full planetary year of Climate & Weather first.", true);
+            return;
+        };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let hydro = w.hydrology.clone();
+        let cryo = w.cryosphere.clone();
+        let erosion_cfg = w.climate_erosion_cfg.clone();
+        self.start_compute_job(
+            "Applying Climate-Coupled Fluvial & Glacial Erosion...",
+            Some(PipelineStage::Cryosphere),
+            "Integrating rainfall runoff & glacial U-valley incision...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.30, Some(PipelineStage::Cryosphere), "Sampling annual rainfall onto terrain mesh...");
+                let n = mesh.cell_count();
+                let annual_precip_world: Vec<f32> = if climate.annual_precip_mm.len() == n {
+                    climate.annual_precip_mm.clone()
+                } else {
+                    (0..n)
+                        .map(|i| {
+                            let sc = climate.sim_mesh.locate_cell(mesh.pos_dvec3(i));
+                            climate.annual_precip_mm[sc]
+                        })
+                        .collect()
+                };
+                let empty_vec = vec![0.0_f32; n];
+                let q_slice: &[f32] = hydro
+                    .as_ref()
+                    .filter(|h| h.discharge_m3s.len() == n)
+                    .map(|h| h.discharge_m3s.as_slice())
+                    .unwrap_or(&empty_vec);
+                let ice_slice: &[f32] = cryo
+                    .as_ref()
+                    .filter(|c| c.ice_flux_m2_yr.len() == n)
+                    .map(|c| c.ice_flux_m2_yr.as_slice())
+                    .unwrap_or(&empty_vec);
+                prog.set(0.60, Some(PipelineStage::Cryosphere), "Applying fluvial, glacial & talus erosion...");
+                apply_climate_coupled_erosion(
+                    &mesh,
+                    &planet,
+                    &mut terrain,
+                    &annual_precip_world,
+                    q_slice,
+                    ice_slice,
+                    &erosion_cfg,
+                );
+                prog.set(1.0, Some(PipelineStage::Cryosphere), "Climate erosion complete");
+                Ok(ComputeJobResult::TerrainUpdate {
+                    terrain,
+                    push_undo: true,
+                    clear_tectonics: false,
+                    clear_m5: false,
+                    invalidate_from: Some(PipelineStage::Geology),
+                    overlay: None,
+                    status: format!(
+                        "Applied climate-coupled erosion ({} passes) in {:.2}s",
+                        erosion_cfg.iterations,
+                        t0.elapsed().as_secs_f32(),
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Biome Classification.
+    pub fn start_classify_biomes_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let Some(climate) = w.annual_climate.clone() else {
+            self.set_status("Simulate a full planetary year of Climate & Weather first.", true);
+            return;
+        };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let terrain = w.terrain.clone();
+        let hydro = w.hydrology.clone();
+        let cryo = w.cryosphere.clone();
+        let custom_biomes = w.climate_cfg.custom_biomes.clone();
+        let smooth_passes = w.biome_smooth_passes;
+        self.start_compute_job(
+            "Classifying Physical & Custom Biomes...",
+            Some(PipelineStage::Biomes),
+            "Evaluating Whittaker/Köppen envelopes & smoothing transitions...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.4, Some(PipelineStage::Biomes), "Classifying biomes...");
+                let bm = classify_biomes_with_smoothing(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    &climate,
+                    hydro.as_ref(),
+                    cryo.as_ref(),
+                    &custom_biomes,
+                    smooth_passes,
+                );
+                prog.set(1.0, Some(PipelineStage::Biomes), "Biomes classified");
+                let status = format!(
+                    "Classified {} biomes in {:.2}s",
+                    bm.coverage_summary.len(),
+                    t0.elapsed().as_secs_f32()
+                );
+                Ok(ComputeJobResult::Biomes {
+                    biome_map: bm,
+                    status,
+                })
+            }),
+        );
+    }
+
+    /// Async Soils, Food & Habitability solver.
+    pub fn start_food_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let terrain = w.terrain.clone();
+        let climate = w.annual_climate.clone();
+        let hydro = w.hydrology.clone();
+        let cryo = w.cryosphere.clone();
+        let geo = w.geology.clone();
+        let cfg = w.food_cfg;
+        self.start_compute_job(
+            "Solving Soils, Staples & Habitability...",
+            Some(PipelineStage::Food),
+            "Computing 11 soils, 8 staple crops & carrying capacity...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.4, Some(PipelineStage::Food), "Solving soils, crops & habitability...");
+                let fd = solve_food(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    climate.as_ref(),
+                    hydro.as_ref(),
+                    cryo.as_ref(),
+                    geo.as_ref(),
+                    &cfg,
+                );
+                prog.set(1.0, Some(PipelineStage::Food), "Food & Habitability complete");
+                let status = if let Some(ref reason) = fd.unavailable_reason {
+                    format!("Food / Agriculture unavailable: {reason}")
+                } else {
+                    format!(
+                        "Food & Habitability solved in {:.2}s — {:.1}% arable | Est. capacity {:.1}M people",
+                        t0.elapsed().as_secs_f32(),
+                        fd.arable_land_fraction * 100.0,
+                        fd.total_people / 1_000_000.0,
+                    )
+                };
+                Ok(ComputeJobResult::Food { food: fd, status })
+            }),
+        );
+    }
+
+    /// Async Forward Cascade starting at **Hydrology → Cryosphere → Biomes → Placer Refresh → Food**
+    /// (reusing existing Surface Geology & Annual Climate!).
+    pub fn start_pipeline_from_hydrology(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let Some(climate) = w.annual_climate.clone() else {
+            self.set_status("Simulate a full planetary year of Climate & Weather first.", true);
+            return;
+        };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let terrain = w.terrain.clone();
+        let geo = w.geology.clone();
+        let hydro_cfg = w.hydrology_cfg.clone();
+        let cryo_cfg = w.cryosphere_cfg.clone();
+        let geo_cfg = w.geology_cfg.clone();
+        let food_cfg = w.food_cfg;
+        let tec_clone = w.tectonics.clone();
+        let custom_biomes = w.climate_cfg.custom_biomes.clone();
+        let biome_smooth = w.biome_smooth_passes;
+        self.start_compute_job(
+            "Cascade Pipeline (Hydrology → Cryo → Biomes → Food)...",
+            Some(PipelineStage::Hydrology),
+            "Pass 1/4: Solving Geology-Coupled Hydrology...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.15, Some(PipelineStage::Hydrology), "Pass 1/4: Solving Geology-Coupled Hydrology...");
+                let hy = solve_hydrology_with_geology(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    &climate,
+                    geo.as_ref(),
+                    &hydro_cfg,
+                );
+                prog.set(0.45, Some(PipelineStage::Cryosphere), "Pass 2/4: Solving SIA Cryosphere...");
+                let cr = solve_cryosphere(&mesh, &planet, &terrain, &climate, &cryo_cfg);
+                prog.set(0.68, Some(PipelineStage::Biomes), "Pass 3/4: Classifying Biomes...");
+                let bm = classify_biomes_with_smoothing(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    &climate,
+                    Some(&hy),
+                    Some(&cr),
+                    &custom_biomes,
+                    biome_smooth,
+                );
+                let refreshed_geo = if geo.is_some() {
+                    prog.set(0.80, Some(PipelineStage::Geology), "Refreshing Downstream Alluvial River Placers...");
+                    let (bk_u8, hs_units): (Vec<u8>, Vec<DVec3>) = if let Some(ref tec) = tec_clone {
+                        (
+                            tec.boundary_kind.iter().map(|&b| b as u8).collect(),
+                            tec.hotspots.iter().filter(|h| h.enabled).map(|h| h.pos_unit).collect(),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    let hints = tec_clone.as_ref().map(|tec| GeologyTectonicHints {
+                        boundary_kind_u8: &bk_u8,
+                        boundary_stress: &tec.boundary_stress,
+                        crust_thickness_km: &tec.crust_thickness_km,
+                        crust_age_ma: &tec.crust_age_ma,
+                        hotspot_units: &hs_units,
+                    });
+                    Some(solve_geology(
+                        &mesh,
+                        &planet,
+                        &terrain,
+                        Some(&climate),
+                        Some(&hy),
+                        Some(&cr),
+                        hints.as_ref(),
+                        &geo_cfg,
+                    ))
+                } else {
+                    None
+                };
+                prog.set(0.90, Some(PipelineStage::Food), "Pass 4/4: Solving Soils, Staples & Habitability...");
+                let geo_ref = refreshed_geo.as_ref().or(geo.as_ref());
+                let fd = solve_food(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    Some(&climate),
+                    Some(&hy),
+                    Some(&cr),
+                    geo_ref,
+                    &food_cfg,
+                );
+                prog.set(1.0, Some(PipelineStage::Food), "Hydrology → Food cascade complete");
+                let status = format!(
+                    "Hydrology → Food simulated in {:.2}s — {} lakes | Ice {:.1}M km³ | {} biomes | Capacity {:.1}M",
+                    t0.elapsed().as_secs_f32(),
+                    hy.lakes.len(),
+                    cr.total_land_ice_volume_km3 / 1e6,
+                    bm.coverage_summary.len(),
+                    fd.total_people / 1_000_000.0,
+                );
+                Ok(ComputeJobResult::HydrologyToFoodCascade {
+                    hydrology: hy,
+                    cryosphere: cr,
+                    biome_map: bm,
+                    refreshed_geology: refreshed_geo,
+                    food: fd,
+                    status,
+                })
+            }),
+        );
+    }
+
+    /// Async procedural terrain regeneration (`1. Terrain`).
+    pub fn start_regenerate_terrain_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let cfg = w.scratch_cfg.clone();
+        let mode_lbl = cfg.mode.label().to_owned();
+        let seed = cfg.seed;
+        self.start_compute_job(
+            format!("Regenerating Planet Terrain ({mode_lbl})..."),
+            None,
+            "Synthesizing continents, mountain belts & ocean basins...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.35, None, "Generating procedural planet heightmap...");
+                let mut terrain = generate_from_scratch(&mesh, &planet, &cfg);
+                if !planet.has_surface_liquid() {
+                    terrain.apply_dry_surface_mode();
+                }
+                prog.set(1.0, None, "Terrain generated");
+                Ok(ComputeJobResult::TerrainUpdate {
+                    terrain,
+                    push_undo: true,
+                    clear_tectonics: true,
+                    clear_m5: true,
+                    invalidate_from: None,
+                    overlay: Some(MapOverlay::Elevation),
+                    status: format!(
+                        "Regenerated planet ({mode_lbl}, seed {seed}) in {:.2}s",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Non-Tectonic Geological Relief Synthesis from Masks (`1. Terrain`).
+    pub fn start_relief_synthesis_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let cfg = w.relief_synth_cfg.clone();
+        self.start_compute_job(
+            "Synthesizing Geological Terrain from Relief Masks...",
+            None,
+            "Building fold ridges, plateaus & analytical river valleys...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.35, None, "Synthesizing multi-scale geological relief...");
+                synthesize_nontectonic_terrain_from_masks(&mesh, &planet, &mut terrain, &cfg);
+                prog.set(1.0, None, "Relief synthesis complete");
+                Ok(ComputeJobResult::TerrainUpdate {
+                    terrain,
+                    push_undo: true,
+                    clear_tectonics: false,
+                    clear_m5: false,
+                    invalidate_from: Some(PipelineStage::Geology),
+                    overlay: Some(MapOverlay::Elevation),
+                    status: format!(
+                        "Synthesized non-tectonic elevation from Two-Tone mask & painted relief bands ({:.2}s)",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Backward Tectonics inference from Relief Masks (`1. Terrain`).
+    pub fn start_backward_tectonics_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let plate_cfg = w.plate_gen_cfg.clone();
+        self.start_compute_job(
+            "Inferring Backward Tectonics from Relief Masks...",
+            None,
+            "Solving plate boundaries & Euler poles from relief...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.4, None, "Computing Dijkstra plate sutures & Euler poles...");
+                let tec = infer_tectonics_from_relief_masks(
+                    &mesh,
+                    &planet,
+                    &mut terrain,
+                    plate_cfg,
+                );
+                prog.set(1.0, None, "Backward tectonics complete");
+                let n_plates = tec.plates.len();
+                Ok(ComputeJobResult::TectonicsUpdate {
+                    terrain: Some(terrain),
+                    tectonics: tec,
+                    push_undo: true,
+                    invalidate_geology: true,
+                    overlay: Some(MapOverlay::TectonicPlates),
+                    status: format!(
+                        "Inferred {n_plates} tectonic plates from relief masks in {:.2}s",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Coastline Naturalizer & Shoreline Relief (`1. Terrain`).
+    pub fn start_coastline_ops_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let opts = w.coastline_opts.clone();
+        self.start_compute_job(
+            "Applying Coastline Naturalizer & Shoreline Relief...",
+            None,
+            "Smoothing coastlines, fractal bays & coastal shelves...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.4, None, "Processing coastline distance field & fractal relief...");
+                apply_coastline_processing(&mesh, &planet, &mut terrain, &opts);
+                prog.set(1.0, None, "Coastline operations complete");
+                Ok(ComputeJobResult::TerrainUpdate {
+                    terrain,
+                    push_undo: true,
+                    clear_tectonics: false,
+                    clear_m5: false,
+                    invalidate_from: Some(PipelineStage::Geology),
+                    overlay: None,
+                    status: format!(
+                        "Coastline smoothing/naturalizer & shoreline relief applied in {:.2}s",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Landmass Segmentation (`1. Terrain`).
+    #[allow(dead_code)]
+    pub fn start_resegment_landmasses_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        self.start_compute_job(
+            "Segmenting Continents & Islands...",
+            None,
+            "Finding connected landmasses...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.45, None, "Running connected-component landmass segmentation...");
+                segment_landmasses(&mesh, &planet, &mut terrain);
+                let count = terrain.landmasses.len();
+                prog.set(1.0, None, "Landmass segmentation complete");
+                Ok(ComputeJobResult::Landmasses {
+                    landmass_ids: terrain.landmass_id,
+                    landmasses: terrain.landmasses,
+                    status: format!(
+                        "Segmented {count} landmasses in {:.2}s",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Tectonic Plate Partitioning (`2. Tectonics`).
+    pub fn start_partition_plates_job(&mut self, from_scratch: bool) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let cfg = w.plate_gen_cfg.clone();
+        let label = if from_scratch {
+            "Partitioning Plates from Scratch..."
+        } else {
+            "Fitting Tectonic Plates onto Current Terrain..."
+        };
+        self.start_compute_job(
+            label,
+            None,
+            "Generating spherical tectonic plates & boundaries...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.4, None, "Partitioning spherical plates & kinematics...");
+                let tec = if from_scratch {
+                    TectonicState::init_from_scratch(&mesh, &planet, &mut terrain, cfg)
+                } else {
+                    TectonicState::init_on_prebased_terrain(&mesh, &planet, &mut terrain, cfg)
+                };
+                let n = tec.plates.len();
+                prog.set(1.0, None, "Plate partitioning complete");
+                Ok(ComputeJobResult::TectonicsUpdate {
+                    terrain: Some(terrain),
+                    tectonics: tec,
+                    push_undo: true,
+                    invalidate_geology: true,
+                    overlay: Some(MapOverlay::TectonicPlates),
+                    status: format!(
+                        "Partitioned {n} tectonic plates in {:.2}s",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Tectonic Drift stepping (`2. Tectonics`, +1 / +5 steps).
+    pub fn start_step_tectonics_job(&mut self, steps: usize) {
+        let Some(ref w) = self.world else { return };
+        let Some(mut tec) = w.tectonics.clone() else {
+            self.set_status("Initialize tectonic plates first.", true);
+            return;
+        };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let dt = tec.sim_cfg.dt_ma;
+        let steps = steps.max(1);
+        self.start_compute_job(
+            format!("Simulating Tectonic Drift (+{steps} steps)..."),
+            None,
+            format!("Stepping {steps} geological epochs..."),
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                for i in 0..steps {
+                    prog.set(
+                        (i as f32) / (steps as f32),
+                        None,
+                        format!(
+                            "Tectonic step {}/{steps} ({:.1} Ma)...",
+                            i + 1,
+                            tec.time_ma
+                        ),
+                    );
+                    tec.step_ma(&mesh, &planet, &mut terrain, dt);
+                }
+                prog.set(1.0, None, "Tectonic drift complete");
+                let time_ma = tec.time_ma;
+                Ok(ComputeJobResult::TectonicsUpdate {
+                    terrain: Some(terrain),
+                    tectonics: tec,
+                    push_undo: true,
+                    invalidate_geology: true,
+                    overlay: None,
+                    status: format!(
+                        "Stepped tectonics +{steps} epochs → {time_ma:.1} Ma ({:.2}s)",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
+    }
+
+    /// Async Geological Fluvial & Thermal Erosion (`2. Tectonics`).
+    pub fn start_geological_erosion_job(&mut self) {
+        let Some(ref w) = self.world else { return };
+        let mesh = w.mesh.clone();
+        let planet = w.planet.clone();
+        let mut terrain = w.terrain.clone();
+        let cfg = w.standalone_erosion_cfg.clone();
+        let preserve = w
+            .tectonics
+            .as_ref()
+            .is_some_and(|t| t.sim_cfg.coastline_lock >= 0.85);
+        self.start_compute_job(
+            "Applying Geological Fluvial & Thermal Erosion...",
+            None,
+            "Solving steepest-descent stream power & talus diffusion...",
+            Box::new(move |prog| {
+                let t0 = std::time::Instant::now();
+                prog.set(0.4, None, "Running stream-power & thermal erosion...");
+                apply_geological_erosion(&mesh, &planet, &mut terrain, &cfg, 2.0, preserve);
+                prog.set(1.0, None, "Geological erosion complete");
+                Ok(ComputeJobResult::TerrainUpdate {
+                    terrain,
+                    push_undo: true,
+                    clear_tectonics: false,
+                    clear_m5: false,
+                    invalidate_from: Some(PipelineStage::Geology),
+                    overlay: None,
+                    status: format!(
+                        "Applied geological erosion pass in {:.2}s",
+                        t0.elapsed().as_secs_f32()
+                    ),
+                })
+            }),
+        );
     }
 
     /// Runs a heavy import, export, or save operation on a background thread with a live loading bar.
@@ -2760,6 +4262,13 @@ impl AppModel {
                             if let Some(ref mut w) = self.world {
                                 w.has_unsaved_changes = false;
                             }
+                        }
+                        self.set_status(msg, false);
+                    }
+                    IoJobResult::SavedProject { path, msg } => {
+                        if let Some(ref mut w) = self.world {
+                            w.has_unsaved_changes = false;
+                            w.current_project_path = Some(path);
                         }
                         self.set_status(msg, false);
                     }
@@ -2865,9 +4374,27 @@ impl AppModel {
 
     /// Launches async coupled 5-layer atmosphere + ocean climate simulation on background threads.
     /// If `continue_from_existing` is true and a prior weather checkpoint exists, resumes seamlessly.
-    /// If `run_full_pipeline` is true, automatically chains Hydrology, SIA Cryosphere & Biomes on the
-    /// background worker right after climate completes!
+    /// If `run_full_pipeline` is true, automatically chains Hydrology, SIA Cryosphere, Biomes & Food.
     pub fn start_simulate_climate(&mut self, continue_from_existing: bool, run_full_pipeline: bool) {
+        self.start_simulate_climate_ex(continue_from_existing, run_full_pipeline, run_full_pipeline);
+    }
+
+    /// Runs the full world pipeline starting from **Surface Geology → Climate → Hydrology → Cryosphere → Biomes → Food**.
+    pub fn start_pipeline_from_geology(&mut self) {
+        self.start_simulate_climate_ex(false, true, true);
+    }
+
+    /// Runs the forward cascade starting from **Climate → Hydrology → Cryosphere → Biomes → Food** (reusing existing Geology).
+    pub fn start_pipeline_from_climate(&mut self) {
+        self.start_simulate_climate_ex(false, true, false);
+    }
+
+    fn start_simulate_climate_ex(
+        &mut self,
+        continue_from_existing: bool,
+        run_full_pipeline: bool,
+        run_geology_first: bool,
+    ) {
         if self.is_busy() {
             return;
         }
@@ -2884,7 +4411,11 @@ impl AppModel {
         let cryo_cfg = world.cryosphere_cfg.clone();
         let geo_cfg = world.geology_cfg.clone();
         let food_cfg = world.food_cfg;
-        let existing_geo = world.geology.clone();
+        let existing_geo = if run_geology_first {
+            None
+        } else {
+            world.geology.clone()
+        };
         let tec_clone = world.tectonics.clone();
         let biome_smooth = world.biome_smooth_passes;
         // Full World pipeline always requires a complete planetary year!
@@ -2918,8 +4449,10 @@ impl AppModel {
             }
             _ => format!("Native L{target_lvl} GCM"),
         };
-        let action_tag = if run_full_pipeline {
-            "Full World Pipeline (Weather→Hydro→Ice→Biomes)"
+        let action_tag = if run_full_pipeline && run_geology_first {
+            "Full Pipeline (Geo → Clim → Hydr → Cryo → Bio → Food)"
+        } else if run_full_pipeline {
+            "Cascade Pipeline (Clim → Hydr → Cryo → Bio → Food)"
         } else if resume_prev.is_some() {
             "Continuing Weather"
         } else {
@@ -2942,8 +4475,67 @@ impl AppModel {
         let (tx, rx) = mpsc::channel();
         let progress = ClimateProgressTracker::new();
         let worker_progress = progress.clone();
+        let stage_progress = JobProgress::new(
+            Some(if run_geology_first {
+                PipelineStage::Geology
+            } else {
+                PipelineStage::Climate
+            }),
+            if run_geology_first {
+                "Solving Surface Geology & Bedrock..."
+            } else {
+                "Starting 5-Layer GCM..."
+            },
+        );
+        let worker_stage = stage_progress.clone();
         std::thread::spawn(move || {
             let t0 = std::time::Instant::now();
+            let (bk_u8, hs_units): (Vec<u8>, Vec<DVec3>) = if let Some(ref tec) = tec_clone {
+                (
+                    tec.boundary_kind.iter().map(|&b| b as u8).collect(),
+                    tec.hotspots
+                        .iter()
+                        .filter(|h| h.enabled)
+                        .map(|h| h.pos_unit)
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let tec_hints = tec_clone.as_ref().map(|tec| GeologyTectonicHints {
+                boundary_kind_u8: &bk_u8,
+                boundary_stress: &tec.boundary_stress,
+                crust_thickness_km: &tec.crust_thickness_km,
+                crust_age_ma: &tec.crust_age_ma,
+                hotspot_units: &hs_units,
+            });
+
+            // Optional Pass 1: Surface Geology before Climate when running from Geology
+            let pre_geo_early = if run_geology_first {
+                worker_stage.set(
+                    0.04,
+                    Some(PipelineStage::Geology),
+                    "Pass 1/6: Solving Surface Geology & Bedrock...",
+                );
+                Some(solve_geology(
+                    &mesh,
+                    &planet,
+                    &terrain,
+                    None,
+                    None,
+                    None,
+                    tec_hints.as_ref(),
+                    &geo_cfg,
+                ))
+            } else {
+                existing_geo
+            };
+
+            worker_stage.set(
+                0.08,
+                Some(PipelineStage::Climate),
+                "Running 5-Layer Atmospheric & Ocean GCM...",
+            );
             let climate = simulate_climate_with_progress(
                 &mesh,
                 &terrain,
@@ -2963,27 +4555,12 @@ impl AppModel {
                 && !cancelled
                 && climate.covers_full_year(planet.year_length_earth_days)
             {
-                let (bk_u8, hs_units): (Vec<u8>, Vec<DVec3>) = if let Some(ref tec) = tec_clone {
-                    (
-                        tec.boundary_kind.iter().map(|&b| b as u8).collect(),
-                        tec.hotspots
-                            .iter()
-                            .filter(|h| h.enabled)
-                            .map(|h| h.pos_unit)
-                            .collect(),
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let tec_hints = tec_clone.as_ref().map(|tec| GeologyTectonicHints {
-                    boundary_kind_u8: &bk_u8,
-                    boundary_stress: &tec.boundary_stress,
-                    crust_thickness_km: &tec.crust_thickness_km,
-                    crust_age_ma: &tec.crust_age_ma,
-                    hotspot_units: &hs_units,
-                });
-                // 1. Surface Geology (use existing if already solved, else solve first)
-                let pre_geo = existing_geo.unwrap_or_else(|| {
+                let pre_geo = pre_geo_early.unwrap_or_else(|| {
+                    worker_stage.set(
+                        0.76,
+                        Some(PipelineStage::Geology),
+                        "Solving Surface Geology & Bedrock...",
+                    );
                     solve_geology(
                         &mesh,
                         &planet,
@@ -2995,7 +4572,11 @@ impl AppModel {
                         &geo_cfg,
                     )
                 });
-                // 2. Geology-coupled Hydrology & SIA Cryosphere & Biomes
+                worker_stage.set(
+                    0.80,
+                    Some(PipelineStage::Hydrology),
+                    "Solving Geology-Coupled Hydrology (Rivers & Lakes)...",
+                );
                 let hy = solve_hydrology_with_geology(
                     &mesh,
                     &planet,
@@ -3004,7 +4585,17 @@ impl AppModel {
                     Some(&pre_geo),
                     &hydro_cfg,
                 );
+                worker_stage.set(
+                    0.86,
+                    Some(PipelineStage::Cryosphere),
+                    "Solving SIA Cryosphere (Glaciers & Sea Ice)...",
+                );
                 let cr = solve_cryosphere(&mesh, &planet, &terrain, &climate, &cryo_cfg);
+                worker_stage.set(
+                    0.91,
+                    Some(PipelineStage::Biomes),
+                    "Classifying Biomes & Smoothing Borders...",
+                );
                 let bm = classify_biomes_with_smoothing(
                     &mesh,
                     &planet,
@@ -3015,7 +4606,11 @@ impl AppModel {
                     &forcing_cfg.custom_biomes,
                     biome_smooth,
                 );
-                // 3. Refresh Geology downstream alluvial river placers with solved rivers
+                worker_stage.set(
+                    0.94,
+                    Some(PipelineStage::Geology),
+                    "Refreshing Downstream Alluvial River Placers...",
+                );
                 let final_geo = solve_geology(
                     &mesh,
                     &planet,
@@ -3026,7 +4621,11 @@ impl AppModel {
                     tec_hints.as_ref(),
                     &geo_cfg,
                 );
-                // 4. Soils, Staples, Lifestyles & Carrying Capacity
+                worker_stage.set(
+                    0.97,
+                    Some(PipelineStage::Food),
+                    "Solving Soils, Staples & Habitability...",
+                );
                 let fd = solve_food(
                     &mesh,
                     &planet,
@@ -3037,9 +4636,10 @@ impl AppModel {
                     Some(&final_geo),
                     &food_cfg,
                 );
+                worker_stage.set(1.0, Some(PipelineStage::Food), "Pipeline Complete");
                 (Some(final_geo), Some(hy), Some(cr), Some(bm), Some(fd))
             } else {
-                (None, None, None, None, None)
+                (pre_geo_early.filter(|_| run_geology_first), None, None, None, None)
             };
 
             let elapsed = t0.elapsed().as_secs_f32();
@@ -3060,7 +4660,7 @@ impl AppModel {
                 format!("Weather simulation cancelled after {elapsed:.1}s.")
             } else if let (Some(hy), Some(cr)) = (&hydrology, &cryosphere) {
                 format!(
-                    "Full World simulated [{res_tag}] in {elapsed:.1}s — Air {:+.1}°C | Precip {:.0}mm | {} lakes ({} fresh/{} saline) | Ice {:.1}M km³",
+                    "Pipeline simulated [{res_tag}] in {elapsed:.1}s — Air {:+.1}°C | Precip {:.0}mm | {} lakes ({} fresh/{} saline) | Ice {:.1}M km³",
                     climate.global_mean_temp_c,
                     climate.global_mean_precip_mm_yr,
                     hy.lakes.len(),
@@ -3090,12 +4690,14 @@ impl AppModel {
                 inverse_report: None,
                 status,
                 cancelled,
+                ran_geology_first: run_geology_first,
             });
         });
         self.pending_climate_job = Some(PendingClimateJob {
             label,
             rx,
             progress,
+            stage_progress,
             started_at: std::time::Instant::now(),
             world_epoch: job_epoch,
             expected_cells,
@@ -3222,12 +4824,18 @@ impl AppModel {
                 inverse_report: Some(report),
                 status,
                 cancelled,
+                ran_geology_first: false,
             });
         });
+        let stage_progress = JobProgress::new(
+            Some(PipelineStage::Climate),
+            "Solving Backward Biome-Constrained Climate...",
+        );
         self.pending_climate_job = Some(PendingClimateJob {
             label,
             rx,
             progress,
+            stage_progress,
             started_at: std::time::Instant::now(),
             world_epoch: job_epoch,
             expected_cells,
@@ -3258,16 +4866,18 @@ impl AppModel {
                             final_status = format!("{final_status} • {note}");
                         }
                         if updated_full_year {
+                            if out.ran_geology_first {
+                                world.mark_stage_completed(PipelineStage::Geology);
+                            }
+                            world.mark_stage_completed(PipelineStage::Climate);
                             if let Some(hy) = out.hydrology {
                                 world.hydrology = Some(hy);
                                 world.show_rivers_and_lakes = true;
-                            } else {
-                                world.hydrology = None;
+                                world.mark_stage_completed(PipelineStage::Hydrology);
                             }
                             if let Some(cr) = out.cryosphere {
                                 world.cryosphere = Some(cr);
-                            } else {
-                                world.cryosphere = None;
+                                world.mark_stage_completed(PipelineStage::Cryosphere);
                             }
                             if let Some(rep) = out.inverse_report {
                                 world.inverse_report = Some(rep);
@@ -3277,11 +4887,9 @@ impl AppModel {
                             if let Some(g) = out.geology {
                                 world.geology = Some(g);
                             }
-                            if let Some(f) = out.food {
-                                world.food = Some(f);
-                            }
                             if let Some(bm) = out.biome_map {
                                 world.biome_map = Some(bm);
+                                world.mark_stage_completed(PipelineStage::Biomes);
                             } else if let Some(ref clim) = world.annual_climate {
                                 world.biome_map = Some(classify_biomes_with_smoothing(
                                     &world.mesh,
@@ -3293,6 +4901,11 @@ impl AppModel {
                                     &world.climate_cfg.custom_biomes,
                                     world.biome_smooth_passes,
                                 ));
+                                world.mark_stage_completed(PipelineStage::Biomes);
+                            }
+                            if let Some(f) = out.food {
+                                world.food = Some(f);
+                                world.mark_stage_completed(PipelineStage::Food);
                             }
                             world.climograph_dirty = true;
                         }
@@ -3363,6 +4976,56 @@ impl AppModel {
         self.pending_job = Some(PendingJob { label, rx });
     }
 
+    /// Saves the active Workbench `.terranova` project:
+    /// - If `force_save_as == false` and a current project path is known, saves directly to that file with no dialog.
+    /// - Otherwise opens the native Save dialog and remembers the chosen path for future `Save` / `Ctrl+S`.
+    pub fn trigger_save_project(&mut self, force_save_as: bool) {
+        if self.is_busy() {
+            return;
+        }
+        let Some(ref world) = self.world else {
+            return;
+        };
+        let target_path = if !force_save_as {
+            if let Some(ref existing) = world.current_project_path {
+                Some(existing.clone())
+            } else {
+                let default_name = format!("{}.terranova", world.planet.name.replace(' ', "_"));
+                rfd::FileDialog::new()
+                    .set_file_name(default_name)
+                    .add_filter("Terranova Project", &["terranova"])
+                    .save_file()
+            }
+        } else {
+            let default_name = world
+                .current_project_path
+                .as_ref()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}.terranova", world.planet.name.replace(' ', "_")));
+            let mut dlg = rfd::FileDialog::new()
+                .set_file_name(default_name)
+                .add_filter("Terranova Project", &["terranova"]);
+            if let Some(parent) = world
+                .current_project_path
+                .as_ref()
+                .and_then(|p| p.parent())
+            {
+                dlg = dlg.set_directory(parent);
+            }
+            dlg.save_file()
+        };
+        if let Some(path) = target_path {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project.terranova")
+                .to_owned();
+            let task = world.build_async_project_save_task(path, false);
+            self.start_io_job(format!("Saving '{fname}'..."), task);
+        }
+    }
+
     /// Launches async `.terranova` project load.
     pub fn start_load_project_file(&mut self, path: PathBuf) {
         if self.pending_job.is_some() {
@@ -3376,7 +5039,7 @@ impl AppModel {
         std::thread::spawn(move || {
             let res = (|| -> Result<WorldBuildOutput, String> {
                 let proj = TerranovaProject::load_from_file(&path)?;
-                let lvl = proj.terrain.mesh_level.clamp(4, 10);
+                let lvl = proj.terrain.mesh_level.clamp(4, 11);
                 let mesh = GeodesicMesh::build(lvl);
                 let lut = mesh.build_equirect_lut(PREVIEW_TEX_W, PREVIEW_TEX_H);
                 let mut terrain = proj.terrain;
@@ -3451,6 +5114,9 @@ impl AppModel {
                     coastline_opts: CoastlineOptions::default(),
                     plate_gen_cfg: PlateGenConfig::default(),
                     tectonics: None,
+                    loaded_project_path: Some(path.clone()),
+                    loaded_pipeline_stages: proj.pipeline_stage_states,
+                    loaded_last_stage: proj.last_simulated_stage,
                     status: format!(
                         "Loaded project '{}' {}{}",
                         path.display(),
@@ -3469,7 +5135,7 @@ impl AppModel {
         if self.pending_job.is_some() {
             return;
         }
-        let new_level = new_level.clamp(5, 10);
+        let new_level = new_level.clamp(5, 11);
         let Some(ref world) = self.world else {
             return;
         };
@@ -3477,6 +5143,13 @@ impl AppModel {
             return;
         }
 
+        let preserved_project_path = world.current_project_path.clone();
+        let mut preserved_stages = world.encode_pipeline_stages_u8();
+        for s in &mut preserved_stages {
+            if *s == 2 {
+                *s = 1; // Mesh resolution changed -> previously simulated stages become Stale!
+            }
+        }
         let old_mesh = world.mesh.clone();
         let old_terrain = world.terrain.clone();
         let old_tectonics = world.tectonics.clone();
@@ -3544,6 +5217,9 @@ impl AppModel {
                 coastline_opts,
                 plate_gen_cfg,
                 tectonics: new_tectonics,
+                loaded_project_path: preserved_project_path,
+                loaded_pipeline_stages: Some(preserved_stages),
+                loaded_last_stage: None,
                 status,
             }));
         });
@@ -3935,6 +5611,9 @@ fn build_world_from_draft(
         coastline_opts: draft.coastline_opts,
         plate_gen_cfg: draft.plate_gen_cfg,
         tectonics,
+        loaded_project_path: None,
+        loaded_pipeline_stages: None,
+        loaded_last_stage: None,
         status,
     })
 }
@@ -3960,6 +5639,7 @@ pub fn mesh_level_description(level: u8, radius_km: f64) -> String {
         8 => "~90 MB",
         9 => "~360 MB",
         10 => "~1.4 GB",
+        11 => "⚠ ~6–10 GB RAM (32 GB+ recommended)",
         _ => "",
     };
     format!(

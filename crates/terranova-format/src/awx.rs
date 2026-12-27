@@ -1614,9 +1614,84 @@ impl AwxWeatherRuntime {
             local_hour,
             params.day_length_hours.max(1.0),
             yr_days,
+            params.axial_tilt_deg,
             freeze_c,
             params.radius_km(),
             params.tidally_locked,
+            None,
+            forcing_cfg,
+            markov,
+            storms,
+            world_seed,
+        )
+    }
+
+    /// Live Weather synthesis from an in-memory `AnnualClimate` with full `OrbitalSystem`
+    /// (enables exact instantaneous ring-shadow cooling dips + polar daylight damping!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_live_from_annual_with_orbit(
+        params: &PlanetParams,
+        orbit: Option<&OrbitalSystem>,
+        climate: &AnnualClimate,
+        forcing_cfg: &ClimateForcingConfig,
+        markov: &AwxMarkovParams,
+        storms: Option<&AwxStormSnapshot>,
+        lat_deg: f64,
+        lon_deg: f64,
+        sim_day: f64,
+        local_hour: f64,
+        world_seed: u64,
+    ) -> AwxLiveWeather {
+        let yr_days = params.year_length_earth_days.max(1.0);
+        let phase = if climate.is_periodic_full_year {
+            (sim_day / yr_days).rem_euclid(1.0)
+        } else {
+            let span = (climate.sim_end_day - climate.sim_start_day).max(1e-6);
+            ((sim_day - climate.sim_start_day) / span).clamp(0.0, 1.0)
+        };
+        let unit = unit_from_lat_lon(lat_deg.to_radians(), lon_deg.to_radians());
+        let s = climate.sample_unit(unit, phase);
+        let cell = climate.sim_mesh.locate_cell(unit);
+        let is_land = climate.sim_land_mask.get(cell).copied().unwrap_or(false);
+        let base = AwxClimateSample {
+            elevation_m: 0.0,
+            is_land,
+            biome_id: 0,
+            river_discharge_m3s: 0.0,
+            glacier_ice_m: 0.0,
+            air_temp_c: s.air_temp_c,
+            sea_temp_c: s.sea_temp_c,
+            pressure_hpa: s.pressure_hpa,
+            wind_lower: s.wind_lower,
+            wind_upper: s.wind_upper,
+            ocean_vel: s.ocean_vel,
+            precip_mm_day: s.precip_mm_day,
+            snow_frac: s.snow_frac,
+            humidity: s.humidity,
+            cloud_low: s.cloud_cover[0],
+            cloud_mid: s.cloud_cover[1],
+            cloud_high: s.cloud_cover[2],
+            sea_ice_m: s.sea_ice_m,
+            snow_depth_m: s.snow_depth_m,
+        };
+        let freeze_c = params
+            .liquid_cycle
+            .properties
+            .freezing_point_c(params.effective_pressure_bar()) as f32;
+        let ring = orbit.and_then(|o| live_ring_from_orbit(o, params.radius_km()));
+        synthesize_live_weather_from_sample(
+            base,
+            lat_deg,
+            lon_deg,
+            sim_day,
+            local_hour,
+            params.day_length_hours.max(1.0),
+            yr_days,
+            params.axial_tilt_deg,
+            freeze_c,
+            params.radius_km(),
+            params.tidally_locked,
+            ring,
             forcing_cfg,
             markov,
             storms,
@@ -1764,6 +1839,8 @@ impl AwxWeatherRuntime {
         world_seed: u64,
     ) -> AwxLiveWeather {
         let base = self.sample_climate(lat_deg, lon_deg, sim_day);
+        let r_km = (self.manifest.diameter_km * 0.5).max(1.0);
+        let ring = live_ring_from_manifest(&self.manifest, r_km);
         synthesize_live_weather_from_sample(
             base,
             lat_deg,
@@ -1772,9 +1849,11 @@ impl AwxWeatherRuntime {
             local_hour,
             self.manifest.day_length_hours.max(1.0),
             self.manifest.year_length_earth_days.max(1.0),
+            self.manifest.axial_tilt_deg,
             self.manifest.freezing_point_c,
-            self.manifest.diameter_km * 0.5,
+            r_km,
             self.manifest.tidally_locked,
+            ring,
             &self.manifest.forcing_recipes,
             &self.manifest.markov_params,
             storms,
@@ -1808,6 +1887,8 @@ impl AwxWeatherRuntime {
         let day_h = self.manifest.day_length_hours.max(1.0);
         let spin_dir = if self.manifest.retrograde { -1.0 } else { 1.0 };
         let local_hour = (utc_hour + spin_dir * (lon_deg / 360.0) * day_h).rem_euclid(day_h);
+        let r_km = (self.manifest.diameter_km * 0.5).max(1.0);
+        let ring = live_ring_from_manifest(&self.manifest, r_km);
         synthesize_live_fast(
             base,
             lat_deg,
@@ -1815,8 +1896,12 @@ impl AwxWeatherRuntime {
             sim_day,
             local_hour,
             day_h,
+            self.manifest.year_length_earth_days.max(1.0),
+            self.manifest.axial_tilt_deg,
             self.manifest.freezing_point_c,
+            r_km,
             self.manifest.tidally_locked,
+            ring,
             &self.manifest.markov_params,
             storms,
             world_seed,
@@ -1899,8 +1984,86 @@ impl AwxWeatherRuntime {
             sim_day,
             local_hour,
             day_h,
+            yr_days,
+            params.axial_tilt_deg,
             freeze_c,
+            params.radius_km(),
             params.tidally_locked,
+            None,
+            markov,
+            storms,
+            world_seed,
+        )
+    }
+
+    /// Zero-allocation fast live-weather sample from an in-memory `AnnualClimate` + `OrbitalSystem`
+    /// (includes live ring-shadow eclipse cooling + polar daylight damping at 60 FPS!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_live_fast_from_annual_with_orbit(
+        params: &PlanetParams,
+        orbit: Option<&OrbitalSystem>,
+        climate: &AnnualClimate,
+        markov: &AwxMarkovParams,
+        storms: Option<&AwxStormSnapshot>,
+        lat_deg: f64,
+        lon_deg: f64,
+        sim_day: f64,
+        utc_hour: f64,
+        world_seed: u64,
+    ) -> AwxLiveSampleFast {
+        let yr_days = params.year_length_earth_days.max(1.0);
+        let phase = if climate.is_periodic_full_year {
+            (sim_day / yr_days).rem_euclid(1.0)
+        } else {
+            let span = (climate.sim_end_day - climate.sim_start_day).max(1e-6);
+            ((sim_day - climate.sim_start_day) / span).clamp(0.0, 1.0)
+        };
+        let unit = unit_from_lat_lon(lat_deg.to_radians(), lon_deg.to_radians());
+        let s = climate.sample_unit(unit, phase);
+        let cell = climate.sim_mesh.locate_cell(unit);
+        let is_land = climate.sim_land_mask.get(cell).copied().unwrap_or(false);
+        let base = AwxClimateSample {
+            elevation_m: 0.0,
+            is_land,
+            biome_id: 0,
+            river_discharge_m3s: 0.0,
+            glacier_ice_m: 0.0,
+            air_temp_c: s.air_temp_c,
+            sea_temp_c: s.sea_temp_c,
+            pressure_hpa: s.pressure_hpa,
+            wind_lower: s.wind_lower,
+            wind_upper: s.wind_upper,
+            ocean_vel: s.ocean_vel,
+            precip_mm_day: s.precip_mm_day,
+            snow_frac: s.snow_frac,
+            humidity: s.humidity,
+            cloud_low: s.cloud_cover[0],
+            cloud_mid: s.cloud_cover[1],
+            cloud_high: s.cloud_cover[2],
+            sea_ice_m: s.sea_ice_m,
+            snow_depth_m: s.snow_depth_m,
+        };
+        let day_h = params.day_length_hours.max(1.0);
+        let spin_dir = if params.retrograde { -1.0 } else { 1.0 };
+        let local_hour = (utc_hour + spin_dir * (lon_deg / 360.0) * day_h).rem_euclid(day_h);
+        let freeze_c = params
+            .liquid_cycle
+            .properties
+            .freezing_point_c(params.effective_pressure_bar()) as f32;
+        let ring = orbit.and_then(|o| live_ring_from_orbit(o, params.radius_km()));
+        synthesize_live_fast(
+            base,
+            lat_deg,
+            lon_deg,
+            sim_day,
+            local_hour,
+            day_h,
+            yr_days,
+            params.axial_tilt_deg,
+            freeze_c,
+            params.radius_km(),
+            params.tidally_locked,
+            ring,
             markov,
             storms,
             world_seed,
@@ -2096,6 +2259,108 @@ fn value_noise_3d(x: f64, y: f64, z: f64, seed: u64) -> f64 {
     y0 + (y1 - y0) * fz
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LiveRingGeom {
+    r_inner: f64,
+    r_outer: f64,
+    incl_deg: f64,
+}
+
+#[inline]
+fn live_ring_from_manifest(m: &AwxManifest, radius_km: f64) -> Option<LiveRingGeom> {
+    if !m.has_rings || m.ring_outer_alt_km <= m.ring_inner_alt_km {
+        return None;
+    }
+    let r_km = radius_km.max(100.0);
+    Some(LiveRingGeom {
+        r_inner: (r_km + m.ring_inner_alt_km) / r_km,
+        r_outer: (r_km + m.ring_outer_alt_km) / r_km,
+        incl_deg: m.ring_inclination_deg,
+    })
+}
+
+#[inline]
+fn live_ring_from_orbit(orbit: &OrbitalSystem, radius_km: f64) -> Option<LiveRingGeom> {
+    let ring = orbit.primary_ring()?;
+    if !ring.enabled || ring.outer_altitude_km <= ring.inner_altitude_km {
+        return None;
+    }
+    let r_km = radius_km.max(100.0);
+    Some(LiveRingGeom {
+        r_inner: (r_km + ring.inner_altitude_km) / r_km,
+        r_outer: (r_km + ring.outer_altitude_km) / r_km,
+        incl_deg: ring.inclination_deg,
+    })
+}
+
+/// Computes:
+/// - `polar_damping` in `[0.08, 1.0]`: smoothly shrinks diurnal day/night temperature swing near
+///   24-hour polar day or 24-hour polar night (`1.0` at 12h/12h equinox).
+/// - `ring_shade` in `[0.0, 0.72]`: instantaneous ring-shadow attenuation when the point is in
+///   daylight and the sun ray intersects the planetary ring annulus.
+#[inline]
+fn compute_live_solar_damping_and_ring_shade(
+    lat_deg: f64,
+    sim_day: f64,
+    hr_frac: f64,
+    year_len_days: f64,
+    axial_tilt_deg: f64,
+    ring: Option<LiveRingGeom>,
+) -> (f32, f32) {
+    let yr_frac = (sim_day / year_len_days.max(1.0)).rem_euclid(1.0);
+    let lat = lat_deg.to_radians();
+    let decl = axial_tilt_deg.to_radians() * (2.0 * PI * yr_frac).sin();
+    let cos_h0 = (-lat.tan() * decl.tan()).clamp(-1.0, 1.0);
+    let day_frac = cos_h0.acos() / PI; // 0 = polar night, 0.5 = equinox, 1 = polar day
+    let polar_damping = ((4.0 * day_frac * (1.0 - day_frac)).max(0.0).sqrt() as f32).max(0.08);
+
+    let Some(rg) = ring else {
+        return (polar_damping, 0.0);
+    };
+    let h_ang = (hr_frac - 0.5) * 2.0 * PI;
+    let p = glam::DVec3::new(lat.cos() * h_ang.cos(), lat.sin(), lat.cos() * h_ang.sin());
+    let sun = glam::DVec3::new(decl.cos(), decl.sin(), 0.0);
+    let sin_elev = p.dot(sun);
+    if sin_elev <= 0.01 {
+        return (polar_damping, 0.0);
+    }
+    let inc = rg.incl_deg.to_radians();
+    let n_ring = glam::DVec3::new(0.0, inc.cos(), inc.sin());
+    let denom = sun.dot(n_ring);
+    if denom.abs() < 1e-5 {
+        return (polar_damping, 0.0);
+    }
+    let t = -p.dot(n_ring) / denom;
+    if t <= 0.0 {
+        return (polar_damping, 0.0);
+    }
+    let hit = p + sun * t;
+    let r = hit.length();
+    if r <= rg.r_inner || r >= rg.r_outer {
+        return (polar_damping, 0.0);
+    }
+    let span = (rg.r_outer - rg.r_inner).max(1e-4);
+    let edge_in = ((r - rg.r_inner) / (span * 0.08).max(0.02)).clamp(0.0, 1.0);
+    let edge_out = ((rg.r_outer - r) / (span * 0.08).max(0.02)).clamp(0.0, 1.0);
+    let shade = (0.72 * edge_in * edge_out * (sin_elev.min(0.65) / 0.65).sqrt()) as f32;
+    (polar_damping, shade.clamp(0.0, 0.72))
+}
+
+/// Computes wet-bulb evaporative cooling `(d_temp_c, d_humidity)` when falling rain/snow
+/// evaporates into sub-cloud air (stronger in dry air, gentler in humid air or over ocean).
+#[inline]
+fn evaporative_rain_cooling(precip_mm_hr: f32, base_humidity: f32, is_land: bool) -> (f32, f32) {
+    if precip_mm_hr <= 0.05 {
+        return (0.0, 0.0);
+    }
+    let rain_fac = ((1.0 + precip_mm_hr).ln() / 2.2).clamp(0.0, 1.35);
+    let dryness = (1.0 - base_humidity.clamp(0.05, 0.98)).clamp(0.12, 0.95);
+    let surface_mult = if is_land { 1.0 } else { 0.35 };
+    let d_temp = -(0.65 + 3.1 * dryness) * rain_fac * surface_mult;
+    let d_hum = (0.18 * rain_fac * (0.4 + 0.6 * dryness)).clamp(0.0, 0.25);
+    (d_temp, d_hum)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn synthesize_live_fast(
     base: AwxClimateSample,
@@ -2104,41 +2369,97 @@ fn synthesize_live_fast(
     sim_day: f64,
     local_hour: f64,
     day_len_hours: f64,
+    year_len_days: f64,
+    axial_tilt_deg: f64,
     freeze_c: f32,
+    radius_km: f64,
     tidally_locked: bool,
+    ring: Option<LiveRingGeom>,
     markov: &AwxMarkovParams,
     storms: Option<&AwxStormSnapshot>,
     world_seed: u64,
 ) -> AwxLiveSampleFast {
-    let unit = unit_from_lat_lon(lat_deg.to_radians(), lon_deg.to_radians());
+    let lat_rad = lat_deg.to_radians();
+    let lon_rad = lon_deg.to_radians();
+    let unit = unit_from_lat_lon(lat_rad, lon_rad);
+    let east = glam::DVec3::new(-lon_rad.sin(), 0.0, lon_rad.cos());
+    let north = glam::DVec3::new(
+        -lat_rad.sin() * lon_rad.cos(),
+        lat_rad.cos(),
+        -lat_rad.sin() * lon_rad.sin(),
+    );
+
     let tau = (markov.synoptic_persistence_days as f64).max(0.5);
     let t_syn = sim_day / tau;
-    let n_front = 0.65
-        * value_noise_3d(
-            unit.x * 4.5 + t_syn * 0.45,
-            unit.y * 4.5 - t_syn * 0.15,
-            unit.z * 4.5 + t_syn * 0.65,
+    let sample_front = |p: glam::DVec3| -> f64 {
+        0.65 * value_noise_3d(
+            p.x * 4.5 + t_syn * 0.45,
+            p.y * 4.5 - t_syn * 0.15,
+            p.z * 4.5 + t_syn * 0.65,
             world_seed ^ 0x51a7_3301,
-        )
-        + 0.35
+        ) + 0.35
             * value_noise_3d(
-                unit.x * 9.0 + t_syn * 1.15,
-                unit.y * 9.0 + t_syn * 0.30,
-                unit.z * 9.0 - t_syn * 0.90,
+                p.x * 9.0 + t_syn * 1.15,
+                p.y * 9.0 + t_syn * 0.30,
+                p.z * 9.0 - t_syn * 0.90,
                 world_seed ^ 0x9b2f_1044,
+            )
+    };
+    let n_front = sample_front(unit);
+    let eps = 0.035;
+    let dp_de = (sample_front((unit + east * eps).normalize())
+        - sample_front((unit - east * eps).normalize()))
+        / (2.0 * eps);
+    let dp_dn = (sample_front((unit + north * eps).normalize())
+        - sample_front((unit - north * eps).normalize()))
+        / (2.0 * eps);
+
+    // Wind-advected 3D cloud bands (streams continuously along prevailing winds every hour!)
+    let adv_rad_u = ((base.wind_lower[0] as f64) * 86.4 / radius_km.max(500.0)).clamp(-0.65, 0.65);
+    let adv_rad_v = ((base.wind_lower[1] as f64) * 86.4 / radius_km.max(500.0)).clamp(-0.65, 0.65);
+    let adv_shift_x = -(east.x * adv_rad_u + north.x * adv_rad_v) * sim_day;
+    let adv_shift_y = -(east.y * adv_rad_u + north.y * adv_rad_v) * sim_day;
+    let adv_shift_z = -(east.z * adv_rad_u + north.z * adv_rad_v) * sim_day;
+    let n_cloud_adv = 0.62
+        * value_noise_3d(
+            unit.x * 7.5 + adv_shift_x * 7.5,
+            unit.y * 7.5 + adv_shift_y * 7.5,
+            unit.z * 7.5 + adv_shift_z * 7.5,
+            world_seed ^ 0x62c4_a119,
+        )
+        + 0.38
+            * value_noise_3d(
+                unit.x * 15.0 + adv_shift_x * 13.5 + t_syn * 0.40,
+                unit.y * 15.0 + adv_shift_y * 13.5 - t_syn * 0.25,
+                unit.z * 15.0 + adv_shift_z * 13.5 + t_syn * 0.35,
+                world_seed ^ 0x28e1_7b53,
             );
     let n_gust = value_noise_3d(
-        unit.x * 12.0 + sim_day * 2.5,
-        unit.y * 12.0,
-        unit.z * 12.0 + local_hour * 0.25,
+        unit.x * 12.0 + adv_shift_x * 10.0 + sim_day * 1.4,
+        unit.y * 12.0 + adv_shift_y * 10.0,
+        unit.z * 12.0 + adv_shift_z * 10.0 + local_hour * 0.25,
         world_seed ^ 0x33d9_77c2,
     );
 
     let fair_anom = ((n_front - 0.5) * 2.4).clamp(-1.0, 1.0) as f32;
-    let mut cloud = (base.total_cloud() - fair_anom * 0.34).clamp(0.0, 1.0);
+    let base_cloud = base.total_cloud();
+    let adv_cloud_mod = ((n_cloud_adv - 0.5) * 0.85) as f32 * (0.35 + 0.65 * base_cloud.sqrt());
+    let mut cloud = (base_cloud - fair_anom * 0.30 + adv_cloud_mod).clamp(0.0, 1.0);
     let hr_frac = (local_hour / day_len_hours.max(1.0)).rem_euclid(1.0);
     let diurn_wave = ((hr_frac - 0.35) * 2.0 * PI).sin() as f32;
-    let clear_amp = 1.0 - 0.58 * cloud;
+    let (polar_damping, ring_shade) = if tidally_locked {
+        (0.0, 0.0)
+    } else {
+        compute_live_solar_damping_and_ring_shade(
+            lat_deg,
+            sim_day,
+            hr_frac,
+            year_len_days,
+            axial_tilt_deg,
+            ring,
+        )
+    };
+    let clear_amp = (1.0 - 0.58 * cloud) * (1.0 - 0.55 * ring_shade);
     let arid_amp = if base.is_land {
         (1.25 - 0.55 * base.humidity).clamp(0.65, 1.35)
     } else {
@@ -2147,20 +2468,33 @@ fn synthesize_live_fast(
     let diurn_swing = if tidally_locked {
         0.0
     } else if base.is_land {
-        markov.diurnal_land_swing_c * clear_amp * arid_amp
+        markov.diurnal_land_swing_c * clear_amp * arid_amp * polar_damping
     } else {
-        markov.diurnal_ocean_swing_c * clear_amp
+        markov.diurnal_ocean_swing_c * clear_amp * polar_damping
     };
+    let ring_cool_c = -ring_shade * if base.is_land { 6.2 } else { 1.1 } * (1.0 - 0.45 * cloud);
     let front_temp_shift = fair_anom * if base.is_land { 3.5 } else { 1.3 };
-    let mut temp_c = base.air_temp_c + diurn_swing * 0.5 * diurn_wave + front_temp_shift;
+    let mut temp_c = base.air_temp_c + diurn_swing * 0.5 * diurn_wave + front_temp_shift + ring_cool_c;
     let mut pressure_hpa = (base.pressure_hpa + fair_anom * markov.storm_pressure_drop_hpa * 0.85)
         .clamp(80.0, 3200.0);
 
     let storm_factor = (-fair_anom).max(0.0);
-    let wind_mult = (1.0 + storm_factor * markov.wind_gust_variability * 1.2 + ((n_gust as f32 - 0.5) * 0.30))
-        .max(0.25);
-    let mut wind_u = base.wind_lower[0] * wind_mult;
-    let mut wind_v = base.wind_lower[1] * wind_mult;
+    let wind_mult = (1.0
+        + storm_factor * markov.wind_gust_variability * 1.25
+        + ((n_gust as f32 - 0.5) * 0.34)
+        + if base.is_land { diurn_wave * 0.14 * polar_damping } else { 0.0 })
+    .max(0.25);
+    let hemi_sign = if lat_deg >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let syn_wind_scale = (markov.storm_pressure_drop_hpa * 0.18 * (0.45 + markov.wind_gust_variability))
+        .clamp(1.2, 8.5);
+    let du_syn = ((-dp_dn as f32 * hemi_sign * 0.85) - (dp_de as f32 * 0.32)) * syn_wind_scale;
+    let dv_syn = ((dp_de as f32 * hemi_sign * 0.85) - (dp_dn as f32 * 0.32)) * syn_wind_scale;
+    let gust_angle = (n_gust as f32 - 0.5) * 0.42 + if base.is_land { diurn_wave * 0.12 } else { 0.0 };
+    let (sa, ca) = gust_angle.sin_cos();
+    let bu = base.wind_lower[0] * wind_mult;
+    let bv = base.wind_lower[1] * wind_mult;
+    let mut wind_u = bu * ca - bv * sa + du_syn;
+    let mut wind_v = bu * sa + bv * ca + dv_syn;
     let mut extra_gust = 0.0_f32;
 
     let wet_gate = ((base.precip_mm_day / 1.4).clamp(0.0, 1.0) * 0.55
@@ -2200,6 +2534,10 @@ fn synthesize_live_fast(
         }
     }
 
+    let (rain_cool_c, rain_hum_boost) =
+        evaporative_rain_cooling(precip_mm_hr, base.humidity, base.is_land);
+    temp_c += rain_cool_c;
+
     let wind_speed_ms = wind_u.hypot(wind_v).max(0.2);
     let wind_gust_ms = (wind_speed_ms * (1.16 + 0.36 * storm_factor + 0.22 * n_gust as f32) + extra_gust * 0.45)
         .max(wind_speed_ms);
@@ -2208,7 +2546,7 @@ fn synthesize_live_fast(
     } else {
         base.snow_frac
     };
-    let humidity = (base.humidity + storm_factor * 0.16 + humidity_boost - diurn_wave * 0.08).clamp(0.05, 1.0);
+    let humidity = (base.humidity + storm_factor * 0.16 + humidity_boost + rain_hum_boost - diurn_wave * 0.08).clamp(0.05, 1.0);
 
     AwxLiveSampleFast {
         temp_c,
@@ -2236,48 +2574,109 @@ fn synthesize_live_weather_from_sample(
     local_hour: f64,
     day_len_hours: f64,
     year_len_days: f64,
+    axial_tilt_deg: f64,
     freeze_c: f32,
     radius_km: f64,
     tidally_locked: bool,
+    ring: Option<LiveRingGeom>,
     forcing_cfg: &ClimateForcingConfig,
     markov: &AwxMarkovParams,
     storms: Option<&AwxStormSnapshot>,
     world_seed: u64,
 ) -> AwxLiveWeather {
-    let unit = unit_from_lat_lon(lat_deg.to_radians(), lon_deg.to_radians());
+    let lat_rad = lat_deg.to_radians();
+    let lon_rad = lon_deg.to_radians();
+    let unit = unit_from_lat_lon(lat_rad, lon_rad);
+    // Local spherical East & North tangent unit vectors for true wind-vector cloud advection & geostrophic wind!
+    let east = glam::DVec3::new(-lon_rad.sin(), 0.0, lon_rad.cos());
+    let north = glam::DVec3::new(
+        -lat_rad.sin() * lon_rad.cos(),
+        lat_rad.cos(),
+        -lat_rad.sin() * lon_rad.sin(),
+    );
+
     let tau = (markov.synoptic_persistence_days as f64).max(0.5);
     let t_syn = sim_day / tau;
-    // Spatially coherent advected storm wave in 3D noise space (adjacent towns share the same weather front!)
-    let n_front = 0.65
-        * value_noise_3d(
-            unit.x * 4.5 + t_syn * 0.45,
-            unit.y * 4.5 - t_syn * 0.15,
-            unit.z * 4.5 + t_syn * 0.65,
+    // Helper to evaluate the moving 3D synoptic pressure/front wave at any point on the unit sphere
+    let sample_front = |p: glam::DVec3| -> f64 {
+        0.65 * value_noise_3d(
+            p.x * 4.5 + t_syn * 0.45,
+            p.y * 4.5 - t_syn * 0.15,
+            p.z * 4.5 + t_syn * 0.65,
             world_seed ^ 0x51a7_3301,
-        )
-        + 0.35
+        ) + 0.35
             * value_noise_3d(
-                unit.x * 9.0 + t_syn * 1.15,
-                unit.y * 9.0 + t_syn * 0.30,
-                unit.z * 9.0 - t_syn * 0.90,
+                p.x * 9.0 + t_syn * 1.15,
+                p.y * 9.0 + t_syn * 0.30,
+                p.z * 9.0 - t_syn * 0.90,
                 world_seed ^ 0x9b2f_1044,
+            )
+    };
+    let n_front = sample_front(unit);
+    // Spatial gradient of the moving synoptic pressure field (drives real shifting geostrophic winds!)
+    let eps = 0.035;
+    let dp_de = (sample_front((unit + east * eps).normalize())
+        - sample_front((unit - east * eps).normalize()))
+        / (2.0 * eps);
+    let dp_dn = (sample_front((unit + north * eps).normalize())
+        - sample_front((unit - north * eps).normalize()))
+        / (2.0 * eps);
+
+    // Wind-advected 3D cloud deck: moves continuously along the local prevailing wind vector every hour!
+    // Speed conversion: m/s -> radians/day along the sphere (clamped so noise stays crisp & coherent)
+    let km_per_day_u = (base.wind_lower[0] as f64) * 86.4;
+    let km_per_day_v = (base.wind_lower[1] as f64) * 86.4;
+    let adv_rad_u = (km_per_day_u / radius_km.max(500.0)).clamp(-0.65, 0.65);
+    let adv_rad_v = (km_per_day_v / radius_km.max(500.0)).clamp(-0.65, 0.65);
+    // Smooth dual-phase wind advection in 3D noise space (zero stretching, continuous flow along wind!)
+    let adv_shift_x = -(east.x * adv_rad_u + north.x * adv_rad_v) * sim_day;
+    let adv_shift_y = -(east.y * adv_rad_u + north.y * adv_rad_v) * sim_day;
+    let adv_shift_z = -(east.z * adv_rad_u + north.z * adv_rad_v) * sim_day;
+    let n_cloud_adv = 0.62
+        * value_noise_3d(
+            unit.x * 7.5 + adv_shift_x * 7.5,
+            unit.y * 7.5 + adv_shift_y * 7.5,
+            unit.z * 7.5 + adv_shift_z * 7.5,
+            world_seed ^ 0x62c4_a119,
+        )
+        + 0.38
+            * value_noise_3d(
+                unit.x * 15.0 + adv_shift_x * 13.5 + t_syn * 0.40,
+                unit.y * 15.0 + adv_shift_y * 13.5 - t_syn * 0.25,
+                unit.z * 15.0 + adv_shift_z * 13.5 + t_syn * 0.35,
+                world_seed ^ 0x28e1_7b53,
             );
+
     let n_gust = value_noise_3d(
-        unit.x * 12.0 + sim_day * 2.5,
-        unit.y * 12.0,
-        unit.z * 12.0 + local_hour * 0.25,
+        unit.x * 12.0 + adv_shift_x * 10.0 + sim_day * 1.4,
+        unit.y * 12.0 + adv_shift_y * 10.0,
+        unit.z * 12.0 + adv_shift_z * 10.0 + local_hour * 0.25,
         world_seed ^ 0x33d9_77c2,
     );
 
     // Synoptic regime anomaly in [-1, +1]: negative = stormy low, positive = fair high
     let fair_anom = ((n_front - 0.5) * 2.4).clamp(-1.0, 1.0) as f32;
     let base_cloud = base.total_cloud();
-    let mut cloud = (base_cloud - fair_anom * 0.34).clamp(0.0, 1.0);
+    // Combine baseline climatological cloudiness with moving synoptic fronts AND wind-advected cloud bands!
+    let adv_cloud_mod = ((n_cloud_adv - 0.5) * 0.85) as f32 * (0.35 + 0.65 * base_cloud.sqrt());
+    let mut cloud = (base_cloud - fair_anom * 0.30 + adv_cloud_mod).clamp(0.0, 1.0);
 
-    // Diurnal temperature cycle: peaks ~2.5h after local solar noon, coldest just before dawn!
+    // Diurnal temperature cycle: peaks ~2.5h after local solar noon, damped at polar day/night & ring eclipses!
     let hr_frac = (local_hour / day_len_hours.max(1.0)).rem_euclid(1.0);
     let diurn_wave = ((hr_frac - 0.35) * 2.0 * PI).sin() as f32; // min ~04:00, max ~14:30
-    let clear_amp = 1.0 - 0.58 * cloud;
+    let (polar_damping, ring_shade) = if tidally_locked {
+        (0.0, 0.0)
+    } else {
+        compute_live_solar_damping_and_ring_shade(
+            lat_deg,
+            sim_day,
+            hr_frac,
+            year_len_days,
+            axial_tilt_deg,
+            ring,
+        )
+    };
+    let clear_amp = (1.0 - 0.58 * cloud) * (1.0 - 0.55 * ring_shade);
     let arid_amp = if base.is_land {
         (1.25 - 0.55 * base.humidity).clamp(0.65, 1.35)
     } else {
@@ -2286,10 +2685,11 @@ fn synthesize_live_weather_from_sample(
     let diurn_swing = if tidally_locked {
         0.0
     } else if base.is_land {
-        markov.diurnal_land_swing_c * clear_amp * arid_amp
+        markov.diurnal_land_swing_c * clear_amp * arid_amp * polar_damping
     } else {
-        markov.diurnal_ocean_swing_c * clear_amp
+        markov.diurnal_ocean_swing_c * clear_amp * polar_damping
     };
+    let ring_cool_c = -ring_shade * if base.is_land { 6.2 } else { 1.1 } * (1.0 - 0.45 * cloud);
 
     // Replay any active dynamic forced temperature source covering this location
     let mut forced_t_blend = base.air_temp_c;
@@ -2308,16 +2708,31 @@ fn synthesize_live_weather_from_sample(
     }
 
     let front_temp_shift = fair_anom * if base.is_land { 3.5 } else { 1.3 };
-    let mut temp_c = forced_t_blend + diurn_swing * 0.5 * diurn_wave + front_temp_shift;
+    let mut temp_c = forced_t_blend + diurn_swing * 0.5 * diurn_wave + front_temp_shift + ring_cool_c;
     let mut pressure_hpa = (base.pressure_hpa + fair_anom * markov.storm_pressure_drop_hpa * 0.85)
         .clamp(80.0, 3200.0);
 
-    // Wind + synoptic storm intensification + gusts
+    // Wind + synoptic geostrophic pressure-gradient rotation + diurnal boundary-layer shifts & gusts!
     let storm_factor = (-fair_anom).max(0.0);
-    let wind_mult = (1.0 + storm_factor * markov.wind_gust_variability * 1.2 + ((n_gust as f32 - 0.5) * 0.30))
-        .max(0.25);
-    let mut wind_u = base.wind_lower[0] * wind_mult;
-    let mut wind_v = base.wind_lower[1] * wind_mult;
+    let wind_mult = (1.0
+        + storm_factor * markov.wind_gust_variability * 1.25
+        + ((n_gust as f32 - 0.5) * 0.34)
+        + if base.is_land { diurn_wave * 0.14 } else { 0.0 })
+    .max(0.25);
+    // Geostrophic + frictionally backed synoptic perturbation around moving highs & lows
+    let hemi_sign = if lat_deg >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let syn_wind_scale = (markov.storm_pressure_drop_hpa * 0.18 * (0.45 + markov.wind_gust_variability))
+        .clamp(1.2, 8.5);
+    let du_syn = ((-dp_dn as f32 * hemi_sign * 0.85) - (dp_de as f32 * 0.32)) * syn_wind_scale;
+    let dv_syn = ((dp_de as f32 * hemi_sign * 0.85) - (dp_dn as f32 * 0.32)) * syn_wind_scale;
+    // Subtle cross-flow diurnal breeze & turbulent veer
+    let gust_angle =
+        (n_gust as f32 - 0.5) * 0.42 + if base.is_land { diurn_wave * 0.12 } else { 0.0 };
+    let (sa, ca) = gust_angle.sin_cos();
+    let bu = base.wind_lower[0] * wind_mult;
+    let bv = base.wind_lower[1] * wind_mult;
+    let mut wind_u = bu * ca - bv * sa + du_syn;
+    let mut wind_v = bu * sa + bv * ca + dv_syn;
     let mut extra_gust = 0.0_f32;
 
     // Precipitation intermittency: rainy fronts concentrate daily baseline rain into realistic showers/storms!
@@ -2385,17 +2800,21 @@ fn synthesize_live_weather_from_sample(
         }
     }
 
+    let (rain_cool_c, rain_hum_boost) =
+        evaporative_rain_cooling(precip_mm_hr, base.humidity, base.is_land);
+    temp_c += rain_cool_c;
+
     let wind_speed_ms = wind_u.hypot(wind_v).max(0.2);
     let wind_gust_ms = (wind_speed_ms * (1.16 + 0.36 * storm_factor + 0.22 * n_gust as f32) + extra_gust * 0.45)
         .max(wind_speed_ms);
-    let wind_dir_deg = (wind_u.atan2(wind_v).to_degrees() + (n_front as f32 - 0.5) * 24.0).rem_euclid(360.0);
+    let wind_dir_deg = wind_u.atan2(wind_v).to_degrees().rem_euclid(360.0);
 
     let snow_frac = if precip_mm_hr > 0.0 {
         ((freeze_c + 1.5 - temp_c) / 3.5).clamp(0.0, 1.0)
     } else {
         base.snow_frac
     };
-    let humidity_pct = ((base.humidity + storm_factor * 0.16 + hum_boost - diurn_wave * 0.08).clamp(0.05, 1.0)) * 100.0;
+    let humidity_pct = ((base.humidity + storm_factor * 0.16 + hum_boost + rain_hum_boost - diurn_wave * 0.08).clamp(0.05, 1.0)) * 100.0;
 
     // Apparent temperature (wind chill below 10°C / heat index above 26°C)
     let feels_like_c = if temp_c < 10.0 && wind_speed_ms > 1.5 {

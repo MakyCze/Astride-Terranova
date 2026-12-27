@@ -245,18 +245,27 @@ impl eframe::App for TerranovaApp {
 
         let ctx = ui.ctx().clone();
 
-        // Poll async background world/mesh builder (L5–L10), climate solver & file I/O jobs
+        // Poll async background world/mesh builder (L5–L10), climate solver, compute & file I/O jobs
         if self.app.poll_pending_job() {
             self.uploaded_2d_rev = u64::MAX;
+            self.app.progress_minimized = false;
         }
-        let _ = self.app.poll_pending_climate_job();
+        if self.app.poll_pending_climate_job() {
+            self.app.progress_minimized = false;
+        }
+        if self.app.poll_pending_compute_job() {
+            self.uploaded_2d_rev = u64::MAX;
+            self.app.progress_minimized = false;
+        }
         if self.app.poll_pending_io_job() {
             self.uploaded_2d_rev = u64::MAX;
             self.uploaded_creator_2d_rev = u64::MAX;
+            self.app.progress_minimized = false;
         }
 
         // Workbench shortcuts & orbital animation
         let mut animating_orbit = false;
+        let mut shortcut_save: Option<bool> = None;
         if self.app.screen == AppScreen::Workbench {
             if let Some(ref mut world) = self.app.world {
                 if !ctx.egui_wants_keyboard_input() {
@@ -265,6 +274,8 @@ impl eframe::App for TerranovaApp {
                             world.undo();
                         } else if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
                             world.redo();
+                        } else if i.modifiers.ctrl && i.key_pressed(egui::Key::S) {
+                            shortcut_save = Some(i.modifiers.shift);
                         }
                     });
                 }
@@ -381,11 +392,15 @@ impl eframe::App for TerranovaApp {
                     world.preview_day_frac = (world.preview_day_frac + d_hours / day_h).rem_euclid(1.0);
                     world.preview_year_frac = (world.live_awx_sim_day / yr_len).rem_euclid(1.0);
                     world.streamline_phase = (world.streamline_phase + dt as f32 * 0.42).fract();
+                    world.cloud_drift_phase += (d_hours as f32 * 0.045).max(dt as f32 * 0.14);
                     world.mark_dirty();
                     animating_orbit = true;
                 }
             }
             self.sync_world_textures(&ctx);
+        }
+        if let Some(force_as) = shortcut_save {
+            self.app.trigger_save_project(force_as);
         }
 
         if self.app.screen == AppScreen::StellarCreator && self.app.stellar_playing {
@@ -493,138 +508,118 @@ impl eframe::App for TerranovaApp {
             }
         }
 
-        // Non-blocking progress modal while simulating climate (with live Progress Bar & Cancel)
-        // or building L5–L10 worlds/meshes asynchronously
-        if let Some(ref clim_job) = self.app.pending_climate_job {
-            let frac = clim_job.progress.fraction();
-            let rec = clim_job
-                .progress
-                .recording_phase
-                .load(std::sync::atomic::Ordering::Relaxed);
-            let cur_day = clim_job
-                .progress
-                .current_day_x10
-                .load(std::sync::atomic::Ordering::Relaxed) as f32
-                * 0.1;
-            let fw = clim_job
-                .progress
-                .frames_written
-                .load(std::sync::atomic::Ordering::Relaxed);
-            let ft = clim_job
-                .progress
-                .frames_total
-                .load(std::sync::atomic::Ordering::Relaxed);
-            let elapsed = clim_job.started_at.elapsed().as_secs_f32();
-            let cancelling = clim_job.progress.is_cancelled();
-            let phase_lbl = if cancelling {
-                "Stopping cleanly..."
-            } else if rec {
-                "Recording Climate Frames"
-            } else {
-                "5-Layer GCM Thermal & Ocean Spin-Up"
-            };
-            let job_label = clim_job.label.clone();
-
-            egui::Area::new(egui::Id::unique("async_climate_overlay"))
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .order(egui::Order::Foreground)
-                .show(&ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(14, 20, 34, 246))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(26, 18))
-                        .stroke(Stroke::new(1.5, Color32::from_rgb(92, 168, 238)))
-                        .show(ui, |ui| {
-                            ui.set_min_width(360.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new(&job_label)
-                                        .strong()
-                                        .size(14.5)
-                                        .color(Color32::from_rgb(225, 240, 255)),
-                                );
-                                ui.add_space(8.0);
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .desired_width(340.0)
-                                        .show_percentage()
-                                        .animate(!cancelling),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{phase_lbl}  •  Day {cur_day:.1}  •  Frames {fw}/{ft}  •  {elapsed:.1}s"
-                                    ))
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(162, 198, 232)),
-                                );
-                                ui.add_space(10.0);
-                                let cancel_btn = egui::Button::new(
-                                    RichText::new(if cancelling {
-                                        "Cancelling..."
-                                    } else {
-                                        "✕  Cancel Simulation"
-                                    })
-                                    .strong()
-                                    .color(Color32::from_rgb(255, 232, 232)),
-                                )
-                                .fill(Color32::from_rgb(126, 40, 46))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(220, 96, 102)));
-                                if ui.add_enabled(!cancelling, cancel_btn).clicked() {
-                                    clim_job.progress.request_cancel();
-                                }
-                            });
-                        });
+        // Unified minimizable progress modal for ALL background jobs (Climate, Cascades,
+        // Terrain/Tectonics/Geology/Hydrology/Cryo/Biomes/Food compute, World Build & File I/O).
+        // When minimized, the top-bar mini progress bar + % + Purple LED stays visible!
+        if !self.app.progress_minimized {
+            if let Some(prog) = self.app.active_progress_summary() {
+                let t_sec = ctx.input(|i| i.time) as f32;
+                let bar_frac = prog.fraction.unwrap_or_else(|| {
+                    0.18 + 0.72 * (0.5 - 0.5 * (t_sec * 1.45).cos())
                 });
-        } else if let Some(job_label) = self.app.active_job_label().map(str::to_owned) {
-            let io_elapsed = self.app.active_io_elapsed_secs();
-            let t_sec = ctx.input(|i| i.time) as f32;
-            // Smooth oscillating bar fill (0.15..0.92) + built-in stripe animation so imports/exports
-            // clearly show live progress without ever freezing the UI.
-            let pulse_frac = 0.18 + 0.72 * (0.5 - 0.5 * (t_sec * 1.45).cos());
-            egui::Area::new(egui::Id::unique("async_build_overlay"))
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .order(egui::Order::Foreground)
-                .show(&ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(14, 20, 34, 246))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(26, 18))
-                        .stroke(Stroke::new(1.5, Color32::from_rgb(92, 152, 232)))
-                        .show(ui, |ui| {
-                            ui.set_min_width(360.0);
-                            ui.vertical_centered(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
+                let mut want_minimize = false;
+                let mut want_cancel = false;
+
+                egui::Area::new(egui::Id::unique("async_unified_progress_overlay"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .order(egui::Order::Foreground)
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(14, 20, 34, 246))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(26, 18))
+                            .stroke(Stroke::new(
+                                1.5,
+                                if prog.active_stage.is_some() {
+                                    Color32::from_rgb(172, 108, 242)
+                                } else {
+                                    Color32::from_rgb(92, 168, 238)
+                                },
+                            ))
+                            .show(ui, |ui| {
+                                ui.set_min_width(370.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.horizontal(|ui| {
+                                        if prog.fraction.is_none() {
+                                            ui.spinner();
+                                            ui.add_space(4.0);
+                                        }
+                                        ui.label(
+                                            RichText::new(&prog.title)
+                                                .strong()
+                                                .size(14.5)
+                                                .color(Color32::from_rgb(225, 240, 255)),
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                    let bar = if prog.fraction.is_some() {
+                                        egui::ProgressBar::new(bar_frac)
+                                            .desired_width(350.0)
+                                            .show_percentage()
+                                            .animate(!prog.cancelling)
+                                    } else {
+                                        egui::ProgressBar::new(bar_frac)
+                                            .desired_width(350.0)
+                                            .text(format!("Working... ({:.1}s)", prog.elapsed_secs))
+                                            .animate(true)
+                                    };
+                                    ui.add(bar);
                                     ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new(&job_label)
-                                            .strong()
-                                            .size(14.5)
-                                            .color(Color32::from_rgb(225, 240, 255)),
+                                        RichText::new(&prog.detail)
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(162, 198, 232)),
                                     );
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        let min_btn = egui::Button::new(
+                                            RichText::new("—  Minimize to Top Bar")
+                                                .color(Color32::from_rgb(218, 234, 252)),
+                                        )
+                                        .fill(Color32::from_rgb(36, 52, 78))
+                                        .stroke(Stroke::new(1.0, Color32::from_rgb(86, 126, 178)));
+                                        if ui
+                                            .add(min_btn)
+                                            .on_hover_text(
+                                                "Hide this popup and track progress in the compact bar next to the top-bar LEDs",
+                                            )
+                                            .clicked()
+                                        {
+                                            want_minimize = true;
+                                        }
+                                        if prog.can_cancel {
+                                            ui.add_space(8.0);
+                                            let cancel_btn = egui::Button::new(
+                                                RichText::new(if prog.cancelling {
+                                                    "Cancelling..."
+                                                } else {
+                                                    "✕  Cancel Simulation"
+                                                })
+                                                .strong()
+                                                .color(Color32::from_rgb(255, 232, 232)),
+                                            )
+                                            .fill(Color32::from_rgb(126, 40, 46))
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                Color32::from_rgb(220, 96, 102),
+                                            ));
+                                            if ui.add_enabled(!prog.cancelling, cancel_btn).clicked()
+                                            {
+                                                want_cancel = true;
+                                            }
+                                        }
+                                    });
                                 });
-                                ui.add_space(10.0);
-                                let bar_text = if let Some(el) = io_elapsed {
-                                    format!("Working...  ({el:.1}s)")
-                                } else {
-                                    "Working on background threads...".to_owned()
-                                };
-                                ui.add(
-                                    egui::ProgressBar::new(pulse_frac)
-                                        .desired_width(340.0)
-                                        .text(bar_text)
-                                        .animate(true),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new("Running on background worker thread — window stays responsive.")
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(148, 175, 210)),
-                                );
                             });
-                        });
-                });
+                    });
+
+                if want_minimize {
+                    self.app.progress_minimized = true;
+                }
+                if want_cancel {
+                    self.app.cancel_active_job();
+                }
+            }
         }
 
         // Unsaved progress exit guard modal
@@ -726,21 +721,28 @@ impl eframe::App for TerranovaApp {
                                         if save_err.is_none() && saved_all {
                                             if let Some(ref mut w) = self.app.world {
                                                 if w.has_unsaved_changes {
-                                                    let default_name = format!(
-                                                        "{}.terranova",
-                                                        w.planet.name.replace(' ', "_")
-                                                    );
-                                                    if let Some(path) = rfd::FileDialog::new()
-                                                        .set_file_name(default_name)
-                                                        .add_filter(
-                                                            "Terranova Project",
-                                                            &["terranova"],
-                                                        )
-                                                        .save_file()
+                                                    let target = if let Some(ref p) =
+                                                        w.current_project_path
                                                     {
+                                                        Some(p.clone())
+                                                    } else {
+                                                        let default_name = format!(
+                                                            "{}.terranova",
+                                                            w.planet.name.replace(' ', "_")
+                                                        );
+                                                        rfd::FileDialog::new()
+                                                            .set_file_name(default_name)
+                                                            .add_filter(
+                                                                "Terranova Project",
+                                                                &["terranova"],
+                                                            )
+                                                            .save_file()
+                                                    };
+                                                    if let Some(path) = target {
                                                         match w.to_project().save_to_file(&path) {
                                                             Ok(()) => {
                                                                 w.has_unsaved_changes = false;
+                                                                w.current_project_path = Some(path);
                                                             }
                                                             Err(e) => {
                                                                 save_err = Some(e);

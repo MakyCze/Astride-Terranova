@@ -49,7 +49,17 @@ struct M5RenderCtx<'a> {
     biome_palette: BiomePalette,
     show_rivers_and_lakes: bool,
     show_painted_biome_targets: bool,
+    muted_keys: Option<&'a std::collections::HashSet<u32>>,
 }
+
+impl<'a> M5RenderCtx<'a> {
+    #[inline]
+    fn is_muted(&self, key: u32) -> bool {
+        self.muted_keys.is_some_and(|set| set.contains(&key))
+    }
+}
+
+const MUTED_LEGEND_MAP_RGB: [u8; 3] = [66, 70, 78];
 
 /// Rebuilds the cached `1024x512` Equirectangular RGBA map (and Mollweide RGBA if selected).
 pub fn rebuild_preview_textures(state: &mut WorldState) {
@@ -88,6 +98,7 @@ pub fn rebuild_preview_textures(state: &mut WorldState) {
         biome_palette: state.biome_palette,
         show_rivers_and_lakes: state.show_rivers_and_lakes && has_liquid,
         show_painted_biome_targets: state.show_painted_biome_targets,
+        muted_keys: state.muted_legend_keys.get(&state.overlay).filter(|s| !s.is_empty()),
     };
     let climate = state.climate.as_ref();
     let climate_lut = state.climate_lut.as_ref();
@@ -224,8 +235,9 @@ pub fn rebuild_preview_textures(state: &mut WorldState) {
                                 seed,
                             )
                         } else {
-                            AwxWeatherRuntime::sample_live_fast_from_annual_with_storms(
+                            AwxWeatherRuntime::sample_live_fast_from_annual_with_orbit(
                                 params,
+                                Some(orbit),
                                 clim_opt.unwrap(),
                                 markov,
                                 Some(storm_snap),
@@ -658,6 +670,7 @@ pub fn rebuild_zoom_detail_tile(state: &mut WorldState, uv_bounds: [f64; 4]) -> 
         biome_palette: state.biome_palette,
         show_rivers_and_lakes: state.show_rivers_and_lakes && has_liquid,
         show_painted_biome_targets: state.show_painted_biome_targets,
+        muted_keys: state.muted_legend_keys.get(&state.overlay).filter(|s| !s.is_empty()),
     };
 
     let samples: Vec<(f32, usize, f32)> = (0..(w * h))
@@ -867,8 +880,9 @@ pub fn rebuild_zoom_detail_tile(state: &mut WorldState, uv_bounds: [f64; 4]) -> 
                                     state.live_weather_seed,
                                 )
                             } else {
-                                AwxWeatherRuntime::sample_live_fast_from_annual_with_storms(
+                                AwxWeatherRuntime::sample_live_fast_from_annual_with_orbit(
                                     params,
+                                    Some(&state.orbit),
                                     climate.unwrap(),
                                     &state.awx_export_opts.markov_params,
                                     Some(storm_snap),
@@ -1275,9 +1289,15 @@ fn shade_base_pixel(
         }
         MapOverlay::Biomes => {
             let painted_ov = m5.biome_override.get(cell).copied().unwrap_or(0);
+            let mut cell_muted = false;
             let mut col = if let Some(bm) = m5.biome_map {
                 if let Some(&bid) = bm.biome_id.get(cell) {
-                    biome_color_and_name_with_palette(bid, m5.custom_biomes, m5.biome_palette).0
+                    if m5.is_muted(bid as u32) {
+                        cell_muted = true;
+                        MUTED_LEGEND_MAP_RGB
+                    } else {
+                        biome_color_and_name_with_palette(bid, m5.custom_biomes, m5.biome_palette).0
+                    }
                 } else {
                     hypsometric_rgb(e, is_land, sea, min_dry, min_bath, max_el, liquid_rgb, two_tone)
                 }
@@ -1291,7 +1311,7 @@ fn shade_base_pixel(
                     (raw[2] as f32 * 0.62) as u8,
                 ]
             };
-            if m5.show_painted_biome_targets && painted_ov != 0 {
+            if !cell_muted && m5.show_painted_biome_targets && painted_ov != 0 {
                 if let Some((_, _, targ_rgb)) = resolve_biome_override_with_palette(
                     painted_ov,
                     m5.custom_biomes,
@@ -1301,7 +1321,7 @@ fn shade_base_pixel(
                     col = lerp_rgb_u8(col, targ_rgb, w_targ);
                 }
             }
-            if m5.show_rivers_and_lakes {
+            if !cell_muted && m5.show_rivers_and_lakes {
                 if let Some(hy) = m5.hydrology {
                     if let Some(&lk) = hy.lake_kind.get(cell) {
                         match lk {
@@ -1350,12 +1370,18 @@ fn shade_base_pixel(
             if let Some(hy) = m5.hydrology {
                 if cell < hy.lake_kind.len() {
                     match hy.lake_kind[cell] {
-                        LakeKind::FreshwaterExorheic => col = [42, 158, 244],
-                        LakeKind::SalineEndorheic => col = [72, 210, 202],
-                        LakeKind::SaltFlatPlaya => col = [232, 226, 208],
+                        LakeKind::FreshwaterExorheic => {
+                            col = if m5.is_muted(1) { MUTED_LEGEND_MAP_RGB } else { [42, 158, 244] };
+                        }
+                        LakeKind::SalineEndorheic => {
+                            col = if m5.is_muted(2) { MUTED_LEGEND_MAP_RGB } else { [72, 210, 202] };
+                        }
+                        LakeKind::SaltFlatPlaya => {
+                            col = if m5.is_muted(3) { MUTED_LEGEND_MAP_RGB } else { [232, 226, 208] };
+                        }
                         LakeKind::None => {
                             let ord = hy.strahler_order[cell];
-                            if ord >= 2 {
+                            if ord >= 2 && !m5.is_muted(0) {
                                 let t = ((ord as f32 - 1.0) / 5.0).clamp(0.25, 1.0);
                                 col = lerp_rgb_u8(col, [58, 186, 255], t);
                             }
@@ -1428,11 +1454,16 @@ fn shade_base_pixel(
         MapOverlay::SurfaceGeology => {
             if let Some(geo) = m5.geology {
                 if is_land {
-                    geo.rock_class
+                    let rc = geo
+                        .rock_class
                         .get(cell)
                         .copied()
-                        .unwrap_or(RockClass::OceanFloor)
-                        .map_rgb()
+                        .unwrap_or(RockClass::OceanFloor);
+                    if m5.is_muted(rc as u32) {
+                        MUTED_LEGEND_MAP_RGB
+                    } else {
+                        rc.map_rgb()
+                    }
                 } else {
                     [26, 46, 76]
                 }
@@ -1453,7 +1484,25 @@ fn shade_base_pixel(
         }
         MapOverlay::SoilFertility => {
             if let Some(fd) = m5.food {
-                fd.soil_overlay_rgb(cell, is_land)
+                if is_land {
+                    let f = fd.soil_fertility.get(cell).copied().unwrap_or(0.0);
+                    let bucket = if f >= 0.80 {
+                        0
+                    } else if f >= 0.50 {
+                        1
+                    } else if f >= 0.25 {
+                        2
+                    } else {
+                        3
+                    };
+                    if m5.is_muted(bucket) {
+                        MUTED_LEGEND_MAP_RGB
+                    } else {
+                        fd.soil_overlay_rgb(cell, true)
+                    }
+                } else {
+                    fd.soil_overlay_rgb(cell, false)
+                }
             } else if is_land {
                 [56, 62, 70]
             } else {
@@ -1462,7 +1511,26 @@ fn shade_base_pixel(
         }
         MapOverlay::FarmlandSuitability => {
             if let Some(fd) = m5.food {
-                fd.farmland_overlay_rgb(cell, is_land)
+                if is_land {
+                    let v = fd.farmland_score.get(cell).copied().unwrap_or(0.0);
+                    let irr = fd.irrigated_only.get(cell).copied().unwrap_or(false);
+                    let bucket = if v < 0.08 {
+                        3
+                    } else if irr {
+                        2
+                    } else if v >= 0.50 {
+                        0
+                    } else {
+                        1
+                    };
+                    if m5.is_muted(bucket) {
+                        MUTED_LEGEND_MAP_RGB
+                    } else {
+                        fd.farmland_overlay_rgb(cell, true)
+                    }
+                } else {
+                    fd.farmland_overlay_rgb(cell, false)
+                }
             } else if is_land {
                 [52, 58, 66]
             } else {
@@ -1472,11 +1540,12 @@ fn shade_base_pixel(
         MapOverlay::StapleFoods => {
             if let Some(fd) = m5.food {
                 if is_land {
-                    fd.best_staple
-                        .get(cell)
-                        .copied()
-                        .unwrap_or(StapleKind::None)
-                        .map_rgb()
+                    let st = fd.best_staple.get(cell).copied().unwrap_or(StapleKind::None);
+                    if m5.is_muted(st as u32) {
+                        MUTED_LEGEND_MAP_RGB
+                    } else {
+                        st.map_rgb()
+                    }
                 } else {
                     [20, 36, 58]
                 }
@@ -1489,11 +1558,16 @@ fn shade_base_pixel(
         MapOverlay::PrimaryLifestyles => {
             if let Some(fd) = m5.food {
                 if is_land {
-                    fd.primary_lifestyle
+                    let lf = fd
+                        .primary_lifestyle
                         .get(cell)
                         .copied()
-                        .unwrap_or(LifestyleKind::Uninhabited)
-                        .map_rgb()
+                        .unwrap_or(LifestyleKind::Uninhabited);
+                    if m5.is_muted(lf as u32) {
+                        MUTED_LEGEND_MAP_RGB
+                    } else {
+                        lf.map_rgb()
+                    }
                 } else {
                     [20, 36, 58]
                 }
@@ -1505,7 +1579,25 @@ fn shade_base_pixel(
         }
         MapOverlay::PopulationCapacity => {
             if let Some(fd) = m5.food {
-                fd.population_overlay_rgb(cell, is_land)
+                if is_land {
+                    let p = fd.people_per_km2.get(cell).copied().unwrap_or(0.0);
+                    let bucket = if p >= 80.0 {
+                        0
+                    } else if p >= 15.0 {
+                        1
+                    } else if p >= 2.0 {
+                        2
+                    } else {
+                        3
+                    };
+                    if m5.is_muted(bucket) {
+                        MUTED_LEGEND_MAP_RGB
+                    } else {
+                        fd.population_overlay_rgb(cell, true)
+                    }
+                } else {
+                    fd.population_overlay_rgb(cell, false)
+                }
             } else if is_land {
                 [46, 52, 62]
             } else {
@@ -1792,7 +1884,7 @@ pub fn show_2d_viewport(
             draw_flow_streamlines_2d(
                 &painter,
                 map_rect,
-                state.projection_2d,
+                state,
                 clim,
                 state.preview_year_frac,
                 state.streamline_phase,
@@ -1803,7 +1895,7 @@ pub fn show_2d_viewport(
             draw_flow_streamlines_2d(
                 &painter,
                 map_rect,
-                state.projection_2d,
+                state,
                 clim,
                 state.preview_year_frac,
                 state.streamline_phase,
@@ -1814,7 +1906,7 @@ pub fn show_2d_viewport(
             draw_flow_streamlines_2d(
                 &painter,
                 map_rect,
-                state.projection_2d,
+                state,
                 clim,
                 state.preview_year_frac,
                 state.streamline_phase,
@@ -1950,12 +2042,231 @@ pub fn show_2d_viewport(
     );
 
     if state.show_legend {
-        draw_map_legend(&painter, viewport_rect, state);
+        draw_map_legend(ui, &painter, viewport_rect, state);
+    }
+}
+
+/// Draws a clickable legend card in the bottom-left corner of the viewport.
+/// - **Left-click** a swatch row to toggle it muted ↔ active (turns gray in legend & on map).
+/// - **Right-click / Shift+Click** a swatch row to **Solo** just that category.
+/// - Includes a compact **Reset** button whenever any category is muted.
+fn draw_clickable_legend_card(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    state: &mut WorldState,
+    title: &str,
+    title_col: Color32,
+    card_w: f32,
+    rows: &[(u32, [u8; 3], String)],
+) {
+    let overlay = state.overlay;
+    let has_muted = state
+        .muted_legend_keys
+        .get(&overlay)
+        .is_some_and(|s| !s.is_empty());
+    let cols = if rows.len() > 8 { 2usize } else { 1usize };
+    let rows_per_col = (rows.len() + cols - 1) / cols;
+    let col_w = if cols == 2 { 208.0 } else { card_w };
+    let total_w = if cols == 2 { col_w * 2.0 + 12.0 } else { card_w };
+    let card_h = 34.0 + rows_per_col as f32 * 18.5;
+    let card_rect = Rect::from_min_size(
+        Pos2::new(viewport_rect.left() + 12.0, viewport_rect.bottom() - card_h - 12.0),
+        Vec2::new(total_w, card_h),
+    );
+    painter.rect_filled(
+        card_rect,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(12, 17, 28, 234),
+    );
+    painter.rect_stroke(
+        card_rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0, Color32::from_rgb(56, 76, 108)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        Pos2::new(card_rect.left() + 10.0, card_rect.top() + 8.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        egui::FontId::proportional(11.5),
+        title_col,
+    );
+
+    // Compact "None" (Mute All) & "All" (Reset) buttons in the top-right of the legend card
+    let none_rect = Rect::from_min_size(
+        Pos2::new(card_rect.right() - 44.0, card_rect.top() + 5.0),
+        Vec2::new(36.0, 16.0),
+    );
+    let none_resp = ui.interact(
+        none_rect,
+        ui.scope_id().with(("legend_mute_all", overlay)),
+        egui::Sense::click(),
+    );
+    painter.rect_filled(
+        none_rect,
+        CornerRadius::same(3),
+        if none_resp.hovered() {
+            Color32::from_rgb(84, 58, 66)
+        } else {
+            Color32::from_rgb(52, 40, 48)
+        },
+    );
+    painter.text(
+        none_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "None",
+        egui::FontId::proportional(9.5),
+        Color32::from_rgb(235, 215, 220),
+    );
+    if none_resp
+        .on_hover_text("Mute all categories to gray so you can enable just 1–2 items")
+        .clicked()
+    {
+        let all_keys: std::collections::HashSet<u32> = rows.iter().map(|(k, _, _)| *k).collect();
+        state.muted_legend_keys.insert(overlay, all_keys);
+        state.mark_dirty();
+    }
+
+    if has_muted {
+        let reset_rect = Rect::from_min_size(
+            Pos2::new(none_rect.left() - 42.0, card_rect.top() + 5.0),
+            Vec2::new(38.0, 16.0),
+        );
+        let reset_resp = ui.interact(
+            reset_rect,
+            ui.scope_id().with(("legend_reset", overlay)),
+            egui::Sense::click(),
+        );
+        painter.rect_filled(
+            reset_rect,
+            CornerRadius::same(3),
+            if reset_resp.hovered() {
+                Color32::from_rgb(64, 92, 134)
+            } else {
+                Color32::from_rgb(42, 58, 86)
+            },
+        );
+        painter.text(
+            reset_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "All",
+            egui::FontId::proportional(9.5),
+            Color32::from_rgb(225, 238, 255),
+        );
+        if reset_resp.on_hover_text("Show all categories").clicked() {
+            state.muted_legend_keys.remove(&overlay);
+            state.mark_dirty();
+        }
+    }
+
+    let mut toggle_key: Option<u32> = None;
+    let mut solo_key: Option<u32> = None;
+
+    for (idx, (key, c, lbl)) in rows.iter().enumerate() {
+        let col_idx = idx / rows_per_col;
+        let row_idx = idx % rows_per_col;
+        let x0 = card_rect.left() + 6.0 + col_idx as f32 * (col_w + 4.0);
+        let y = card_rect.top() + 28.0 + row_idx as f32 * 18.5;
+        let row_rect = Rect::from_min_size(
+            Pos2::new(x0, y - 2.0),
+            Vec2::new(col_w - 8.0, 16.5),
+        );
+        let resp = ui.interact(
+            row_rect,
+            ui.scope_id().with(("legend_row", overlay, *key, idx)),
+            egui::Sense::click(),
+        );
+        let is_muted = state
+            .muted_legend_keys
+            .get(&overlay)
+            .is_some_and(|s| s.contains(key));
+
+        if resp.hovered() {
+            painter.rect_filled(
+                row_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            );
+        }
+
+        let swatch_rect = Rect::from_min_size(Pos2::new(x0 + 4.0, y), Vec2::splat(11.5));
+        let swatch_col = if is_muted {
+            Color32::from_rgb(86, 90, 98)
+        } else {
+            Color32::from_rgb(c[0], c[1], c[2])
+        };
+        painter.rect_filled(swatch_rect, CornerRadius::same(2), swatch_col);
+        painter.rect_stroke(
+            swatch_rect,
+            CornerRadius::same(2),
+            Stroke::new(
+                1.0,
+                if is_muted {
+                    Color32::from_rgb(130, 136, 148)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 65)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            Pos2::new(x0 + 20.0, y + 5.75),
+            egui::Align2::LEFT_CENTER,
+            lbl,
+            egui::FontId::proportional(10.0),
+            if is_muted {
+                Color32::from_rgb(122, 130, 144)
+            } else {
+                Color32::from_rgb(218, 230, 245)
+            },
+        );
+
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        if resp.secondary_clicked() || (resp.clicked() && shift_held) {
+            solo_key = Some(*key);
+        } else if resp.clicked() {
+            toggle_key = Some(*key);
+        }
+        resp.on_hover_text(if is_muted {
+            "Muted (gray) — Left-click to restore • Right-click / Shift+Click to Solo"
+        } else {
+            "Left-click to mute to gray • Right-click / Shift+Click to Solo"
+        });
+    }
+
+    if let Some(k) = toggle_key {
+        let set = state.muted_legend_keys.entry(overlay).or_default();
+        if !set.remove(&k) {
+            set.insert(k);
+        }
+        state.mark_dirty();
+    } else if let Some(k) = solo_key {
+        let all_others: std::collections::HashSet<u32> = rows
+            .iter()
+            .map(|(rk, _, _)| *rk)
+            .filter(|&rk| rk != k)
+            .collect();
+        let already_solo = state
+            .muted_legend_keys
+            .get(&overlay)
+            .is_some_and(|s| *s == all_others);
+        if already_solo {
+            state.muted_legend_keys.remove(&overlay);
+        } else {
+            state.muted_legend_keys.insert(overlay, all_others);
+        }
+        state.mark_dirty();
     }
 }
 
 /// Draws a publication-grade Height Map / Overlay Legend Card in the bottom-left corner of the viewport.
-pub fn draw_map_legend(painter: &egui::Painter, viewport_rect: Rect, state: &WorldState) {
+pub fn draw_map_legend(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    state: &mut WorldState,
+) {
     let sea = state.planet.sea_level_m as f32;
     let max_el = state.planet.max_elevation_m as f32;
     let min_dry = state.planet.min_dry_land_m as f32;
@@ -2588,94 +2899,75 @@ pub fn draw_map_legend(painter: &egui::Painter, viewport_rect: Rect, state: &Wor
         }
         MapOverlay::Biomes => {
             let pal = state.biome_palette;
-            let mut rows: Vec<([u8; 3], String)> = Vec::new();
+            let mut rows: Vec<(u32, [u8; 3], String)> = Vec::new();
             if let Some(ref bm) = state.biome_map {
-                for (bid, name, _, pct) in bm.coverage_summary.iter().take(8) {
+                for (bid, name, _, pct) in &bm.coverage_summary {
                     let (rgb, _) =
                         biome_color_and_name_with_palette(*bid, &state.climate_cfg.custom_biomes, pal);
-                    rows.push((rgb, format!("{name} ({pct:.1}%)")));
+                    rows.push((*bid as u32, rgb, format!("{name} ({pct:.1}%)")));
                 }
             } else {
                 rows.push((
+                    BiomeKind::TropicalRainforest as u32,
                     BiomeKind::TropicalRainforest.color_rgb_with_palette(pal),
                     "Tropical Rainforest".to_owned(),
                 ));
                 rows.push((
+                    BiomeKind::HotDesert as u32,
                     BiomeKind::HotDesert.color_rgb_with_palette(pal),
                     "Hot Desert".to_owned(),
                 ));
                 rows.push((
+                    BiomeKind::TemperateBroadleaf as u32,
                     BiomeKind::TemperateBroadleaf.color_rgb_with_palette(pal),
                     "Temperate Forest".to_owned(),
                 ));
                 rows.push((
+                    BiomeKind::GlacierIceSheet as u32,
                     BiomeKind::GlacierIceSheet.color_rgb_with_palette(pal),
                     "Ice Sheet / Glacier".to_owned(),
                 ));
             }
-            let card_h = 34.0 + rows.len() as f32 * 18.0;
-            let card_rect = Rect::from_min_size(
-                Pos2::new(viewport_rect.left() + 12.0, viewport_rect.bottom() - card_h - 12.0),
-                Vec2::new(224.0, card_h),
-            );
-            painter.rect_filled(
-                card_rect,
-                CornerRadius::same(7),
-                Color32::from_rgba_unmultiplied(12, 17, 28, 226),
-            );
-            painter.rect_stroke(
-                card_rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, Color32::from_rgb(56, 76, 108)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                Pos2::new(card_rect.left() + 10.0, card_rect.top() + 8.0),
-                egui::Align2::LEFT_TOP,
-                "PLANETARY BIOMES (TOP)",
-                egui::FontId::proportional(11.5),
+            draw_clickable_legend_card(
+                ui,
+                painter,
+                viewport_rect,
+                state,
+                "PLANETARY BIOMES",
                 Color32::from_rgb(154, 232, 182),
+                234.0,
+                &rows,
             );
-            for (idx, (c, lbl)) in rows.iter().enumerate() {
-                let y = card_rect.top() + 28.0 + idx as f32 * 18.0;
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(card_rect.left() + 10.0, y), Vec2::splat(11.0)),
-                    CornerRadius::same(2),
-                    Color32::from_rgb(c[0], c[1], c[2]),
-                );
-                painter.text(
-                    Pos2::new(card_rect.left() + 26.0, y + 5.5),
-                    egui::Align2::LEFT_CENTER,
-                    lbl,
-                    egui::FontId::proportional(10.5),
-                    Color32::from_rgb(218, 230, 245),
-                );
-            }
         }
-        MapOverlay::RainfallBasins | MapOverlay::RiversAndLakes => {
-            let (title, rows): (&str, Vec<([u8; 3], &str)>) =
-                if state.overlay == MapOverlay::RainfallBasins {
-                    (
-                        "RAINFALL BASINS / WATERSHEDS",
-                        vec![
-                            ([64, 182, 146], "Exorheic (Drains to Ocean)"),
-                            ([202, 134, 72], "Endorheic (Closed Inland Basin)"),
-                            ([44, 162, 244], "Freshwater Lake (Exorheic)"),
-                            ([78, 212, 204], "Saline Lake (Endorheic)"),
-                            ([236, 228, 206], "Salt Flat / Playa"),
-                        ],
-                    )
-                } else {
-                    (
-                        "RIVERS & LAKES (STRAHLER)",
-                        vec![
-                            ([64, 194, 255], "Major Trunk River (High Order)"),
-                            ([42, 158, 244], "Freshwater Spill-Point Lake"),
-                            ([72, 210, 202], "Saline Closed-Basin Lake"),
-                            ([232, 226, 208], "Arid Salt Flat / Playa"),
-                        ],
-                    )
-                };
+        MapOverlay::RiversAndLakes => {
+            let rows = vec![
+                (0u32, [64, 194, 255], "Major Trunk River (High Order)".to_owned()),
+                (1u32, [42, 158, 244], "Freshwater Spill-Point Lake".to_owned()),
+                (2u32, [72, 210, 202], "Saline Closed-Basin Lake".to_owned()),
+                (3u32, [232, 226, 208], "Arid Salt Flat / Playa".to_owned()),
+            ];
+            draw_clickable_legend_card(
+                ui,
+                painter,
+                viewport_rect,
+                state,
+                "RIVERS & LAKES (STRAHLER)",
+                Color32::from_rgb(138, 216, 255),
+                238.0,
+                &rows,
+            );
+        }
+        MapOverlay::RainfallBasins => {
+            let (title, rows): (&str, Vec<([u8; 3], &str)>) = (
+                "RAINFALL BASINS / WATERSHEDS",
+                vec![
+                    ([64, 182, 146], "Exorheic (Drains to Ocean)"),
+                    ([202, 134, 72], "Endorheic (Closed Inland Basin)"),
+                    ([44, 162, 244], "Freshwater Lake (Exorheic)"),
+                    ([78, 212, 204], "Saline Lake (Endorheic)"),
+                    ([236, 228, 206], "Salt Flat / Playa"),
+                ],
+            );
             let card_h = 34.0 + rows.len() as f32 * 19.0;
             let card_rect = Rect::from_min_size(
                 Pos2::new(viewport_rect.left() + 12.0, viewport_rect.bottom() - card_h - 12.0),
@@ -2817,12 +3109,12 @@ pub fn draw_map_legend(painter: &egui::Painter, viewport_rect: Rect, state: &Wor
         | MapOverlay::StapleFoods
         | MapOverlay::PrimaryLifestyles
         | MapOverlay::PopulationCapacity => {
-            let (title, rows): (&str, Vec<([u8; 3], String)>) = match state.overlay {
+            let (title, rows): (&str, Vec<(u32, [u8; 3], String)>) = match state.overlay {
                 MapOverlay::SurfaceGeology => {
                     let mut r = Vec::new();
                     if let Some(ref geo) = state.geology {
-                        for &(rc, pct) in geo.rock_coverage.iter().take(8) {
-                            r.push((rc.map_rgb(), format!("{} ({pct:.1}%)", rc.label())));
+                        for &(rc, pct) in &geo.rock_coverage {
+                            r.push((rc as u32, rc.map_rgb(), format!("{} ({pct:.1}%)", rc.label())));
                         }
                     } else {
                         for rc in [
@@ -2833,7 +3125,7 @@ pub fn draw_map_legend(painter: &egui::Painter, viewport_rect: Rect, state: &Wor
                             RockClass::Granite,
                             RockClass::CratonShield,
                         ] {
-                            r.push((rc.map_rgb(), rc.label().to_owned()));
+                            r.push((rc as u32, rc.map_rgb(), rc.label().to_owned()));
                         }
                     }
                     ("SURFACE GEOLOGY (BEDROCK)", r)
@@ -2843,20 +3135,20 @@ pub fn draw_map_legend(painter: &egui::Painter, viewport_rect: Rect, state: &Wor
                     match state.resource_view_mode {
                         ResourceViewMode::ByTechAge(age) => {
                             for &rk in age.active_resources().iter().take(8) {
-                                r.push((rk.map_rgb(), rk.label().to_owned()));
+                                r.push((rk as u32, rk.map_rgb(), rk.label().to_owned()));
                             }
                         }
                         ResourceViewMode::BronzePotential => {
-                            r.push(([228, 168, 72], "High Bronze Potential (Cu×Sn×Fuel)".to_owned()));
+                            r.push((0, [228, 168, 72], "High Bronze Potential (Cu×Sn×Fuel)".to_owned()));
                         }
                         ResourceViewMode::IronPotential => {
-                            r.push(([216, 84, 72], "High Iron Potential (Fe×Fuel)".to_owned()));
+                            r.push((0, [216, 84, 72], "High Iron Potential (Fe×Fuel)".to_owned()));
                         }
                         ResourceViewMode::FuelPotential => {
-                            r.push(([96, 198, 112], "High Fuel (Timber / Peat / Coal)".to_owned()));
+                            r.push((0, [96, 198, 112], "High Fuel (Timber / Peat / Coal)".to_owned()));
                         }
                         ResourceViewMode::SingleResource(rk) => {
-                            r.push((rk.map_rgb(), rk.label().to_owned()));
+                            r.push((rk as u32, rk.map_rgb(), rk.label().to_owned()));
                         }
                     }
                     ("MINERAL & FUEL DEPOSITS", r)
@@ -2864,19 +3156,19 @@ pub fn draw_map_legend(painter: &egui::Painter, viewport_rect: Rect, state: &Wor
                 MapOverlay::SoilFertility => (
                     "SOIL FERTILITY",
                     vec![
-                        ([52, 134, 72], "0.80–1.00  Alluvium / Loess / Chernozem".to_owned()),
-                        ([134, 174, 84], "0.50–0.80  Volcanic / Temperate Loam".to_owned()),
-                        ([186, 152, 98], "0.25–0.50  Leached Laterite / Podzol".to_owned()),
-                        ([126, 118, 108], "0.00–0.25  Arid Sand / Salt / Rock".to_owned()),
+                        (0, [52, 134, 72], "0.80–1.00  Alluvium / Loess / Chernozem".to_owned()),
+                        (1, [134, 174, 84], "0.50–0.80  Volcanic / Temperate Loam".to_owned()),
+                        (2, [186, 152, 98], "0.25–0.50  Leached Laterite / Podzol".to_owned()),
+                        (3, [126, 118, 108], "0.00–0.25  Arid Sand / Salt / Rock".to_owned()),
                     ],
                 ),
                 MapOverlay::FarmlandSuitability => (
                     "FARMLAND SUITABILITY",
                     vec![
-                        ([74, 214, 96], "Excellent Rain-Fed Cropland".to_owned()),
-                        ([108, 126, 76], "Marginal Rain-Fed Farmland".to_owned()),
-                        ([72, 232, 214], "Irrigated Only (River / Canal Oasis)".to_owned()),
-                        ([54, 58, 64], "Non-Arable / Unfarmable".to_owned()),
+                        (0, [74, 214, 96], "Excellent Rain-Fed Cropland".to_owned()),
+                        (1, [108, 126, 76], "Marginal Rain-Fed Farmland".to_owned()),
+                        (2, [72, 232, 214], "Irrigated Only (River / Canal Oasis)".to_owned()),
+                        (3, [54, 58, 64], "Non-Arable / Unfarmable".to_owned()),
                     ],
                 ),
                 MapOverlay::StapleFoods => (
@@ -2884,64 +3176,36 @@ pub fn draw_map_legend(painter: &egui::Painter, viewport_rect: Rect, state: &Wor
                     StapleKind::ALL
                         .iter()
                         .skip(1)
-                        .map(|&s| (s.map_rgb(), s.label().to_owned()))
+                        .map(|&s| (s as u32, s.map_rgb(), s.label().to_owned()))
                         .collect(),
                 ),
                 MapOverlay::PrimaryLifestyles => (
                     "PRIMARY LIFESTYLES",
                     LifestyleKind::ALL
                         .iter()
-                        .map(|&l| (l.map_rgb(), l.label().to_owned()))
+                        .map(|&l| (l as u32, l.map_rgb(), l.label().to_owned()))
                         .collect(),
                 ),
                 _ => (
                     "CARRYING CAPACITY (PEOPLE / KM²)",
                     vec![
-                        ([244, 78, 62], "120+ / km²  Multi-Harvest Heartland".to_owned()),
-                        ([234, 198, 78], "30–80 / km²  Dense Farming".to_owned()),
-                        ([86, 158, 138], "2–15 / km²   Fallow / Herding".to_owned()),
-                        ([48, 68, 98], "0.05–2 / km² Coastal / Wild Foragers".to_owned()),
+                        (0, [244, 78, 62], "120+ / km²  Multi-Harvest Heartland".to_owned()),
+                        (1, [234, 198, 78], "30–80 / km²  Dense Farming".to_owned()),
+                        (2, [86, 158, 138], "2–15 / km²   Fallow / Herding".to_owned()),
+                        (3, [48, 68, 98], "0.05–2 / km² Coastal / Wild Foragers".to_owned()),
                     ],
                 ),
             };
-            let card_h = 34.0 + rows.len() as f32 * 18.0;
-            let card_rect = Rect::from_min_size(
-                Pos2::new(viewport_rect.left() + 12.0, viewport_rect.bottom() - card_h - 12.0),
-                Vec2::new(244.0, card_h),
-            );
-            painter.rect_filled(
-                card_rect,
-                CornerRadius::same(7),
-                Color32::from_rgba_unmultiplied(12, 17, 28, 226),
-            );
-            painter.rect_stroke(
-                card_rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0, Color32::from_rgb(56, 76, 108)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                Pos2::new(card_rect.left() + 10.0, card_rect.top() + 8.0),
-                egui::Align2::LEFT_TOP,
+            draw_clickable_legend_card(
+                ui,
+                painter,
+                viewport_rect,
+                state,
                 title,
-                egui::FontId::proportional(11.5),
                 Color32::from_rgb(174, 228, 200),
+                258.0,
+                &rows,
             );
-            for (idx, (c, lbl)) in rows.iter().enumerate() {
-                let y = card_rect.top() + 28.0 + idx as f32 * 18.0;
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(card_rect.left() + 10.0, y), Vec2::splat(11.0)),
-                    CornerRadius::same(2),
-                    Color32::from_rgb(c[0], c[1], c[2]),
-                );
-                painter.text(
-                    Pos2::new(card_rect.left() + 26.0, y + 5.5),
-                    egui::Align2::LEFT_CENTER,
-                    lbl,
-                    egui::FontId::proportional(10.5),
-                    Color32::from_rgb(218, 230, 245),
-                );
-            }
         }
         MapOverlay::WeatherComposite
         | MapOverlay::LiveWeatherAwx
@@ -3522,15 +3786,31 @@ enum FlowLayer {
 fn draw_flow_streamlines_2d(
     painter: &egui::Painter,
     map_rect: Rect,
-    projection: Projection2D,
+    state: &WorldState,
     clim: &AnnualClimate,
     year_frac: f64,
     phase: f32,
     layer: FlowLayer,
 ) {
+    let projection = state.projection_2d;
     const GW: usize = 128;
     const GH: usize = 64;
     let (kf0, kf1, ft) = clim.resolve_frame_pair(year_frac);
+    let use_live_wind = state.overlay == MapOverlay::LiveWeatherAwx && layer == FlowLayer::LowerWind;
+    let rt_opt = state.live_awx_runtime.as_ref();
+    let day_h = rt_opt
+        .map(|r| r.manifest.day_length_hours)
+        .unwrap_or(state.planet.day_length_hours)
+        .max(1.0);
+    let sim_day = if state.live_awx_playing || rt_opt.is_some() {
+        state.live_awx_sim_day
+    } else {
+        clim.day_at_phase(state.preview_year_frac)
+    };
+    let utc_hr = state.preview_day_frac * day_h;
+    let seed = state.live_weather_seed;
+    let markov = &state.awx_export_opts.markov_params;
+    let storm_snap = &state.live_storm_snapshot;
 
     // 1. Sample velocity onto a lightweight 128×64 equirectangular grid + 1 gentle spherical smoothing pass
     let mut raw_u = vec![0.0_f32; GW * GH];
@@ -3539,6 +3819,7 @@ fn draw_flow_streamlines_2d(
     for gy in 0..GH {
         let v_t = (gy as f64 + 0.5) / GH as f64;
         let lat = (0.5 - v_t) * PI;
+        let lat_deg = lat.to_degrees();
         for gx in 0..GW {
             let u_t = (gx as f64 + 0.5) / GW as f64;
             let lon = (u_t - 0.5) * TAU;
@@ -3551,14 +3832,43 @@ fn draw_flow_streamlines_2d(
                     continue;
                 }
             }
-            let s = clim.sample_pair_unit(&kf0, &kf1, ft, pt);
-            let vel = match layer {
-                FlowLayer::LowerWind => s.wind_lower,
-                FlowLayer::UpperJets => s.wind_upper,
-                FlowLayer::Ocean => s.ocean_vel,
-            };
-            raw_u[idx] = vel[0];
-            raw_v[idx] = vel[1];
+            if use_live_wind {
+                let lon_deg = lon.to_degrees();
+                let ls = if let Some(rt) = rt_opt {
+                    rt.sample_live_fast_with_storms(
+                        Some(storm_snap),
+                        lat_deg,
+                        lon_deg,
+                        sim_day,
+                        utc_hr,
+                        seed,
+                    )
+                } else {
+                    AwxWeatherRuntime::sample_live_fast_from_annual_with_orbit(
+                        &state.planet,
+                        Some(&state.orbit),
+                        clim,
+                        markov,
+                        Some(storm_snap),
+                        lat_deg,
+                        lon_deg,
+                        sim_day,
+                        utc_hr,
+                        seed,
+                    )
+                };
+                raw_u[idx] = ls.wind_u;
+                raw_v[idx] = ls.wind_v;
+            } else {
+                let s = clim.sample_pair_unit(&kf0, &kf1, ft, pt);
+                let vel = match layer {
+                    FlowLayer::LowerWind => s.wind_lower,
+                    FlowLayer::UpperJets => s.wind_upper,
+                    FlowLayer::Ocean => s.ocean_vel,
+                };
+                raw_u[idx] = vel[0];
+                raw_v[idx] = vel[1];
+            }
         }
     }
 

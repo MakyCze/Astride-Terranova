@@ -41,10 +41,9 @@ use terranova_format::{
     export_weather_gif, export_weather_stations_csv, import_map_to_terrain, inspect_image_info,
 };
 use terranova_tectonics::{
-    BrushKind, BrushShape, MantleHotspot, PlateKind, ScratchGenMode, TectonicState, apply_brush,
-    apply_coastline_processing, apply_geological_erosion, apply_shoreline_modifiers_to_elevation,
-    apply_shoreline_to_landmass, erase_landmass, infer_tectonics_from_relief_masks,
-    keep_only_landmass, shift_landmass_elevation, synthesize_nontectonic_terrain_from_masks,
+    BrushKind, BrushShape, MantleHotspot, PlateKind, ScratchGenMode, apply_brush,
+    apply_shoreline_modifiers_to_elevation, apply_shoreline_to_landmass, erase_landmass,
+    keep_only_landmass, shift_landmass_elevation,
 };
 
 use crate::creator_screens::{
@@ -53,9 +52,10 @@ use crate::creator_screens::{
 use crate::render_2d::show_2d_viewport;
 use crate::render_3d::show_3d_viewport;
 use crate::state::{
-    ActiveWeatherView, AppModel, AppScreen, InspectorTab, IoJobResult, JetDrawMode, LiveAwxMapMode,
-    MapOverlay, OrbitPlayMode, PREVIEW_TEX_H, PREVIEW_TEX_W, PipelinePrereqDialog,
-    PipelinePrereqItem, Projection2D, ViewMode, WorldState, mesh_level_description,
+    ActiveProgressSnapshot, ActiveWeatherView, AppModel, AppScreen, InspectorTab, IoJobResult,
+    JetDrawMode, LiveAwxMapMode, MapOverlay, OrbitPlayMode, PREVIEW_TEX_H, PREVIEW_TEX_W,
+    PipelinePrereqDialog, PipelinePrereqItem, PipelineStage, Projection2D, StageRunState,
+    ViewMode, WorldState, mesh_level_description,
 };
 use crate::system_ui::draw_star_system_editor;
 
@@ -65,11 +65,32 @@ pub enum WorkbenchAction {
     OpenCreateNewProject,
     OpenSystemOverview,
     OpenProjectFile(PathBuf),
+    SaveProject(bool),
     SwitchMeshLevel(u8),
     SimulateClimate(bool),
     FinishYearClimate,
     SimulateFullWorld,
+    SimulatePipelineFromGeology,
+    SimulatePipelineFromClimate,
+    SimulatePipelineFromHydrology,
     SolveBackwardBiomes,
+    RunGeology,
+    RunLithologyFeedback,
+    RunHydrology,
+    RunCarveRivers,
+    RunCryosphere,
+    RunClimateErosion,
+    RunClassifyBiomes,
+    RunFood,
+    RunRegenerateTerrain,
+    RunReliefSynthesis,
+    RunBackwardTectonics,
+    RunCoastlineOps,
+    RunPartitionPlates(bool),
+    RunStepTectonics(usize),
+    RunGeologicalErosion,
+    RestoreProgressModal,
+    CancelActiveJob,
     RunIoJob(String, Box<dyn FnOnce() -> Result<IoJobResult, String> + Send>),
     SetStatus(String, bool),
 }
@@ -824,6 +845,8 @@ pub fn draw_workbench(
     let mut action = WorkbenchAction::None;
     let mut active_2d_rect = None;
     let busy = app.is_busy();
+    let active_progress = app.active_progress_summary();
+    let progress_minimized = app.progress_minimized;
     let status_msg = app.status_message.clone();
     let status_err = app.status_is_error;
     let mut steady_refresh = app.steady_refresh;
@@ -842,7 +865,15 @@ pub fn draw_workbench(
                     .stroke(Stroke::new(1.0, Color32::from_rgb(36, 48, 70))),
             )
             .show(ui, |ui| {
-                draw_top_toolbar(ui, world, busy, &mut steady_refresh, &mut action);
+                draw_top_toolbar(
+                    ui,
+                    world,
+                    busy,
+                    active_progress.as_ref(),
+                    progress_minimized,
+                    &mut steady_refresh,
+                    &mut action,
+                );
             });
 
         // 2. Fixed-height single-line bottom status + orbital preview bar
@@ -1070,6 +1101,7 @@ pub fn draw_workbench(
                             st.push_undo_snapshot();
                         }
                         if apply_brush(&st.mesh, &st.planet, &mut st.terrain, unit, &st.brush) {
+                            st.invalidate_downstream_from(PipelineStage::Geology);
                             st.mark_dirty();
                         }
                     }
@@ -1228,6 +1260,9 @@ pub fn draw_workbench(
         WorkbenchAction::OpenProjectFile(path) => {
             app.start_load_project_file(path);
         }
+        WorkbenchAction::SaveProject(force_save_as) => {
+            app.trigger_save_project(force_save_as);
+        }
         WorkbenchAction::SwitchMeshLevel(lvl) => {
             app.start_switch_mesh_level(lvl);
         }
@@ -1249,11 +1284,104 @@ pub fn draw_workbench(
                 app.start_finish_year_simulation();
             }
         }
-        WorkbenchAction::SimulateFullWorld => {
-            app.start_simulate_climate(false, true);
+        WorkbenchAction::SimulateFullWorld | WorkbenchAction::SimulatePipelineFromGeology => {
+            app.start_pipeline_from_geology();
+        }
+        WorkbenchAction::SimulatePipelineFromClimate => {
+            let ok = app
+                .world
+                .as_mut()
+                .is_some_and(|w| ensure_climate_prereqs(w, "Run Climate → Food Pipeline"));
+            if ok {
+                app.start_pipeline_from_climate();
+            }
+        }
+        WorkbenchAction::SimulatePipelineFromHydrology => {
+            let ok = app
+                .world
+                .as_mut()
+                .is_some_and(|w| ensure_hydro_cryo_prereqs(w, "Run Hydrology → Food Pipeline"));
+            if ok {
+                app.start_pipeline_from_hydrology();
+            }
         }
         WorkbenchAction::SolveBackwardBiomes => {
             app.start_solve_backward_biomes();
+        }
+        WorkbenchAction::RunGeology => {
+            app.start_geology_job();
+        }
+        WorkbenchAction::RunLithologyFeedback => {
+            app.start_lithology_feedback_job();
+        }
+        WorkbenchAction::RunHydrology => {
+            let ok = app
+                .world
+                .as_mut()
+                .is_some_and(|w| ensure_hydro_cryo_prereqs(w, "Simulate Hydrology, Lakes & Basins"));
+            if ok {
+                app.start_hydrology_job();
+            }
+        }
+        WorkbenchAction::RunCarveRivers => {
+            app.start_carve_rivers_job();
+        }
+        WorkbenchAction::RunCryosphere => {
+            let ok = app
+                .world
+                .as_mut()
+                .is_some_and(|w| ensure_hydro_cryo_prereqs(w, "Simulate SIA Glaciers & Sea Ice"));
+            if ok {
+                app.start_cryosphere_job();
+            }
+        }
+        WorkbenchAction::RunClimateErosion => {
+            app.start_climate_erosion_job();
+        }
+        WorkbenchAction::RunClassifyBiomes => {
+            app.start_classify_biomes_job();
+        }
+        WorkbenchAction::RunFood => {
+            let ok = app
+                .world
+                .as_mut()
+                .is_some_and(|w| ensure_food_prereqs(w, "Solve Soils, Staples & Population"));
+            if ok {
+                app.start_food_job();
+            }
+        }
+        WorkbenchAction::RunRegenerateTerrain => {
+            app.start_regenerate_terrain_job();
+        }
+        WorkbenchAction::RunReliefSynthesis => {
+            app.start_relief_synthesis_job();
+        }
+        WorkbenchAction::RunBackwardTectonics => {
+            app.start_backward_tectonics_job();
+        }
+        WorkbenchAction::RunCoastlineOps => {
+            app.start_coastline_ops_job();
+        }
+        WorkbenchAction::RunPartitionPlates(from_scratch) => {
+            if let Some(ref mut w) = app.world {
+                w.tectonic_playing = false;
+            }
+            app.start_partition_plates_job(from_scratch);
+        }
+        WorkbenchAction::RunStepTectonics(steps) => {
+            if let Some(ref mut w) = app.world {
+                w.tectonic_playing = false;
+            }
+            app.start_step_tectonics_job(steps);
+        }
+        WorkbenchAction::RunGeologicalErosion => {
+            app.start_geological_erosion_job();
+        }
+        WorkbenchAction::RestoreProgressModal => {
+            app.progress_minimized = false;
+        }
+        WorkbenchAction::CancelActiveJob => {
+            app.cancel_active_job();
         }
         WorkbenchAction::RunIoJob(label, work) => {
             app.start_io_job(label, work);
@@ -1270,6 +1398,8 @@ fn draw_top_toolbar(
     ui: &mut egui::Ui,
     world: &mut WorldState,
     busy: bool,
+    active_progress: Option<&ActiveProgressSnapshot>,
+    progress_minimized: bool,
     steady_refresh: &mut bool,
     action: &mut WorkbenchAction,
 ) {
@@ -1294,15 +1424,24 @@ fn draw_top_toolbar(
                 *action = WorkbenchAction::OpenProjectFile(path);
             }
         }
-        if ui.add_enabled(!busy, egui::Button::new("Save")).clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name("planet.terranova")
-                .add_filter("Terranova Project", &["terranova"])
-                .save_file()
-            {
-                let task = world.build_async_project_save_task(path, false);
-                *action = WorkbenchAction::RunIoJob("Saving Project (.terranova)...".to_owned(), task);
-            }
+        let save_tip = if let Some(ref p) = world.current_project_path {
+            format!("Save directly to '{}' (Ctrl+S)", p.display())
+        } else {
+            "Save project (Ctrl+S)".to_owned()
+        };
+        if ui
+            .add_enabled(!busy, egui::Button::new("Save"))
+            .on_hover_text(save_tip)
+            .clicked()
+        {
+            *action = WorkbenchAction::SaveProject(false);
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Save As..."))
+            .on_hover_text("Save project to a new file (Ctrl+Shift+S)")
+            .clicked()
+        {
+            *action = WorkbenchAction::SaveProject(true);
         }
 
         ui.separator();
@@ -1409,14 +1548,23 @@ fn draw_top_toolbar(
                 .width(142.0)
                 .selected_text(lvl_short)
                 .show_ui(ui, |ui| {
-                    for lvl in 5u8..=10u8 {
+                    for lvl in 5u8..=11u8 {
                         let label = mesh_level_description(lvl, r_km);
-                        if ui.selectable_label(cur_lvl == lvl, label).clicked() && lvl != cur_lvl {
+                        let rich = if lvl >= 11 {
+                            RichText::new(label).color(Color32::from_rgb(255, 186, 98))
+                        } else {
+                            RichText::new(label)
+                        };
+                        if ui.selectable_label(cur_lvl == lvl, rich).clicked() && lvl != cur_lvl {
                             *action = WorkbenchAction::SwitchMeshLevel(lvl);
                         }
                     }
                 });
         });
+
+        // Right-aligned Pipeline Pass LED Tracker + Compact Mini Progress Bar
+        ui.separator();
+        draw_pipeline_led_strip(ui, world, active_progress, progress_minimized, action);
     });
 
     // Row 2: 2D Projection, Map Overlay, Display & Anti-Flicker Toggles
@@ -1508,6 +1656,187 @@ fn draw_top_toolbar(
         ui.checkbox(steady_refresh, "Anti-Flicker")
             .on_hover_text("Keeps a steady VSync frame cadence to prevent Windows DWM/VRR black-frame flashes");
     });
+}
+
+/// Draws the Full-Sim Pipeline Pass Tracker with glowing status LEDs in the top bar:
+/// - **Green:** Simulated previously & up to date
+/// - **Orange:** Last simulated pass
+/// - **Red:** Needs to be simulated (never run, or stale because an upstream pass changed)
+/// - **Purple:** Currently being simulated
+/// Followed immediately by a compact mini progress bar + percentage when a job is active!
+fn draw_pipeline_led_strip(
+    ui: &mut egui::Ui,
+    world: &mut WorldState,
+    active_progress: Option<&ActiveProgressSnapshot>,
+    progress_minimized: bool,
+    action: &mut WorkbenchAction,
+) {
+    let active_stage = active_progress.and_then(|p| p.active_stage);
+    let t_sec = ui.ctx().input(|i| i.time) as f32;
+    let pulse = 0.72 + 0.28 * (t_sec * 5.0).sin();
+
+    egui::Frame::NONE
+        .fill(Color32::from_rgb(20, 27, 42))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(44, 60, 88)))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for stage in PipelineStage::ALL {
+                    let st = world.pipeline_stages[stage as usize];
+                    let is_active = active_stage == Some(stage);
+                    let is_last =
+                        st == StageRunState::UpToDate && world.last_simulated_stage == Some(stage);
+
+                    let (led_col, glow_col, status_desc) = if is_active {
+                        let a = (150.0 * pulse) as u8;
+                        (
+                            Color32::from_rgb(196, 118, 255),
+                            Color32::from_rgba_unmultiplied(178, 86, 255, a),
+                            "Currently being simulated",
+                        )
+                    } else if is_last {
+                        (
+                            Color32::from_rgb(255, 166, 52),
+                            Color32::from_rgba_unmultiplied(255, 148, 32, 95),
+                            "Last simulated pass (up to date)",
+                        )
+                    } else if st == StageRunState::UpToDate {
+                        (
+                            Color32::from_rgb(76, 218, 122),
+                            Color32::from_rgba_unmultiplied(56, 200, 102, 80),
+                            "Simulated previously (up to date)",
+                        )
+                    } else if st == StageRunState::Stale {
+                        (
+                            Color32::from_rgb(242, 76, 76),
+                            Color32::from_rgba_unmultiplied(235, 64, 64, 90),
+                            "STALE DATA — upstream stage changed; re-simulate to refresh",
+                        )
+                    } else {
+                        (
+                            Color32::from_rgb(220, 68, 68),
+                            Color32::from_rgba_unmultiplied(200, 52, 52, 65),
+                            "Needs to be simulated",
+                        )
+                    };
+
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 18.0), Sense::click());
+                    let painter = ui.painter();
+                    if resp.hovered() {
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                        );
+                    }
+                    let dot_center = Pos2::new(rect.left() + 7.0, rect.center().y);
+                    painter.circle_filled(dot_center, 5.5, glow_col);
+                    painter.circle_filled(dot_center, 3.6, led_col);
+                    painter.text(
+                        Pos2::new(rect.left() + 14.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        stage.short_label(),
+                        egui::FontId::proportional(10.5),
+                        if is_active {
+                            Color32::from_rgb(236, 205, 255)
+                        } else if st == StageRunState::Stale {
+                            Color32::from_rgb(255, 168, 152)
+                        } else {
+                            Color32::from_rgb(206, 220, 238)
+                        },
+                    );
+                    if resp
+                        .on_hover_text(format!(
+                            "{}\nStatus: {status_desc}\nClick to open tab.",
+                            stage.full_label()
+                        ))
+                        .clicked()
+                    {
+                        world.active_tab = stage.inspector_tab();
+                    }
+                }
+            });
+        });
+
+    // Compact Mini Progress Bar + Percentage right next to the LEDs when any job is running
+    if let Some(prog) = active_progress {
+        ui.add_space(4.0);
+        let frac = prog.fraction.unwrap_or_else(|| {
+            0.18 + 0.72 * (0.5 - 0.5 * (t_sec * 1.55).cos())
+        });
+        let pct_text = if let Some(f) = prog.fraction {
+            format!("{:.0}%", (f * 100.0).clamp(0.0, 100.0))
+        } else {
+            format!("{:.0}s", prog.elapsed_secs)
+        };
+        let bar_resp = ui
+            .add(
+                egui::ProgressBar::new(frac)
+                    .desired_width(118.0)
+                    .desired_height(16.0)
+                    .text(RichText::new(pct_text).size(10.5).strong())
+                    .animate(!prog.cancelling),
+            )
+            .on_hover_text(format!("{}\n{}", prog.title, prog.detail));
+        if progress_minimized && bar_resp.clicked() {
+            *action = WorkbenchAction::RestoreProgressModal;
+        }
+        if progress_minimized {
+            if ui
+                .small_button("↗")
+                .on_hover_text("Restore full progress popup")
+                .clicked()
+            {
+                *action = WorkbenchAction::RestoreProgressModal;
+            }
+        }
+        if prog.can_cancel && !prog.cancelling {
+            if ui
+                .small_button(RichText::new("✕").color(Color32::from_rgb(255, 130, 130)))
+                .on_hover_text("Cancel running simulation")
+                .clicked()
+            {
+                *action = WorkbenchAction::CancelActiveJob;
+            }
+        }
+    } else if world.has_any_stale_stage() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("⚠ Stale")
+                .size(10.5)
+                .strong()
+                .color(Color32::from_rgb(255, 168, 86)),
+        )
+        .on_hover_text(
+            "One or more simulated passes are stale because an upstream stage changed. Hover the red LEDs or open their tabs to refresh.",
+        );
+    }
+}
+
+/// Renders an inline amber/red warning banner inside a tab whenever that stage holds stale data
+/// from an earlier simulation run prior to an upstream edit.
+fn draw_stale_stage_warning(ui: &mut egui::Ui, world: &WorldState, stage: PipelineStage) {
+    if !world.is_stage_stale(stage) {
+        return;
+    }
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(128, 52, 24, 150))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(8, 5))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(245, 148, 72)))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ Stale Data: An upstream pass changed since {} was last simulated. Re-run this stage (or Run → Food) to refresh.",
+                    stage.full_label()
+                ))
+                .size(11.0)
+                .color(Color32::from_rgb(255, 224, 185)),
+            );
+        });
+    ui.add_space(4.0);
 }
 
 fn draw_left_palette(ui: &mut egui::Ui, world: &mut WorldState) {
@@ -3406,8 +3735,9 @@ fn draw_point_info_tab(ui: &mut egui::Ui, world: &mut WorldState) {
             (lv, fc, h24)
         } else {
             let clim = clim_opt.as_ref().unwrap();
-            let lv = AwxWeatherRuntime::sample_live_from_annual_with_storms(
+            let lv = AwxWeatherRuntime::sample_live_from_annual_with_orbit(
                 &world.planet,
+                Some(&world.orbit),
                 clim,
                 &world.climate_cfg,
                 &world.awx_export_opts.markov_params,
@@ -3433,8 +3763,9 @@ fn draw_point_info_tab(ui: &mut egui::Ui, world: &mut WorldState) {
             let h24: Vec<(f32, f32)> = (0..24)
                 .map(|h| {
                     let hr = (h as f64 / 24.0) * day_h;
-                    let w = AwxWeatherRuntime::sample_live_from_annual_with_storms(
+                    let w = AwxWeatherRuntime::sample_live_from_annual_with_orbit(
                         &world.planet,
+                        Some(&world.orbit),
                         clim,
                         &world.climate_cfg,
                         &world.awx_export_opts.markov_params,
@@ -3793,12 +4124,35 @@ fn draw_hydrology_biomes_tab(
             egui::Slider::new(&mut world.hydrology_cfg.valley_carve_depth_m, 10.0..=600.0)
                 .text("Valley Carve Depth (m)"),
         );
+        ui.add(
+            egui::Slider::new(&mut world.hydrology_cfg.lake_likelihood, 0.0..=1.0)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                .text("Lake Likelihood"),
+        )
+        .on_hover_text("Controls how readily depressions form lakes vs. breaching into rivers (0% = none, 55% = Earth-like, 100% = lush).");
+        ui.add(
+            egui::Slider::new(&mut world.hydrology_cfg.min_lake_depth_m, 0.0..=250.0)
+                .text("Min Lake Depth (m)"),
+        )
+        .on_hover_text("Shallow hollows below this depth breach cleanly into rivers instead of ponding.");
+        ui.add(
+            egui::Slider::new(&mut world.hydrology_cfg.min_lake_cells, 1..=12)
+                .text("Min Lake Cells"),
+        )
+        .on_hover_text("Set to 2+ to eliminate single-hex lakes.");
+        ui.add(
+            egui::Slider::new(&mut world.hydrology_cfg.mountain_lake_suppression, 0.0..=1.0)
+                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                .text("Mountain Lake Breaching"),
+        )
+        .on_hover_text("Breaches steep high-relief mountain hollows into rivers while preserving broad tectonic/intermontane basins.");
         ui.checkbox(
             &mut world.hydrology_cfg.preserve_coastline,
             "Preserve Coastlines While Carving",
         );
 
         ui.add_space(4.0);
+        draw_stale_stage_warning(ui, world, PipelineStage::Hydrology);
         ui.horizontal_wrapped(|ui| {
             let btn = egui::Button::new(
                 RichText::new("✦ Simulate Hydrology, Lakes & Basins")
@@ -3806,17 +4160,8 @@ fn draw_hydrology_biomes_tab(
                     .color(Color32::from_rgb(242, 250, 255)),
             )
             .fill(Color32::from_rgb(28, 94, 144));
-            if ui.add(btn).clicked()
-                && ensure_hydro_cryo_prereqs(world, "Simulate Hydrology, Lakes & Basins")
-            {
-                match world.run_hydrology() {
-                    Ok(msg) => {
-                        world.overlay = MapOverlay::RiversAndLakes;
-                        world.mark_dirty();
-                        *action = WorkbenchAction::SetStatus(msg, false);
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+            if ui.add(btn).clicked() {
+                *action = WorkbenchAction::RunHydrology;
             }
             if ui
                 .add_enabled(
@@ -3825,12 +4170,26 @@ fn draw_hydrology_biomes_tab(
                 )
                 .clicked()
             {
-                match world.run_carve_river_valleys() {
-                    Ok(msg) => *action = WorkbenchAction::SetStatus(msg, false),
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                *action = WorkbenchAction::RunCarveRivers;
             }
         });
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("▶  Run Hydrology → Food (Hydrology → Cryo → Biomes → Food)")
+                        .strong()
+                        .color(Color32::from_rgb(240, 255, 248)),
+                )
+                .min_size(Vec2::new((full_w - 20.0).max(160.0), 26.0))
+                .fill(Color32::from_rgb(26, 98, 86))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(86, 212, 188))),
+            )
+            .on_hover_text("Reuses existing Geology & Climate, then runs Hydrology → Cryosphere → Biomes → Placer Refresh → Food.")
+            .clicked()
+        {
+            *action = WorkbenchAction::SimulatePipelineFromHydrology;
+        }
 
         if let Some(ref hy) = world.hydrology {
             ui.add_space(4.0);
@@ -3893,6 +4252,7 @@ fn draw_hydrology_biomes_tab(
         );
 
         ui.add_space(4.0);
+        draw_stale_stage_warning(ui, world, PipelineStage::Cryosphere);
         let cryo_btn = egui::Button::new(
             RichText::new("❄ Simulate SIA Glaciers & Sea Ice")
                 .strong()
@@ -3900,17 +4260,8 @@ fn draw_hydrology_biomes_tab(
         )
         .min_size(Vec2::new((full_w - 20.0).max(160.0), 26.0))
         .fill(Color32::from_rgb(38, 102, 138));
-        if ui.add(cryo_btn).clicked()
-            && ensure_hydro_cryo_prereqs(world, "Simulate SIA Glaciers & Sea Ice")
-        {
-            match world.run_cryosphere() {
-                Ok(msg) => {
-                    world.overlay = MapOverlay::GlaciersAndSeaIce;
-                    world.mark_dirty();
-                    *action = WorkbenchAction::SetStatus(msg, false);
-                }
-                Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-            }
+        if ui.add(cryo_btn).clicked() {
+            *action = WorkbenchAction::RunCryosphere;
         }
 
         let drawdown_m = world
@@ -3995,28 +4346,19 @@ fn draw_hydrology_biomes_tab(
             )
             .clicked()
         {
-            match world.run_climate_coupled_erosion() {
-                Ok(msg) => *action = WorkbenchAction::SetStatus(msg, false),
-                Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-            }
+            *action = WorkbenchAction::RunClimateErosion;
         }
     });
 
     // 4. Planetary Biomes (~18 Physical + Custom User Biomes)
     info_section(ui, "4. BIOMES (~18 PHYSICAL + CUSTOM)", |ui| {
+        draw_stale_stage_warning(ui, world, PipelineStage::Biomes);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(has_climate, egui::Button::new("✦ Classify Biomes"))
                 .clicked()
             {
-                match world.run_classify_biomes() {
-                    Ok(msg) => {
-                        world.overlay = MapOverlay::Biomes;
-                        world.mark_dirty();
-                        *action = WorkbenchAction::SetStatus(msg, false);
-                    }
-                    Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-                }
+                *action = WorkbenchAction::RunClassifyBiomes;
             }
             if ui.small_button("+ Add Custom Biome").clicked() {
                 let next_id = world
@@ -4759,16 +5101,33 @@ fn draw_climate_tab(
         *action = WorkbenchAction::SimulateClimate(false);
     }
     ui.add_space(4.0);
+    draw_stale_stage_warning(ui, world, PipelineStage::Climate);
     if ui
         .add(
             egui::Button::new(
-                RichText::new("🌍  Simulate Full World (Geology → Climate → Rivers/Ice → Biomes → Food)")
+                RichText::new("▶  Run Climate → Food (Reuses Geology)")
                     .strong()
                     .color(Color32::from_rgb(242, 252, 248)),
             )
             .min_size(Vec2::new(full_w, 27.0))
             .fill(Color32::from_rgb(28, 102, 92))
             .stroke(Stroke::new(1.1, Color32::from_rgb(92, 224, 198))),
+        )
+        .on_hover_text("Keeps your existing Surface Geology, then runs Climate → Hydrology → Cryosphere → Biomes → Placer Refresh → Food.")
+        .clicked()
+    {
+        *action = WorkbenchAction::SimulatePipelineFromClimate;
+    }
+    ui.add_space(3.0);
+    if ui
+        .add(
+            egui::Button::new(
+                RichText::new("🌍  Simulate Full World (Geology → Food)")
+                    .strong()
+                    .color(Color32::from_rgb(232, 245, 255)),
+            )
+            .min_size(Vec2::new(full_w, 24.0))
+            .fill(Color32::from_rgb(36, 76, 114)),
         )
         .clicked()
     {
@@ -6905,23 +7264,7 @@ fn draw_tectonics_tab(
         )
         .clicked()
     {
-        world.push_undo_snapshot();
-        world.tectonic_playing = false;
-        let tec = TectonicState::init_from_scratch(
-            &world.mesh,
-            &world.planet,
-            &mut world.terrain,
-            world.plate_gen_cfg.clone(),
-        );
-        let n_p = tec.plates.len();
-        world.tectonics = Some(tec);
-        world.selected_plate_id = None;
-        world.overlay = MapOverlay::TectonicPlates;
-        world.mark_dirty();
-        *action = WorkbenchAction::SetStatus(
-            format!("Generated {n_p} tectonic plates from scratch (t = 0.0 Ma)"),
-            false,
-        );
+        *action = WorkbenchAction::RunPartitionPlates(true);
     }
 
     if ui
@@ -6932,47 +7275,14 @@ fn draw_tectonics_tab(
         )
         .clicked()
     {
-        world.push_undo_snapshot();
-        world.tectonic_playing = false;
-        let tec = TectonicState::init_on_prebased_terrain(
-            &world.mesh,
-            &world.planet,
-            &mut world.terrain,
-            world.plate_gen_cfg.clone(),
-        );
-        let n_p = tec.plates.len();
-        world.tectonics = Some(tec);
-        world.selected_plate_id = None;
-        world.overlay = MapOverlay::TectonicPlates;
-        world.mark_dirty();
-        *action = WorkbenchAction::SetStatus(
-            format!("Fitted {n_p} tectonic plates onto pre-based terrain (Coastline Lock = 100%)"),
-            false,
-        );
+        *action = WorkbenchAction::RunPartitionPlates(false);
     }
 
     // Standalone Geological Erosion Pass (usable even before initializing plates!)
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if ui.button("Run Standalone Erosion Pass").clicked() {
-            world.push_undo_snapshot();
-            let preserve = world
-                .tectonics
-                .as_ref()
-                .is_some_and(|t| t.sim_cfg.coastline_lock >= 0.85);
-            apply_geological_erosion(
-                &world.mesh,
-                &world.planet,
-                &mut world.terrain,
-                &world.standalone_erosion_cfg,
-                2.0,
-                preserve,
-            );
-            world.resegment_and_mark_dirty();
-            *action = WorkbenchAction::SetStatus(
-                "Applied stream-power fluvial & thermal slope erosion".to_owned(),
-                false,
-            );
+            *action = WorkbenchAction::RunGeologicalErosion;
         }
         ui.checkbox(&mut world.show_plate_vectors, "Arrows & Plumes");
     });
@@ -7041,18 +7351,10 @@ fn draw_tectonics_tab(
                     world.tectonic_playing = !world.tectonic_playing;
                 }
                 if ui.button("+1 Step").clicked() {
-                    world.tectonic_playing = false;
-                    let dt = tec.sim_cfg.dt_ma;
-                    tec.step_ma(&world.mesh, &world.planet, &mut world.terrain, dt);
-                    world.mark_dirty();
+                    *action = WorkbenchAction::RunStepTectonics(1);
                 }
                 if ui.button("+5 Steps").clicked() {
-                    world.tectonic_playing = false;
-                    let dt = tec.sim_cfg.dt_ma;
-                    for _ in 0..5 {
-                        tec.step_ma(&world.mesh, &world.planet, &mut world.terrain, dt);
-                    }
-                    world.mark_dirty();
+                    *action = WorkbenchAction::RunStepTectonics(5);
                 }
             });
 
@@ -7684,16 +7986,7 @@ fn draw_terrain_and_coast_tab(
             )
             .clicked()
         {
-            world.regenerate_from_scratch();
-            *action = WorkbenchAction::SetStatus(
-                format!(
-                    "Regenerated planet (seed {}, {} landmasses, {:.1}% land)",
-                    world.scratch_cfg.seed,
-                    world.terrain.landmasses.len(),
-                    world.terrain.land_area_fraction(&world.mesh) * 100.0
-                ),
-                false,
-            );
+            *action = WorkbenchAction::RunRegenerateTerrain;
         }
 
         ui.add_space(6.0);
@@ -7757,20 +8050,7 @@ fn draw_terrain_and_coast_tab(
                 )
                 .clicked()
             {
-                world.push_undo_snapshot();
-                synthesize_nontectonic_terrain_from_masks(
-                    &world.mesh,
-                    &world.planet,
-                    &mut world.terrain,
-                    &world.relief_synth_cfg,
-                );
-                world.overlay = MapOverlay::Elevation;
-                world.resegment_and_mark_dirty();
-                *action = WorkbenchAction::SetStatus(
-                    "Synthesized non-tectonic elevation from Two-Tone mask & painted relief bands!"
-                        .to_owned(),
-                    false,
-                );
+                *action = WorkbenchAction::RunReliefSynthesis;
             }
             if ui
                 .add(
@@ -7780,23 +8060,7 @@ fn draw_terrain_and_coast_tab(
                 )
                 .clicked()
             {
-                world.push_undo_snapshot();
-                world.tectonic_playing = false;
-                let tec = infer_tectonics_from_relief_masks(
-                    &world.mesh,
-                    &world.planet,
-                    &mut world.terrain,
-                    world.plate_gen_cfg.clone(),
-                );
-                let n_p = tec.plates.len();
-                world.tectonics = Some(tec);
-                world.selected_plate_id = None;
-                world.overlay = MapOverlay::TectonicPlates;
-                world.mark_dirty();
-                *action = WorkbenchAction::SetStatus(
-                    format!("Inferred {n_p} tectonic plates backwards from painted relief masks!"),
-                    false,
-                );
+                *action = WorkbenchAction::RunBackwardTectonics;
             }
         },
     );
@@ -7857,18 +8121,7 @@ fn draw_terrain_and_coast_tab(
                 )
                 .clicked()
             {
-                world.push_undo_snapshot();
-                apply_coastline_processing(
-                    &world.mesh,
-                    &world.planet,
-                    &mut world.terrain,
-                    &world.coastline_opts,
-                );
-                world.mark_dirty();
-                *action = WorkbenchAction::SetStatus(
-                    "Applied coastline smoothing, fractal detail & shoreline relief".to_owned(),
-                    false,
-                );
+                *action = WorkbenchAction::RunCoastlineOps;
             }
         },
     );
@@ -9455,6 +9708,7 @@ fn draw_geology_tab(
                 .text("River Placer Reach (km)"),
         );
         ui.add_space(4.0);
+        draw_stale_stage_warning(ui, world, PipelineStage::Geology);
         if ui
             .add(
                 egui::Button::new(
@@ -9467,9 +9721,24 @@ fn draw_geology_tab(
             )
             .clicked()
         {
-            let msg = world.run_geology_solver();
-            world.overlay = MapOverlay::SurfaceGeology;
-            *action = WorkbenchAction::SetStatus(msg, false);
+            *action = WorkbenchAction::RunGeology;
+        }
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("▶  Run Geology → Food (Full Pipeline)")
+                        .strong()
+                        .color(Color32::from_rgb(240, 255, 248)),
+                )
+                .min_size(Vec2::new(full_w, 26.0))
+                .fill(Color32::from_rgb(26, 98, 86))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(86, 212, 188))),
+            )
+            .on_hover_text("Runs the entire physical chain from here forward: Surface Geology → Climate → Hydrology → Cryosphere → Biomes → Placer Refresh → Food.")
+            .clicked()
+        {
+            *action = WorkbenchAction::SimulatePipelineFromGeology;
         }
 
         ui.add_space(6.0);
@@ -9487,13 +9756,7 @@ fn draw_geology_tab(
             )
             .clicked()
         {
-            match world.run_lithology_feedback() {
-                Ok(msg) => {
-                    world.overlay = MapOverlay::Elevation;
-                    *action = WorkbenchAction::SetStatus(msg, false);
-                }
-                Err(e) => *action = WorkbenchAction::SetStatus(e, true),
-            }
+            *action = WorkbenchAction::RunLithologyFeedback;
         }
 
         if world.geology.is_some() {
@@ -9670,11 +9933,11 @@ fn draw_food_tab(
             .changed();
 
         if tech_changed && world.food.is_some() {
-            let msg = world.run_food_solver();
-            *action = WorkbenchAction::SetStatus(msg, false);
+            *action = WorkbenchAction::RunFood;
         }
 
         ui.add_space(4.0);
+        draw_stale_stage_warning(ui, world, PipelineStage::Food);
         if ui
             .add(
                 egui::Button::new(
@@ -9686,13 +9949,8 @@ fn draw_food_tab(
                 .fill(Color32::from_rgb(42, 108, 76)),
             )
             .clicked()
-            && ensure_food_prereqs(world, "Solve Soils, Staples & Population")
         {
-            let msg = world.run_food_solver();
-            if world.food.as_ref().is_some_and(|f| f.is_water_world) {
-                world.overlay = MapOverlay::FarmlandSuitability;
-            }
-            *action = WorkbenchAction::SetStatus(msg, false);
+            *action = WorkbenchAction::RunFood;
         }
 
         let food_ready = world

@@ -80,9 +80,10 @@ impl GeodesicMesh {
         10usize * (1usize << (2 * level as usize)) + 2
     }
 
-    /// Builds the geodesic mesh at subdivision `level` (`1..=10`).
+    /// Builds the geodesic mesh at subdivision `level` (`1..=11`).
+    /// Note: `L11` (`41.94M` cells) requires 32 GB+ system RAM.
     pub fn build(level: u8) -> Self {
-        let level = level.clamp(1, 10);
+        let level = level.clamp(1, 11);
         let expected_verts = Self::expected_cell_count(level);
 
         // 1. Base icosahedron (12 vertices, 20 outward CCW faces)

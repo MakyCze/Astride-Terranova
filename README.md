@@ -118,7 +118,6 @@ For full binary specifications, channel tables, JSON manifest schemas, Rust `Awx
 
 - **[`docs/AWX_FORMAT.md`](docs/AWX_FORMAT.md)** — Complete `.awx` / `.awxm` Weather, Geology & Food Exchange Format & Developer Implementation Guide
 - **[`docs/EXPORTS_FORMAT.md`](docs/EXPORTS_FORMAT.md)** — All Raster, 8-Bit Data Mask, Folder Pack, Vector & Almanac Export Specifications
-- **[`MILESTONES.md`](MILESTONES.md)** — Full feature roadmap
 - **[`report.md`](report.md)** — Detailed engineering changelog & verification benchmarks
 
 ---

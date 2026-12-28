@@ -1,4 +1,4 @@
-# Astride-Terranova v1.3.1
+# Astride-Terranova v1.3.1b
 
 **Astride-Terranova** is a standalone Rust planetary geology, spherical plate tectonics, surface lithology & mineral resources, orbital insolation, hydrology, cryosphere, biome, agricultural habitability, and GPU-accelerated 5-layer climate studio built for **Project Astride** and fictional worldbuilding.
 
@@ -61,7 +61,7 @@ Design custom planets (or multi-body star systems with co-orbital worlds and mul
 ## Quick-Start & Usage Tutorial
 
 ### Option 1 — Run the Prebuilt Release (Windows)
-Download `Astride-Terranova-v1.3.1-windows-x86_64.zip` from the [GitHub Releases](https://github.com/MakyCze/Astride-Terranova/releases) page, extract it, and launch `terranova-app.exe` (single self-contained executable; native DirectX 12 on Windows with `WGPU_BACKEND` override; no external runtime dependencies required).
+Download `Astride-Terranova-v1.3.1b-windows-x86_64.zip` from the [GitHub Releases](https://github.com/MakyCze/Astride-Terranova/releases) page, extract it, and launch `terranova-app.exe` (single self-contained executable; native DirectX 12 on Windows with `WGPU_BACKEND` override; no external runtime dependencies required).
 
 ### Option 2 — Build from Source
 Requires a recent Rust toolchain (`rustc` / `cargo` supporting Rust 2024 edition).

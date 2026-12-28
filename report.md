@@ -837,3 +837,8 @@ Diagnosed via exact step-by-step global enthalpy budgeting why `L5+` native GCM 
 - **Clickable Mute-to-Gray & Solo Legends (`render_2d.rs`, `render_3d.rs`):** All categorical legends (with 2-column auto-layout for all Biomes and Surface Geology rock classes) now support Left-click mute-to-gray, Right-click/Shift+Click Solo, **`None`** (Mute All), and **`All`** (Reset) across both 2D and 3D views.
 - **Mountain Lake Controls & Smooth Barycentric/Organic Exports (`hydrology.rs`, `export.rs`, `ui.rs`):** Added Lake Likelihood, Min Lake Depth, Min Lake Cells, and Mountain Lake Breaching sliders; upgraded continuous raster & 8-bit mask exports to smooth barycentric interpolation and discrete categorical exports to seamless 3D organic border feathering.
 - **Live Weather (`AWX`) Realism (`awx.rs`, `render_2d.rs`, `main.rs`):** Added wind-advected 3D cloud bands, Coriolis-rotated synoptic geostrophic & diurnal wind shifts (live in 2D streamlines too), exact polar daylight diurnal damping, instantaneous ring-shadow eclipse cooling, and wet-bulb evaporative rain cooling + humidity boost.
+
+
+## Hotfix v1.3.1b — Windows `accesskit_windows` Subclass Crash Fix
+
+- **Disabled `eframe` `accesskit` default feature (`Cargo.toml`):** Removed `accesskit_windows 0.35.3` from the dependency tree (`default-features = false`, retaining `default_fonts`, `wgpu`, `wayland`, `x11`) to eliminate the upstream Win32 `SubclassImpl::install` null-pointer abort (`0xc0000409`) on rapid focus/dialog transitions.
